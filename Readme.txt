@@ -433,6 +433,9 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --fresh
          統合でできる「今回の分だけの 全場_タイムM.csv」に履歴が替わって過去の走が消えます。自動統合はこの場合だけ統合せず、
          「[WARN] …自動では統合しません: csv_files/ に 全場_タイムM.csv が無く…」と出して raw_csv/ に残します。
          → 全期間の基本CSV（タイムM・対戦M）も raw_csv/ に置いて「統合する」ボタンか replace で 全場_*.csv を作ってください。
+         （csv_files/ に基本CSVが1本も無く、master_csv/ に前に作った履歴だけが残っている場所でも、同じ理由で自動では統合しません）
+       ・名前を UTF-8 で読めないファイル（Windows の zip を展開した文字化けした名前など）は、警告を出して自動統合の対象から外します
+         （ほかのファイルは統合します。名前を付け直してください）。
        ・統合の途中で失敗したとき（ディスクが満杯・merged_done/ に移せない など）は [WARN] を出して今の csv_files/ で計算を続けます
          （全場_*.csv の一部は更新済みのことがあります。raw_csv/ に残ったファイルは、次の実行でもう一度統合します）。
        ・自動で統合したくないとき: calc_entry_hensachi.py に --no-raw-merge（別のフォルダを見るなら --raw-dir）。

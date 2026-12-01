@@ -410,23 +410,56 @@ def _auto_state(files: Iterable[Path], csv_dir: Path | str) -> dict:
             "targets": [_file_stamp(Path(csv_dir) / MERGED_NAME.format(kind=k)) for k in KINDS]}
 
 
+def _utf8_name(p: Path) -> bool:
+    """名前が UTF-8 で書けるか（Windows の zip を Linux で展開した cp932 の名前などは書けない: ログに出すと例外になる）。"""
+    try:
+        p.name.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _safe_name(p: Path) -> str:
+    return p.name.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _names(files: list[Path], limit: int = 5) -> str:
-    return "・".join(p.name for p in files[:limit]) + (f" ほか{len(files) - limit}本" if len(files) > limit else "")
+    return "・".join(_safe_name(p) for p in files[:limit]) + (f" ほか{len(files) - limit}本" if len(files) > limit else "")
 
 
-def auto_blocker(files: Iterable[Path], csv_dir: Path | str) -> str | None:
+def _history_rows(master_dir: Path | str | None) -> int:
+    """master_csv/ に残っている過去走の履歴の行数（無い・読めなければ 0）。"""
+    from . import config
+    from . import past_perf_indices as PP
+    d = Path(master_dir) if master_dir is not None else config.master_dir()
+    try:
+        if not (d / PP.HISTORY_FILE).is_file():
+            return 0
+        meta = json.loads((d / PP.HISTORY_META).read_text(encoding="utf-8"))
+        return max(int(meta.get("rows") or 0), 0) if isinstance(meta, dict) else 1
+    except (OSError, ValueError, TypeError):
+        return 1 if (d / PP.HISTORY_FILE).is_file() else 0     # 記録が読めなくても、履歴のファイルがあれば「ある」とみなす
+
+
+def auto_blocker(files: Iterable[Path], csv_dir: Path | str, master_dir: Path | str | None = None) -> str | None:
     """自動統合してはいけない理由（無ければ None）。過去走の履歴は 全場_タイムM.csv → 全場_対戦M.csv → 地域別の基本CSV の順に
     読む（past_perf_indices.base_csv_paths）。今の履歴の元がある場所で、まだ無い 全場_{種類}.csv を今回のファイルだけから作ると、
-    履歴の元がその新しいファイル（今回の分だけ）に替わって、過去の走が消える。そのときは統合しない。"""
+    履歴の元がその新しいファイル（今回の分だけ）に替わって、過去の走が消える。そのときは統合しない。
+    基本CSVが1本も無い場所でも、master_dir（既定 master_csv/）に前に作った履歴が残っていれば同じ（履歴だけを持ってきた場所。
+    今回のファイルから 全場_*.csv を作ると、履歴がその分だけで作り直される）。"""
     from . import past_perf_indices as PP
     csv_dir = Path(csv_dir)
+    files = list(files)
     try:
         now = [Path(p).name for p in PP.base_csv_paths(csv_dir)]
     except Exception:
         now = []
-    if not now:                                # 基本CSVがまだ1本も無い場所: 今回のファイルが最初の履歴になる
-        return None
-    files = list(files)
+    if not now:
+        rows = _history_rows(master_dir)
+        if rows and any(kind_of(p.name) in KINDS for p in files):
+            return (f"csv_files/ に基本CSVが無く、過去走の履歴は master_csv/ に残っている {PP.HISTORY_FILE}（{rows} 走）を"
+                    "使っています。統合すると今回の分だけの 全場_*.csv ができ、履歴がその分だけで作り直されて過去の走が消えます")
+        return None                            # 基本CSVも履歴もまだ無い場所: 今回のファイルが最初の履歴になる
     for kind in KINDS:                         # 履歴が読む順
         name = MERGED_NAME.format(kind=kind)
         if (csv_dir / name).exists():
@@ -437,7 +470,8 @@ def auto_blocker(files: Iterable[Path], csv_dir: Path | str) -> str | None:
     return None
 
 
-def auto_merge(raw_dir: Path | str, csv_dir: Path | str, log: Logger = print) -> list:
+def auto_merge(raw_dir: Path | str, csv_dir: Path | str, log: Logger = print,
+               master_dir: Path | str | None = None) -> list:
     """raw_csv/ に未統合のファイルがあれば csv_files/全場_*.csv に統合する（merge_raw。済んだものは merged_done/ へ）。
     未統合のファイルが無ければ何もしない。統合できないファイルがあっても・統合に失敗しても、例外にせず [WARN] を出して戻る
     （呼んだ側の計算は、今の csv_files/ のまま続ける）。戻り値は merge_raw の結果（何もしなかったら []）。"""
@@ -453,7 +487,14 @@ def auto_merge(raw_dir: Path | str, csv_dir: Path | str, log: Logger = print) ->
             files = pending_files(raw_dir)
             if not files:
                 return []
-            blocked = auto_blocker(files, csv_dir)
+            odd = [p for p in files if not _utf8_name(p)]
+            if odd:                            # ログに出せない名前のファイルのせいで、ほかのファイルの統合まで止めない
+                log(f"[WARN] raw_csv/ に、名前を UTF-8 で読めないファイルが {len(odd)} 本あります（{_names(odd)}）。"
+                    "自動統合の対象から外します（名前を付け直してください）")
+                files = [p for p in files if _utf8_name(p)]
+                if not files:
+                    return []
+            blocked = auto_blocker(files, csv_dir, master_dir)
             if blocked:
                 log(f"[WARN] raw_csv/ に未統合のファイルが {len(files)} 本ありますが（{_names(files)}）、自動では統合しません: "
                     f"{blocked}。全期間の基本CSVも raw_csv/ に置いて /ingest の「統合する」か replace で 全場_*.csv を"
@@ -476,10 +517,14 @@ def auto_merge(raw_dir: Path | str, csv_dir: Path | str, log: Logger = print) ->
             log(f"[INFO] raw_csv/ の自動統合: {len(moved)} 本を統合して raw_csv/{DONE_DIR}/ に移しました"
                 + (f"（{_names(moved)}）" if moved else "")
                 + (f"。統合できずに raw_csv/ に残したファイル {len(left)} 本: {_names(left)}" if left else ""))
-            if left:
-                skip.write_text(json.dumps(_auto_state(left, csv_dir), ensure_ascii=False), encoding="utf-8")
-            else:
-                skip.unlink(missing_ok=True)
+            try:                               # 覚えを書けなくても、統合そのものは済んでいる（次の実行でもう一度試すだけ）
+                if left:
+                    skip.write_text(json.dumps(_auto_state(left, csv_dir), ensure_ascii=False), encoding="utf-8")
+                else:
+                    skip.unlink(missing_ok=True)
+            except (OSError, ValueError) as e:
+                log(f"[WARN] raw_csv/{AUTO_SKIP_FILE} を書けませんでした（{type(e).__name__}: {e}）。"
+                    "残ったファイルは、次の実行でもう一度統合を試します")
             return results
         except Exception as e:                 # 壊れた 全場_*.csv・書けない場所など。計算は今の csv_files/ のまま続ける
             log(f"[WARN] raw_csv/ の自動統合に失敗しました（{type(e).__name__}: {e}）。今の csv_files/ で計算を続けます"

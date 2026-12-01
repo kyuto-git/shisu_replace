@@ -258,7 +258,7 @@ def past_perf_lookups(raws: dict, baba_turf: str = "auto", baba_dirt: str = "aut
         return {}
     if raw_dir is not None:
         from shisu import raw_merge
-        raw_merge.auto_merge(raw_dir, csv_dir if csv_dir is not None else config.csv_dir(), log)
+        raw_merge.auto_merge(raw_dir, csv_dir if csv_dir is not None else config.csv_dir(), log, master_dir=master_dir)
     history = PP.get_history(csv_dir, result_dir, master_dir, log=log)
     if history is None or not history.has_results:        # 結果指数のある走が無ければ、8指数は作れない
         return {}

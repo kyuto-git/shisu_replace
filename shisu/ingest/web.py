@@ -303,7 +303,7 @@ ul.need{margin:4px 0 4px 18px;padding:0}ul.need li{margin:1px 0}</style>
 <ul class="need">
 <li><code>result_indices/</code>：SP・ST の結果指数（<code>SP*.csv</code>／<code>speed*.zip</code>／<code>st_se*.csv</code>／<code>st_se*.zip</code>。サブフォルダ・ZIP のままでよい）</li>
 <li><code>raw_csv/</code>：先週分など直近の過去基本CSV（<b>TARGET ★6タブ</b>から出したタイムM・対戦MのCSV。名前に「タイム」か「対戦」を入れる）。
-<b>ここに置くだけ</b>で、計算の前に <code>csv_files/</code> へ自動で統合され、済んだファイルは <code>raw_csv/merged_done/</code> に移ります（<code>csv_files/</code> に全期間ぶんの <code>全場_タイムM.csv</code> がある運用が前提。<code>全場_タイムM.csv</code> が無く、地域別の基本CSV（または <code>全場_対戦M.csv</code>）だけがある場所では、履歴が今回の分だけにならないように、自動では統合せず警告を出します。<code>csv_files/</code> が空なら、そのまま統合します）</li>
+<b>ここに置くだけ</b>で、計算の前に <code>csv_files/</code> へ自動で統合され、済んだファイルは <code>raw_csv/merged_done/</code> に移ります（<code>csv_files/</code> に全期間ぶんの <code>全場_タイムM.csv</code> がある運用が前提。<code>全場_タイムM.csv</code> が無く、地域別の基本CSV（または <code>全場_対戦M.csv</code>）だけがある場所では、履歴が今回の分だけにならないように、自動では統合せず警告を出します。<code>csv_files/</code> が空で、前に作った履歴も無ければ、そのまま統合します。履歴だけが <code>master_csv/</code> に残っている場所でも統合しません）</li>
 <li><code>csv_files/</code>：統合済みの全期間の過去基本CSV（<code>全場_タイムM.csv</code>・<code>全場_対戦M.csv</code>。自動で管理するので、手で動かす必要はありません）</li>
 <li>ベースCSV（下の「2. 入力ファイル」）：馬名・芝ダ・距離・年限定 のある出馬表CSV（<code>entries_in/</code> に置く形）</li>
 </ul>

@@ -32,7 +32,7 @@ def run(base: pd.DataFrame, out_dir: Path, log: Logger = default_log, baba_turf:
     if auto_merge:                      # 先週分の基本CSVを raw_csv/ に置いただけでも、履歴に入るように
         from .. import config, raw_merge
         raw_merge.auto_merge(raw_dir if raw_dir is not None else raw_merge.default_raw_dir(csv_dir),
-                             csv_dir if csv_dir is not None else config.csv_dir(), log)
+                             csv_dir if csv_dir is not None else config.csv_dir(), log, master_dir=master_dir)
     history = PP.get_history(csv_dir, result_dir, master_dir, log)
     if history is None or not history.has_results:
         raise RuntimeError("結果指数がありません。result_indices/ に SP指数（SP*.csv・speed*.zip）・ST指数（st_se*.csv・st_se*.zip）を"

@@ -17,6 +17,13 @@ import synth  # noqa: E402
 from shisu import raw_merge as rm  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _own_base_dir(tmp_path, monkeypatch):
+    """既定の場所（master_csv/ など）を、このテストの一時フォルダの中に向ける（自動統合は master_csv/ の履歴の有無を見る。
+    手元の本物の master_csv/ に左右されないように）。"""
+    monkeypatch.setenv("SHISU_BASE_DIR", str(tmp_path / "base_default"))
+
+
 def rows(year: int, races: int = 1, heads: int = 10, value: int = 50, day: str = "1025") -> pd.DataFrame:
     out = []
     for r in range(1, races + 1):
@@ -545,6 +552,66 @@ def test_auto_merge_does_not_create_a_new_merged_file_that_would_replace_the_his
     _write(patch_rows(rows(2025), 前走場所="東京"), raw / "前走.csv")
     _write(rows(2026), raw / "202610.csv")
     assert rm.auto_blocker(rm.pending_files(raw), csv_dir) is None
+    # 基本CSVは無いが、master_csv/ に前に作った履歴が残っている場所（履歴だけを持ってきた場所）: 統合すると履歴が今回の分だけで
+    # 作り直されるので、統合しない（検証の指摘: 998 走の履歴が 35 走で上書きされた）
+    csv_dir, raw = site("history_only", [])
+    master = tmp_path / "history_only" / "master_csv"
+    master.mkdir()
+    (master / PP.HISTORY_FILE).write_bytes(b"x")
+    (master / PP.HISTORY_META).write_text(json.dumps({"version": 4, "rows": 998}), encoding="utf-8")
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    logs = []
+    assert rm.auto_merge(raw, csv_dir, logs.append, master_dir=master) == []
+    assert len(logs) == 1 and "自動では統合しません" in logs[0] and "__horse_perf_history__.csv.gz（998 走）" in logs[0]
+    assert (raw / "先週_タイムM.csv").exists() and not (csv_dir / "全場_タイムM.csv").exists()
+    (master / PP.HISTORY_META).write_text("こわれた", encoding="utf-8")            # 記録が読めなくても、履歴のファイルがあれば止める
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir, master)
+    (master / PP.HISTORY_META).write_text(json.dumps({"version": 4, "rows": 0}), encoding="utf-8")    # 空の履歴は「無い」と同じ
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir, master) is None
+    (master / PP.HISTORY_META).write_text(json.dumps({"version": 4, "rows": 998}), encoding="utf-8")
+    assert rm.auto_blocker([raw / "前走.csv", raw / "202610.csv"], csv_dir, master) is None    # 全場 を作らないファイルだけなら止めない
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir, tmp_path / "history_only" / "ほかの場所") is None
+    res = rm.auto_merge(raw, csv_dir, logs.append)                                # 既定の master_csv/（このテストの一時フォルダ）には履歴が無い
+    assert len(res) == 1 and [p.name for p in res[0].moved] == ["先週_タイムM.csv"]
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 10
+
+
+def test_auto_merge_skips_files_whose_name_cannot_be_logged(tmp_path, monkeypatch):
+    """名前を UTF-8 で書けないファイル（Windows の zip を Linux で展開した cp932 の名前）が raw_csv/ にあっても、ほかのファイルは
+    統合する（検証の指摘: 最初のログの print が例外になり、「統合に失敗」として毎回なにも統合しなかった）。
+    覚えを書けなくても、統合の結果は返す。"""
+    csv_dir, raw = tmp_path / "csv_files", tmp_path / "raw_csv"
+    _write(rows(2025), csv_dir / "全場_タイムM.csv")
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    odd = os.fsdecode(os.fsencode(str(raw)) + b"/" + "メモ_タイム".encode("cp932") + b".csv")
+    try:
+        with open(odd, "wb") as f:
+            f.write((raw / "先週_タイムM.csv").read_bytes())
+    except OSError:
+        pytest.skip("このファイルシステムには UTF-8 でない名前のファイルを作れない")
+    logs = []
+
+    def strict(msg):                                   # 端末・ログファイルと同じに、UTF-8 にできない文字で例外にする
+        msg.encode("utf-8")
+        logs.append(msg)
+    res = rm.auto_merge(raw, csv_dir, strict)
+    assert len(res) == 1 and [p.name for p in res[0].moved] == ["先週_タイムM.csv"]
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 20 and os.path.exists(odd)
+    assert any(m.startswith("[WARN] raw_csv/ に、名前を UTF-8 で読めないファイルが 1 本あります（") and "自動統合の対象から外します" in m
+               for m in logs)
+    assert not any("自動統合に失敗しました" in m for m in logs)
+    logs.clear()
+    assert rm.auto_merge(raw, csv_dir, strict) == [] and len(logs) == 1 and "名前を UTF-8 で読めないファイル" in logs[0]
+    os.remove(odd)
+    # 覚えのファイルを書けない（同じ名前のフォルダがある）ときも、統合は済んでいるので結果を返す
+    _write(rows(2027), raw / "来週_タイムM.csv")
+    _write(rows(2027), raw / "202710.csv")             # 名前で種類が分からない → 残る → 覚えを書こうとする
+    (raw / rm.AUTO_SKIP_FILE).mkdir()
+    logs.clear()
+    res = rm.auto_merge(raw, csv_dir, strict)
+    assert len(res) == 1 and [p.name for p in res[0].moved] == ["来週_タイムM.csv"] and len(read(csv_dir / "全場_タイムM.csv")) == 30
+    assert any(m.startswith(f"[WARN] raw_csv/{rm.AUTO_SKIP_FILE} を書けませんでした") for m in logs)
+    assert not any("自動統合に失敗しました" in m for m in logs)
 
 
 def test_auto_merge_never_raises(tmp_path, monkeypatch):

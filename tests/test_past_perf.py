@@ -1865,4 +1865,22 @@ def test_calc_keeps_the_history_when_there_is_no_merged_base_csv(tmp_path, monke
     assert "自動では統合しません" in log and "全場_タイムM.csv が無く" in log and "主５場_タイムM.csv から" in log
     assert (root / "raw_csv" / "先週_タイムM.csv").exists() and not (root / "csv_files" / "全場_タイムM.csv").exists()
     assert read_merged(root)[name].tolist() == want and sum(v != "0" for v in want) > 0
+    # 基本CSVも無く、履歴（master_csv/）だけが残っている場所でも同じ: 今回の分だけで履歴を作り直さない（検証の指摘）
+    (root / "csv_files" / "主５場_タイムM.csv").unlink()
+    runs = json.loads((root / "master_csv" / PP.HISTORY_META).read_text(encoding="utf-8"))["rows"]
+    capsys.readouterr()
+    assert C.main(["--merge-only", "--clean"]) == 0
+    log = capsys.readouterr().out
+    assert "自動では統合しません" in log and "csv_files/ に基本CSVが無く" in log and f"（{runs} 走）" in log
+    assert (root / "raw_csv" / "先週_タイムM.csv").exists() and not (root / "csv_files" / "全場_タイムM.csv").exists()
+    assert json.loads((root / "master_csv" / PP.HISTORY_META).read_text(encoding="utf-8"))["rows"] == runs
+    assert read_merged(root)[name].tolist() == want
+    from shisu.ingest import IngestRequest, common, run_ingest                       # 取得元 past も同じ
+    logs = []
+    res = run_ingest(IngestRequest(sources=["past"], base_paths=[root / "entries_in" / "shisu_20260530_1.csv"]),
+                     tmp_path / "out", logs.append)["past"]
+    assert isinstance(res, common.Outputs), logs
+    assert any("自動では統合しません" in m and "csv_files/ に基本CSVが無く" in m for m in logs)
+    assert (root / "raw_csv" / "先週_タイムM.csv").exists()
+    assert json.loads((root / "master_csv" / PP.HISTORY_META).read_text(encoding="utf-8"))["rows"] == runs
 
