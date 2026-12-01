@@ -1044,6 +1044,21 @@ def test_conditions_use_the_by_place_going_before_the_overall_going():
     assert now2(baba_by_place={"阪神": {"dirt": "不"}}) == now2()                                       # 列に名前（大井）があればそれが先
     assert B.conditions(parts2.drop(columns=[RID]), None, None, {"SP": table}, values, {},
                         baba_by_place={"東京": {"turf": "不", "dirt": "不"}})["過去SP今走基準比"].tolist() == now2()
+    # 場所コードから補うのは「場所別の想定を当てる場所」だけ。基準値の場所区分（主場／ローカル）は 場所 の列のまま ＝ 場所が空の
+    # 行は L1（場所区分つき）を飛ばして L2・L3 から引く。場所別の想定の有無で、引くセルが変わらない（検証の指摘: 場所区分にも
+    # 場所コードを使う変異が通っていた）
+    cells = B.Baseline("SP", {"芝 × 古馬1勝 × 良": 60, "芝 × 古馬1勝 × 良 × 主場 × 芝マイル": 40, "芝 × 古馬1勝 × 良以外": 60,
+                              "芝 × 古馬1勝 × 良以外 × 主場 × 芝マイル": 40})
+    raw3 = pd.DataFrame({"馬名": ["A", "B"], "場所": ["", "東京"], "芝ダ": ["芝", "芝"], "距離": ["1600", "1600"],
+                         "クラス": ["1勝", "1勝"], "年限定": ["3上", "3上"], RID: ["202605300501010101", "202605300501010102"]})
+    parts3 = B.today_parts(raw3)
+    v3 = {n: pd.Series(["45", "45"]) for n in B.NOW_INDICATORS["SP"]}
+
+    def now3(**kw):
+        return B.conditions(parts3, None, None, {"SP": cells}, v3, {}, **kw)["過去SP今走基準比"].tolist()
+    assert now3() == [lo, hi]                                   # 場所が空の行は L3 の 60（未達）・東京の行は L1 の 40（基準超）
+    for by3 in ({"小倉": {"turf": "不"}}, {"東京": {"turf": "良"}}, {"東京": {"turf": "不"}}):
+        assert now3(baba_by_place=by3) == [lo, hi], by3
     # 前走の基準値は、前走の実際の馬場で引く（場所別の想定は今走だけ）
     hist = PP.History(pd.DataFrame([
         {"馬ID": "", "馬名": "A", "日付": "20260501", RID: "202605010501010103", "場所": "東京", "芝・ダ": "芝", "距離": "1600",

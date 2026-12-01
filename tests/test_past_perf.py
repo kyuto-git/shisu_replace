@@ -1431,6 +1431,9 @@ def test_calc_computes_each_place_with_its_own_going(places_site, capsys):
     assert "（場所別は 設定ファイル から）" in capsys.readouterr().out
     assert C.main(["--merge-only", "--clean", "--baba-place", "京都:芝=自動,ダ=自動"]) == 0
     assert got() == plain and json.loads(record.read_text(encoding="utf-8"))["by_place"] == {}
+    # 取り消しただけで場所別が1つも残らないときも、どこから決めたかは出す（検証の指摘: 出なくても通っていた）
+    log = capsys.readouterr().out
+    assert "想定の馬場状態 芝 自動・ダ 自動・48 頭" in log and "（場所別は 引数 から）" in log      # 設定ファイルの値は残っていない
     (root / "past_perf_settings.json").unlink()
     # 出馬表に無い場所の指定は使われない（知らせる）
     capsys.readouterr()
