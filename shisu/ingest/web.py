@@ -281,14 +281,38 @@ FORM_BODY = """
 </div>
 <div class="muted" style="margin-top:6px">アクセス間隔は {{ min_interval }} 秒未満にできません。keibaAI は muryou-keiba-ai.jp の連番ID（URL の最後の数字）を範囲で指定します。</div>
 <h2 style="margin-top:12px">想定馬場状態（過去SP・ST指数用）</h2>
+<div class="muted">全体の設定（どの場所にも使う）</div>
 <div class="grid">
   {% for field, label in (('baba_turf', '芝'), ('baba_dirt', 'ダ')) %}<div><label>{{ label }}</label><select name="{{ field }}" style="width:100%">
     {% for v, text in baba_choices %}<option value="{{ v }}" {{ 'selected' if q.get(field, baba_saved[field]) == v else '' }}>{{ text }}</option>{% endfor %}</select></div>{% endfor %}
 </div>
-<div class="muted" style="margin-top:6px">「過去SP・ST指数」は、<code>result_indices/</code> の結果指数（SP*.csv・speed*.zip／st_se*.csv・st_se*.zip）と過去の基本CSVから、
-各馬の「今走より前・600日以内」の直近3走・5走の平均と最高（8指数）を計算します（結果そのものは使いません）。ベースCSVには 馬名・芝ダ・距離・年限定 のある出馬表CSVを選んでください。
-対象の走は 芝ダ・距離差400m以内・馬場状態 が同じ走を優先します（古馬戦は3走以上そろう段階まで条件を緩め、2歳戦・3歳限定戦は1走以上ある最初の段階）。
-ここで選んだ想定馬場状態は、古馬戦にも2歳戦・3歳限定戦にも効き、保存されて calc_entry_hensachi.py の既定にもなります（過去レースの replace は、確定の馬場状態で計算し直します）。</div>
+<input type="hidden" name="baba_place_shown" value="1">
+{% macro place_box(place, hot) %}<span class="bp{{ ' bp-week' if hot else '' }}{{ ' bp-set' if bp.get(place) else '' }}" data-place="{{ place }}"><b>{{ place }}</b>{% for key, label in (('turf', '芝'), ('dirt', 'ダ')) %}
+ <label>{{ label }}<select name="baba_{{ key }}_{{ place }}">{% for v, text in bp_choices %}<option value="{{ v }}" {{ 'selected' if bp.get(place, {}).get(key, 'auto') == v else '' }}>{{ text }}</option>{% endfor %}</select></label>{% endfor %}</span>{% endmacro %}
+<div class="muted" style="margin-top:8px"><b>場所別の上書き</b>（東京は良・京都は重 のように、場所ごとに馬場が違うとき。選んだ場所のその芝・ダは、上の全体の設定より先に使います。
+「全体設定に従う」のままなら全体の設定）</div>
+<div class="bps">{% for place in (bp_week or bp_places) %}{{ place_box(place, bp_week) }}{% endfor %}</div>
+{% if bp_week %}<div class="muted">↑ 今週の開催場（<code>entries_in/</code>・<code>ingest_in/base/</code> のCSVから）: {{ bp_week|join('・') }}</div>
+<details class="filters" {{ 'open' if bp_other_set else '' }}><summary>ほかの場（{{ bp_others|length }}場）を開く{% if bp_other_set %}（上書きあり: {{ bp_other_set|join('・') }}）{% endif %}</summary>
+<div class="bps">{% for place in bp_others %}{{ place_box(place, False) }}{% endfor %}</div></details>
+{% else %}<div class="muted">（<code>entries_in/</code> か <code>ingest_in/base/</code> に今週の出馬表CSVがあれば、その開催場だけを上に出します）</div>{% endif %}
+<style>.bps{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0}.bp{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:12px;background:#fff}
+.bp label{display:inline-flex;align-items:center;gap:3px;margin:0}.bp select{font-size:12px;padding:1px 2px}.bp-week{border-color:#93c5fd;background:#eff6ff}.bp-set{border-color:#f59e0b;background:#fffbeb}
+ul.need{margin:4px 0 4px 18px;padding:0}ul.need li{margin:1px 0}</style>
+<div class="muted" style="margin-top:8px"><b>過去SP・ST指数に必要なファイルと置き場所</b>
+<ul class="need">
+<li><code>result_indices/</code>：SP・ST の結果指数（<code>SP*.csv</code>／<code>speed*.zip</code>／<code>st_se*.csv</code>／<code>st_se*.zip</code>。サブフォルダ・ZIP のままでよい）</li>
+<li><code>raw_csv/</code>：先週分など直近の過去基本CSV（<b>TARGET ★6タブ</b>から出したタイムM・対戦MのCSV。名前に「タイム」か「対戦」を入れる）。
+<b>ここに置くだけ</b>で、計算の前に <code>csv_files/</code> へ自動で統合され、済んだファイルは <code>raw_csv/merged_done/</code> に移ります（<code>csv_files/</code> に全期間ぶんの <code>全場_タイムM.csv</code> がある運用が前提。<code>全場_タイムM.csv</code> が無く、地域別の基本CSV（または <code>全場_対戦M.csv</code>）だけがある場所では、履歴が今回の分だけにならないように、自動では統合せず警告を出します。<code>csv_files/</code> が空で、前に作った履歴も無ければ、そのまま統合します。履歴だけが <code>master_csv/</code> に残っている場所でも統合しません）</li>
+<li><code>csv_files/</code>：統合済みの全期間の過去基本CSV（<code>全場_タイムM.csv</code>・<code>全場_対戦M.csv</code>。自動で管理するので、手で動かす必要はありません）</li>
+<li>ベースCSV（下の「2. 入力ファイル」）：馬名・芝ダ・距離・年限定 のある出馬表CSV（<code>entries_in/</code> に置く形）</li>
+</ul>
+<b>算出ロジック</b>：各馬の「今走より前・600日以内」の平地の確定走（取消・除外・障害は除く。その走の結果指数だけを使い、今走の結果は使いません）から、
+段階①〜⑤の順に対象の走を決めます（① 同じ芝ダ・距離差400m以内・同じ馬場状態3区分（良／稍・重／不）→ ② 同じ芝ダ・距離差400m以内 → ③ 距離差400m以内（今走の馬場状態が分かれば、同じ馬場状態も）→ ④ 同じ芝ダ → ⑤ 600日以内の全走）。
+<b>古馬戦は最低3走</b>そろう最初の段階まで条件を緩め（⑤は1〜2走でも使う）、<b>2歳戦・3歳限定戦は最低1走</b>ある最初の段階を使います。
+その走の直近3走・5走の<b>平均</b>と<b>最高</b>（SP・ST それぞれ4つ ＝ 8指数）を出します（対象の走が無い馬は値なし）。<br>
+<b>想定馬場状態</b>は段階①・③の「同じ馬場状態」の判定に使い、古馬戦にも2歳戦・3歳限定戦にも効きます。優先は 場所別の上書き → 全体の設定 → 出馬表の 馬場状態 の列（無ければ②から）。
+取得元「過去SP・ST指数」にチェックして実行し、成功すると全体・場所別とも保存され、次にこの画面を開いたときに復元されます（ほかの取得元だけの実行・失敗した実行では保存しません）。calc_entry_hensachi.py・build_db.py の既定にもなります（過去レースの replace は想定を使わず、確定の馬場状態で計算し直します）。</div>
 <input type="hidden" name="to_ext_shown" value="1">
 <label class="cb" style="margin-top:8px"><input type="checkbox" name="to_ext" value="1" {{ 'checked' if q.get('to_ext', True) else '' }}>TARGET 取込用CSVを <code>ext_indices/</code> にも置く（過去レースの replace と出馬表の calc_entry_hensachi が自動で結び付けます。Ω・吉馬・かよちん・keibaAI・安井）</label>
 </div>
@@ -308,7 +332,9 @@ FORM_BODY = """
 基本CSVはファイル名に「タイム」「マイニング」または「対戦」を入れてください。<br>
 <b>列パッチ</b>: <code>レースID(新)</code> と補いたい列（前走の列など）だけのCSV（<code>指数</code> 列なし・名前は自由）は、
 <code>全場_タイムM.csv</code>・<code>全場_対戦M.csv</code> の両方の同じ馬の行に、空でない値を上書き・補完します。<br>
-済んだファイルは <code>raw_csv/merged_done/</code> に移ります。（replace_csv_ver3.py も、raw_csv/ に未統合のファイルがあれば先に統合します）</div>
+済んだファイルは <code>raw_csv/merged_done/</code> に移ります。<br>
+<b>このボタンを押さなくても</b>、<code>raw_csv/</code> に置いたファイルは「過去SP・ST指数」の実行・calc_entry_hensachi.py・replace_csv_ver3.py の最初に自動で統合されます
+（ここは、すぐに統合したいとき・アップロードして統合したいとき用）。</div>
 {% for e in raw_errors %}<div class="warn" style="margin-top:6px">{{ e }}</div>{% endfor %}
 <form method="post" action="{{ url_for('ingest.raw_merge') }}" enctype="multipart/form-data" style="margin-top:8px">
 <input type="file" name="raw_files" multiple accept=".csv">
@@ -328,7 +354,7 @@ RAW_BODY = """
 <div style="margin-top:8px"><a href="{{ url_for('ingest.index') }}#raw">戻る</a></div></div>
 <div class="card"><h1>ログ</h1><pre style="font-size:12px;white-space:pre-wrap">{{ lines|join('\n') }}</pre></div>
 """
-RAW_LOCK = threading.Lock()
+from ..raw_merge import MERGE_LOCK as RAW_LOCK      # 統合ボタンと、過去SP・ST の計算の前の自動統合で同じロック（同時に2つ動かさない）
 
 
 JOB_BODY = """
@@ -353,10 +379,100 @@ JOB_BODY = """
 BABA_OPTIONS = (("auto", "自動（出馬表の列／無ければ指定なし）"), ("良", "良"), ("稍・重", "稍・重"), ("不", "不"))
 
 
-def _baba_saved() -> dict[str, str]:
-    """前に選んだ想定馬場状態（past_perf_settings.json。無ければ 自動）。"""
+# 場所別の上書きのプルダウン（値, 表示）
+BABA_PLACE_OPTIONS = (("auto", "全体設定に従う"), ("良", "良"), ("稍・重", "稍・重"), ("不", "不"))
+WEEK_SPAN_DAYS = 3            # 「今週の開催場」= いちばん新しい開催日から、この日数以内の開催日の場所（土・日・月の3日開催まで）
+WEEK_FILE_MAX_BYTES = 20_000_000   # これより大きいファイル（出馬表・ベースCSVではない）は、開催場の検出では読まない
+_PLACES_CACHE: dict[tuple, frozenset] = {}
+_PLACES_LOCK = threading.Lock()    # 画面を同時に開いたときに、覚えの掃除と書き込みが重ならないように
+
+
+def _baba_saved() -> dict:
+    """前に選んだ想定馬場状態（past_perf_settings.json。無ければ 自動・場所別の指定なし）。"""
     from ..past_perf_indices import load_settings
     return load_settings()
+
+
+def _file_days(path: Path) -> frozenset:
+    """CSV（出馬表・ベースCSV）にある (開催日 YYYYMMDD, 場所) の組。読めない・列が無ければ空。"""
+    from ..past_perf_indices import JRA_PLACES, norm_place
+    from .common import CODE_TO_PLACE, RID, read_table
+    key = None
+    try:
+        st = path.stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+        hit = _PLACES_CACHE.get(key)
+        if hit is not None:
+            return hit
+        if st.st_size > WEEK_FILE_MAX_BYTES:        # 出馬表・ベースCSVではない大きなファイルは読まない
+            raise ValueError("too large")
+        df = read_table(path, RID, log=lambda _m: None)      # 取得元と同じ読み方（BOM なし UTF-8 も）
+        rid = df[RID].astype(str).str.replace(r"\D", "", regex=True) if RID in df.columns else None
+        if rid is None:
+            raise ValueError("no race id")
+        ok = rid.str.len() >= 16
+        days = rid.str[:8]
+        places = df["場所"].map(norm_place) if "場所" in df.columns else rid.str[8:10].map(CODE_TO_PLACE)
+        places = places.where(places.isin(JRA_PLACES), rid.str[8:10].map(CODE_TO_PLACE))
+        out = frozenset((d, pl) for d, pl, good in zip(days, places, ok) if good and isinstance(pl, str) and pl in JRA_PLACES)
+    except Exception:
+        out = frozenset()
+    if key is not None:
+        with _PLACES_LOCK:
+            _PLACES_CACHE[key] = out
+    return out
+
+
+def week_places() -> list[str]:
+    """今週の開催場（JRA_PLACES の順）: entries_in/ と ingest_in/base/ の CSV のうち、いちばん新しい開催日から
+    WEEK_SPAN_DAYS 日以内の開催日の場所。CSV が無い・読めなければ []。"""
+    from ..past_perf_indices import JRA_PLACES
+    pairs: set = set()
+    seen: set = set()
+    for d in (config.entries_in_dir(), config.ingest_in_dir() / "base"):
+        try:
+            files = sorted(p for p in d.iterdir() if p.suffix.lower() == ".csv" and p.is_file())
+        except OSError:
+            continue
+        seen.update(str(p) for p in files)
+        for p in files:
+            pairs |= _file_days(p)
+    with _PLACES_LOCK:                                              # 無くなったファイル・前の中身の覚えを捨てる
+        by_path: dict = {}
+        for key in list(_PLACES_CACHE):
+            if key[0] not in seen:
+                _PLACES_CACHE.pop(key, None)
+            else:
+                by_path.setdefault(key[0], []).append(key)
+        for keys in by_path.values():
+            for key in sorted(keys, key=lambda k: k[2])[:-1]:
+                _PLACES_CACHE.pop(key, None)
+    days = {}
+    for day, place in pairs:
+        try:
+            days.setdefault(_dt.date(int(day[:4]), int(day[4:6]), int(day[6:8])).toordinal(), set()).add(place)
+        except ValueError:
+            continue
+    if not days:
+        return []
+    last = max(days)
+    found = set().union(*(pl for o, pl in days.items() if last - o <= WEEK_SPAN_DAYS))
+    return [p for p in JRA_PLACES if p in found]
+
+
+def form_baba_place(f) -> dict | None:
+    """フォームの場所別の上書き（baba_turf_東京・baba_dirt_京都 …）→ {場所: {"turf": 値, "dirt": 値}}（値はそのまま。
+    検査は validate）。フォームを経ない POST（baba_place_shown が無い）は None（保存してある値を使う）。"""
+    from ..past_perf_indices import JRA_PLACES
+    if not f.get("baba_place_shown"):
+        return None
+    out: dict[str, dict[str, str]] = {}
+    for place in JRA_PLACES:
+        for key in ("turf", "dirt"):
+            v = (f.get(f"baba_{key}_{place}") or "").strip()
+            if v and v != "auto":
+                out.setdefault(place, {})[key] = v
+    return out
 
 
 def _int_or_none(v: str):
@@ -376,6 +492,15 @@ def make_blueprint(render) -> Blueprint:
         from ..raw_merge import pending_files
         return [p.name for p in pending_files(config.raw_dir()) if _utf8_ok(p.name)]
 
+    def place_view(q: dict, saved: dict) -> dict:
+        """場所別の上書きの欄: 今週の開催場を上に、ほかの場は折りたたみ（上書きのある場があれば開いておく）。"""
+        from ..past_perf_indices import JRA_PLACES
+        bp = q["baba_by_place"] if isinstance(q.get("baba_by_place"), dict) else saved["by_place"]
+        week = week_places()
+        others = [p for p in JRA_PLACES if p not in week]
+        return {"bp": bp, "bp_choices": BABA_PLACE_OPTIONS, "bp_places": JRA_PLACES, "bp_week": week,
+                "bp_others": others if week else [], "bp_other_set": [p for p in others if bp.get(p)] if week else []}
+
     def form(errors=(), q=None, status=200, raw_errors=()):
         q = q or {}
         root = config.ingest_out_dir()
@@ -386,6 +511,7 @@ def make_blueprint(render) -> Blueprint:
                 past.append({"id": d.name, "status": STATUS_LABELS[j.status] if j else past_status(d),
                              "n": sum(1 for f in _out_files(d) if f != "ingest.log")})
         picks = {k: set(q.get(f"{k}_pick", [])) for k in INPUT_KINDS}
+        saved = _baba_saved()
         bad_names: list[str] = []
         listed = listed_inputs(bad_names)
         if bad_names:
@@ -394,7 +520,7 @@ def make_blueprint(render) -> Blueprint:
         return render("指数の取得", FORM_BODY, sources=[SOURCES[n] for n in ORDER], kinds=INPUT_KINDS,
                       listed=listed, errors=list(errors), running=running_job(), busy=busy(), past=past,
                       q=q, q_src=set(q.get("src", [])), q_pick=picks, min_interval=MIN_INTERVAL,
-                      baba_choices=BABA_OPTIONS, baba_saved=_baba_saved(),
+                      baba_choices=BABA_OPTIONS, baba_saved=saved, **place_view(q, saved),
                       raw_listed=raw_listed(), raw_errors=list(raw_errors)), status
 
     @bp.route("/raw_merge", methods=["POST"])
@@ -455,6 +581,8 @@ def make_blueprint(render) -> Blueprint:
         saved = _baba_saved()
         for k in ("baba_turf", "baba_dirt"):                       # フォームを経ない POST は保存してある値（無ければ 自動）
             q[k] = (f.get(k) or saved[k]).strip()
+        picked = form_baba_place(f)                                # 場所別の上書きも同じ（フォームからなら、選んだとおり）
+        q["baba_by_place"] = saved["by_place"] if picked is None else picked
         if not same_origin():
             abort(403)
         root = config.ingest_out_dir()
@@ -469,7 +597,10 @@ def make_blueprint(render) -> Blueprint:
                 job = Job(run_id, root / run_id, req)
                 job.log(f"[INFO] 取得元: {', '.join(SOURCES[s].label for s in req.sources)}")
                 if "past" in req.sources:
-                    job.log(f"[INFO] 想定馬場状態（過去SP・ST指数用）: 芝 {req.baba_turf}・ダ {req.baba_dirt}")
+                    from ..past_perf_indices import baba_text, norm_baba_by_place
+                    by_place = norm_baba_by_place(req.baba_by_place)
+                    job.log(f"[INFO] 想定馬場状態（過去SP・ST指数用）: 芝 {req.baba_turf}・ダ {req.baba_dirt}"
+                            + (f"（{baba_text(req.baba_turf, req.baba_dirt, by_place)}）" if by_place else ""))
                 for kind in INPUT_KINDS:
                     for p in paths[kind]:
                         job.log(f"[INFO] 入力（{INPUT_KINDS[kind][0]}）: {p.name}")
@@ -518,7 +649,7 @@ def make_blueprint(render) -> Blueprint:
         req = IngestRequest(sources=[s for s in q["src"] if s in SOURCES], base_paths=paths["base"],
                             lap_paths=paths["lap"], yasui_paths=paths["yasui"], keibaai_start=ks, keibaai_end=ke,
                             intervals=intervals, ext_dir=config.ext_dir() if q["to_ext"] else None,
-                            baba_turf=q["baba_turf"], baba_dirt=q["baba_dirt"])
+                            baba_turf=q["baba_turf"], baba_dirt=q["baba_dirt"], baba_by_place=q["baba_by_place"])
         return bad + validate(req), req, paths
 
     @bp.route("/job/<run_id>", methods=["GET"])

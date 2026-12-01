@@ -2,12 +2,12 @@
 
 開発再開時の「思い出し用」要約。詳細な仕様は **CLAUDE.md** を参照（コードが正、CLAUDE.md はコードに合わせて更新）。
 
-更新日: 2026-11-13
+更新日: 2026-11-30
 
 ## 流れ
 
 ```
-raw_csv/（追加分の基本CSV）─ replace の最初に統合 ─> csv_files/全場_タイムM.csv・全場_対戦M.csv（重複は後優先・最大10年）
+raw_csv/（先週分・追加分の基本CSV。置くだけ）─ replace の最初／calc_entry_hensachi・/ingest の過去SP・ST の直前に自動で統合 ─> csv_files/全場_タイムM.csv・全場_対戦M.csv（重複は後優先・最大10年）
 raw_csv/（列パッチ: レースID(新) と前走の列だけ・指数 列なし）─ 統合のあとに 全場_タイムM・全場_対戦M の両方へ横結合（空でない値で上書き）
 csv_files/（★6タブの基本CSV {地域}_タイムM / {地域}_対戦M。従来の {地域}_{指数名} も可）＋ ext_indices/（外部指数CSV群）
            ─ replace_csv_ver3.py ─> master_csv/（1頭1行。キーの部品・22条件・偏差値・順位）
@@ -34,6 +34,7 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python screen_families.py -
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python aggregate_stats_ver2.py --clean --workers 4
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python aggregate_stats_ver2.py --resume --workers 4   # 止まったら続きから
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python calc_entry_hensachi.py --merge-only --clean
+docker run --rm -v "$(pwd)":/app csv_processor_shisu python calc_entry_hensachi.py --merge-only --clean --baba-place 東京:芝=良,ダ=稍重 --baba-place 京都:芝=重,ダ=不   # 場所別の想定馬場
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --fresh
 docker run --rm -p 127.0.0.1:8000:8000 -v "$(pwd)":/app csv_processor_shisu python app.py
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python -m pytest
@@ -66,6 +67,8 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python ingest.py --sources 
 - 近5走の要約条件（2026-11-17。`past_perf_indices.recent_form`）: 馬ごとの過去走の履歴（基本CSVから。結果指数が無くても作る）の、600日以内の直近5走のうち「同じ芝ダ・距離差200以内」「同じ場所・同じ芝ダ」の走の最高着順 → `近5走同条件`・`近5走同場`（連対あり / 3着あり / 4着以下）。replace と build_db が同じ関数で付ける
 - 指数を使わない family（条件のみ。2026-11-17。`tail="NONE"`）: キーは部品の値だけ。地域ごとの基準の master 1本（タイムM → 対戦M → 先頭）・全部の行で集計して `agg_csv/agg_master_{地域}_条件のみ.csv.gz` に書き、指数の名前は「条件のみ」。照合・逆引きも1回だけ。指数の上限ゲートは掛けない。`screen_families.py --tails RBAND,HBAND,NONE` で候補に入る
 - SP・ST の3着内基準値と基準比の条件（2026-11-18。`shisu/baselines.py`）: 基準値マスタ `shisu/data/index_baseline_SP.csv`・`index_baseline_ST.csv`（芝ダ × クラス13区分 × 馬場区分 × 場所区分 × 距離帯。3着馬の指数の上位1/3カット平均・年度減衰 0.65・K=30 の縮約。L1 → L2 → L3 で引く）。replace が結果指数から作り直し（標本 2,000 件未満なら据え置き）、`master_csv/__index_baseline_*__.csv` に写す。条件は `前走SP基準比`・`前走ST基準比`・`過去SP今走基準比`・`過去ST今走基準比`・`過去SP3走順`・`過去ST3走順`（キーでは帯 `SP3走1~5位` など）。過去側は replace、出馬表側は build_db（`--baba-turf`／`--baba-dirt`）が同じ関数で付ける。その指数自身の順位を部品にした family は、その指数の master では作らない
+- 場所別の想定馬場（2026-11-30）: 出馬表側の想定の馬場状態は、全体（芝・ダ）＋ JRA 10場ごとの上書き（`baba_by_place`）。優先は 場所別 → 全体 → 出馬表の 馬場状態 の列。`--baba-place 東京:芝=良,ダ=稍重`（calc_entry_hensachi・build_db・ingest.py。何回でも）か /ingest の「場所別の上書き」（今週の開催場が上・ほかは折りたたみ）。`past_perf_settings.json`・`entries_out/past_perf_baba.json` に `by_place`（前の形も読める）。calc が使った想定を build_db が引き継いで今走の3着内基準値を引く。replace は全体も場所別も使わない（確定の馬場状態だけ）
+- raw_csv/ の自動統合（2026-11-30。`raw_merge.auto_merge`）: 先週分の基本CSV（TARGET ★6タブ・名前に「タイム」「対戦」）を raw_csv/ に置くだけ。calc_entry_hensachi と /ingest の過去SP・ST が履歴を読む直前に csv_files/全場_*.csv へ統合する（無ければ何もしない・統合できないファイルは WARN で残して続ける・残ったファイルは変化があるまで読み直さない）。master・成績表は作り直さない（過去側は次のフルリビルドから）。止めるなら calc の `--no-raw-merge`
 - 逆引き `/entries/drill`（2026-11-16）: 条件（地域・指数・family・スキーム・オッズ帯・結合データ）に当たった過去の馬を master_csv から集計と同じ規則で取り出す。TARGET 貼付用のレースID（18桁・16桁。全件／好走／凡走）・コア分布サマリー・明細・CSV
 - 危険条件メモ（2026-11-16）: 逆引きページで書く → `condition_notes.json`（DB の外。`NOTES_PATH`）→ 条件ヒット馬・WEDGE 一覧の「危険条件メモ / 調査」の列に赤の太字。地域ごと・全地域共通
 - 絶対軸・消し候補の見直し（2026-11-23。`shisu/classify.py`）: 絶対軸 = ①（件数≧10・連対率_val≧80）または ②（件数≧20・勝率_val≧40・複勝率_val≧80）で、どちらも 複勝回収値≧100 か 単勝適正回収値≧100。希少条件でも絶対軸の件数は下げない（`RARE_ABS_CNT` 廃止）。odds10u 専用の消しは「件数≧20（希少 12）・複勝率_val<20 かつ（掲示板率_val<35 または WEDGE<0.350）」（WEDGE 欠損は満たさない）。判定の入力に `wv`（勝率_val）・`wedge`（WEDGE）を追加（`classify.record` が行から rec を作る）。1行版・ベクトル版・SQL 版・条件特化ヒット・`keshi_rule`・説明文が同じ規則。`rule_settings()` が変わるので、コンパクト化した成績表は次の `aggregate --resume` で全部作り直し

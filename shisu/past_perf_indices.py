@@ -31,15 +31,21 @@ SP指数・ST指数はレースのあとに確定する値なので、そのレ�
   4. 先頭から3走・5走の平均（小数第2位を四捨五入して小数第1位まで。54.0 は 54）と最高
 
 過去側（replace_csv_ver3.py）の今走の馬場状態は、基本CSV の 馬場状態 の列（確定した実際の馬場）だけ。出馬表側の想定
-（--baba-turf / --baba-dirt・past_perf_settings.json・entries_out/past_perf_baba.json）や、想定の馬場で出した
-ext_indices/past_sp_st/ のファイルは、過去側の計算に入らない（replace を回すたびに、確定の馬場状態と result_indices/ から
-全レースを計算し直す）。
+（--baba-turf / --baba-dirt / --baba-place・past_perf_settings.json・entries_out/past_perf_baba.json。全体も場所別も）や、
+想定の馬場で出した ext_indices/past_sp_st/ のファイルは、過去側の計算に入らない（replace を回すたびに、確定の馬場状態と
+result_indices/ から全レースを計算し直す）。
+
+出馬表側の想定の馬場状態（2026-11-30〜 場所別）: 各馬の 場所 と 芝・ダ について
+  1. 場所別の指定 baba_by_place[場所][turf / dirt]（{"東京": {"turf": "良"}, "京都": {"turf": "稍・重", "dirt": "不"}}）が
+     auto 以外ならそれ
+  2. 無ければ全体の指定（baba_turf / baba_dirt）が auto 以外ならそれ
+  3. それも auto なら 馬場状態 の列（無ければ指定なし = 段階①を飛ばして②から）
 
 馬の見分け: 血統登録番号（10桁）を優先し、無ければ正規化した馬名。
 
 使う側
   replace_csv_ver3.py   過去の基本CSVの全馬について計算して master を作る。履歴を master_csv/__horse_perf_history__.csv.gz に残す
-  calc_entry_hensachi.py 出馬表の各馬について計算（--baba-turf / --baba-dirt で想定の馬場状態）
+  calc_entry_hensachi.py 出馬表の各馬について計算（--baba-turf / --baba-dirt / --baba-place で想定の馬場状態）
   /ingest・ingest.py    ベースCSVの各馬について計算し、TARGET 取込用CSV（ext_indices/past_sp_st/ にもコピー）を出す
 """
 from __future__ import annotations
@@ -58,7 +64,7 @@ import zlib
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import Callable, Iterable, Iterator, Mapping
 
 import pandas as pd
 
@@ -91,6 +97,11 @@ BABA_AUTO = "auto"
 BABA_VALUES = ("良", "稍・重", "不")
 BABA_CHOICES = (BABA_AUTO,) + BABA_VALUES
 _BABA3 = {"良": "良", "稍": "稍・重", "稍重": "稍・重", "重": "稍・重", "稍・重": "稍・重", "不": "不", "不良": "不"}
+# 場所別の想定の馬場状態（baba_by_place）: JRA の10場 × 芝（turf）・ダ（dirt）
+JRA_PLACES = ("札幌", "函館", "福島", "新潟", "東京", "中山", "中京", "京都", "阪神", "小倉")
+PLACE_SURFACES = (("turf", "芝"), ("dirt", "ダ"))           # (記録のキー, 芝・ダ の値)
+PLACE_OF_CODE = {f"{i:02d}": p for i, p in enumerate(JRA_PLACES, 1)}   # レースID(新) の9〜10桁目の場所コード → 場所
+_SURFACE_KEYS = {"turf": "turf", "芝": "turf", "dirt": "dirt", "ダ": "dirt", "ダート": "dirt"}
 
 HISTORY_FILE = "__horse_perf_history__.csv.gz"
 HISTORY_META = "__horse_perf_history__.json"
@@ -134,6 +145,107 @@ def norm_baba_choice(v) -> str:
     if b is None:
         raise ValueError(f"想定の馬場状態は {' / '.join(BABA_CHOICES)} のどれかです: {v!r}")
     return b
+
+
+def norm_place(v) -> str:
+    """場所の名前（NFKC・空白除去）。"""
+    return re.sub(r"\s+", "", _nfkc(v))
+
+
+def target_places(targets: pd.DataFrame) -> pd.Series:
+    """場所別の想定を当てる場所（target_frame の各行）: 場所 の列（NFKC・空白除去）。
+    空の行（場所 の列の無いベースCSV など）は レースID(新) の9〜10桁目の場所コード（JRA の10場）から。分からなければ ""。"""
+    if "場所" in targets.columns:
+        places = targets["場所"].map(norm_place).astype(object)
+    else:
+        places = pd.Series("", index=targets.index, dtype=object)
+    if RID in targets.columns:
+        coded = targets[RID].astype(str).str[8:10].map(PLACE_OF_CODE).fillna("").astype(object)
+        places = places.where(places != "", coded)
+    return places
+
+
+def _surface_key(v) -> str:
+    k = _SURFACE_KEYS.get(re.sub(r"\s+", "", _nfkc(v)).lower())
+    if k is None:
+        raise ValueError(f"場所別の想定の馬場状態: 芝 か ダ で指定してください: {v!r}")
+    return k
+
+
+def _place_key(v) -> str:
+    p = norm_place(v)
+    if p not in JRA_PLACES:
+        raise ValueError(f"場所別の想定の馬場状態: 知らない場所です: {v!r}（{'・'.join(JRA_PLACES)} のどれか）")
+    return p
+
+
+def norm_baba_by_place(value, norm: Callable | None = None, keep_auto: bool = False) -> dict[str, dict[str, str]]:
+    """場所別の想定の馬場状態 → {場所: {"turf": 値, "dirt": 値}}（JRA_PLACES の順。auto のものは落とす ＝ 全体の指定に従う。
+    keep_auto=True なら auto も残す: 「この場所のこの芝・ダは、前に保存した値でなく全体に従う」と書いた指定を伝えるため）。
+    値は norm（既定 norm_baba_choice = 良 / 稍・重 / 不。基準値の側は baselines.norm_baba_choice）で正規化する。
+    None は {}。形が違う・知らない場所・知らない値は ValueError。"""
+    norm = norm or norm_baba_choice
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"場所別の想定の馬場状態は {{場所: {{turf: 値, dirt: 値}}}} の形です: {value!r}")
+    got: dict[str, dict[str, str]] = {}
+    for place, d in value.items():
+        p = _place_key(place)
+        if not isinstance(d, Mapping):
+            raise ValueError(f"場所別の想定の馬場状態（{p}）は {{turf: 値, dirt: 値}} の形です: {d!r}")
+        one = got.setdefault(p, {})
+        for k, v in d.items():
+            c = norm(v)
+            if c != BABA_AUTO or keep_auto:
+                one[_surface_key(k)] = c
+    return {p: {k: got[p][k] for k, _s in PLACE_SURFACES if k in got[p]} for p in JRA_PLACES if got.get(p)}
+
+
+def parse_baba_place(items: Iterable[str] | None, norm: Callable | None = None) -> dict[str, dict[str, str]]:
+    """--baba-place の指定（複数可）→ {場所: {"turf": 値, "dirt": 値}}。書いたものだけ（auto と書いたものも残す）。
+    書式: 場所:芝=値,ダ=値（片方だけでもよい。例 東京:芝=良,ダ=稍重 ／ 京都:芝=重）。全角の ：＝，、も受ける。
+    同じ場所・同じ芝ダを2回書いたら後の値。書式が違う・知らない場所・知らない値は ValueError。"""
+    out: dict[str, dict[str, str]] = {}
+    for item in items or ():
+        text = re.sub(r"\s+", "", _nfkc(item))
+        place, sep, rest = text.partition(":")
+        pairs = [x for x in re.split(r"[,、]", rest) if x]
+        if not sep or not place or not pairs:
+            raise ValueError(f"--baba-place は 場所:芝=値,ダ=値 の形で指定してください（例 東京:芝=良,ダ=稍重）: {item!r}")
+        one = out.setdefault(_place_key(place), {})
+        for pair in pairs:                         # 1組ずつ確かめて入れる（同じ芝・ダを別の書き方で2回書いても、後の値）
+            k, eq, v = pair.partition("=")
+            if not eq or not k or not v:
+                raise ValueError(f"--baba-place は 場所:芝=値,ダ=値 の形で指定してください（例 東京:芝=良,ダ=稍重）: {item!r}")
+            one[_surface_key(k)] = (norm or norm_baba_choice)(v)
+    return {p: {k: out[p][k] for k, _s in PLACE_SURFACES if k in out[p]} for p in JRA_PLACES if out.get(p)}
+
+
+def merge_baba_place(base, override, norm: Callable | None = None) -> dict[str, dict[str, str]]:
+    """場所別の想定の重ね合わせ: override（--baba-place で書いたもの。auto も「全体に従う」という指定）に書いてある
+    (場所, 芝・ダ) はその値、書いていないものは base（保存してある値）。戻り値は auto を落とした形。"""
+    merged = {p: dict(d) for p, d in norm_baba_by_place(base, norm).items()}
+    for p, d in norm_baba_by_place(override, norm, keep_auto=True).items():
+        merged.setdefault(p, {}).update(d)
+    return norm_baba_by_place(merged, norm)
+
+
+def lenient_baba_by_place(value, norm: Callable | None = None) -> dict[str, dict[str, str]]:
+    """保存してあるファイルの 場所別の想定（読めない場所・値は1つずつ捨てる。形が違えば {}）。"""
+    if not isinstance(value, Mapping):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for place, d in value.items():
+        if not isinstance(d, Mapping):
+            continue
+        for k, v in d.items():
+            try:
+                for p, one in norm_baba_by_place({place: {k: v}}, norm).items():
+                    out.setdefault(p, {}).update(one)
+            except (ValueError, TypeError):
+                continue
+    return norm_baba_by_place(out, norm)
 
 
 _NAME_MARK = re.compile(r"^(?:[\(\[（［【〔<＜][^\)\]）］】〕>＞]{1,3}[\)\]）］】〕>＞]|[○□◎▲△☆★◇])+")
@@ -691,22 +803,36 @@ class Computed:
         return out
 
 
-def resolve_baba(targets: pd.DataFrame, baba_turf: str = BABA_AUTO, baba_dirt: str = BABA_AUTO) -> pd.Series:
-    """今走の馬場状態3区分。指定（良 / 稍・重 / 不）があれば、その芝・ダのレースはその値。auto なら列の値（無ければ ""）。"""
+def resolve_baba(targets: pd.DataFrame, baba_turf: str = BABA_AUTO, baba_dirt: str = BABA_AUTO,
+                 baba_by_place: Mapping[str, Mapping[str, str]] | None = None) -> pd.Series:
+    """今走の馬場状態3区分。各行の 場所 と 芝・ダ について、
+    1. 場所別の指定 baba_by_place[場所][turf / dirt]（良 / 稍・重 / 不）があればその値
+    2. 無ければ全体の指定（baba_turf / baba_dirt）があればその値
+    3. どちらも auto なら列の値（無ければ ""）。
+    場所は target_places（場所 の列。空なら レースID(新) の場所コード）。"""
     turf, dirt = norm_baba_choice(baba_turf), norm_baba_choice(baba_dirt)
+    by_place = norm_baba_by_place(baba_by_place)
     b = targets["馬場"].astype(object)
     if turf != BABA_AUTO:
         b = b.where(targets["芝・ダ"] != "芝", turf)
     if dirt != BABA_AUTO:
         b = b.where(targets["芝・ダ"] != "ダ", dirt)
+    if by_place:
+        places = target_places(targets)
+        for place, d in by_place.items():
+            here = places == place
+            for key, surface in PLACE_SURFACES:
+                if key in d:
+                    b = b.where(~(here & (targets["芝・ダ"] == surface)), d[key])
     return b
 
 
 def compute(targets: pd.DataFrame, history: History, baba_turf: str = BABA_AUTO, baba_dirt: str = BABA_AUTO,
-            kinds: Iterable[str] = KINDS) -> Computed:
-    """targets（target_frame の結果）の各行について8指数を計算する。"""
+            kinds: Iterable[str] = KINDS, baba_by_place: Mapping[str, Mapping[str, str]] | None = None) -> Computed:
+    """targets（target_frame の結果）の各行について8指数を計算する。
+    baba_turf・baba_dirt・baba_by_place は今走の馬場状態の想定（resolve_baba。出馬表側だけが渡す）。"""
     kinds = [k for k in KINDS if k in set(kinds)]
-    baba = resolve_baba(targets, baba_turf, baba_dirt).tolist()
+    baba = resolve_baba(targets, baba_turf, baba_dirt, baba_by_place).tolist()
     days = [date_ordinal(str(d)) for d in targets["日付"].tolist()]
     ids, names = targets["馬ID"].tolist(), targets["馬名"].tolist()
     surfaces = targets["芝・ダ"].tolist()
@@ -1043,26 +1169,35 @@ def history_frame(csv_dir: Path | str | None = None, result_dir: Path | str | No
 # ---------------------------------------------------------------------------
 # 想定の馬場状態の設定（/ingest の画面で選んだ値を、calc_entry_hensachi が既定として読む）
 # ---------------------------------------------------------------------------
-def load_settings(path: Path | str | None = None) -> dict[str, str]:
-    """{'baba_turf': …, 'baba_dirt': …}。ファイルが無い・読めない・値が違えば auto。"""
+def load_settings(path: Path | str | None = None) -> dict:
+    """{'baba_turf': …, 'baba_dirt': …, 'by_place': {場所: {'turf': …, 'dirt': …}}}。
+    ファイルが無い・読めない・値が違えば auto（場所別は、読めない場所・値だけ捨てる）。
+    by_place の無い前の形（baba_turf / baba_dirt だけ）のファイルは、場所別の指定なしとして読む。"""
     p = Path(path) if path is not None else config.past_perf_settings_path()
-    out = {"baba_turf": BABA_AUTO, "baba_dirt": BABA_AUTO}
+    out: dict = {"baba_turf": BABA_AUTO, "baba_dirt": BABA_AUTO, "by_place": {}}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return out
     if isinstance(data, dict):
-        for k in out:
+        for k in ("baba_turf", "baba_dirt"):
             try:
                 out[k] = norm_baba_choice(data.get(k))
             except ValueError:
                 pass
+        out["by_place"] = lenient_baba_by_place(data.get("by_place"))
     return out
 
 
-def save_settings(baba_turf: str, baba_dirt: str, path: Path | str | None = None) -> Path:
+def _baba_record(baba_turf: str, baba_dirt: str, by_place=None) -> dict:
+    return {"baba_turf": norm_baba_choice(baba_turf), "baba_dirt": norm_baba_choice(baba_dirt),
+            "by_place": norm_baba_by_place(by_place)}
+
+
+def save_settings(baba_turf: str, baba_dirt: str, path: Path | str | None = None, by_place=None) -> Path:
+    """想定の馬場状態（全体の 芝・ダ と、場所別の上書き）を保存する。知らない値は ValueError（何も書かない）。"""
     p = Path(path) if path is not None else config.past_perf_settings_path()
-    data = {"baba_turf": norm_baba_choice(baba_turf), "baba_dirt": norm_baba_choice(baba_dirt)}
+    data = _baba_record(baba_turf, baba_dirt, by_place)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".part")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -1073,40 +1208,53 @@ def save_settings(baba_turf: str, baba_dirt: str, path: Path | str | None = None
 USED_BABA_FILE = "past_perf_baba.json"
 
 
-def save_used_baba(out_dir: Path | str, baba_turf: str, baba_dirt: str) -> Path:
-    """calc_entry_hensachi が 過去SP・ST の計算に使った想定の馬場状態を、出力のフォルダ（entries_out/）に残す。
+def save_used_baba(out_dir: Path | str, baba_turf: str, baba_dirt: str, by_place=None) -> Path:
+    """calc_entry_hensachi が 過去SP・ST の計算に使った想定の馬場状態（全体と場所別）を、出力のフォルダ（entries_out/）に残す。
     build_db が同じ想定で今走の基準値を引くため（同じ引数を2つのコマンドに付け忘れても食い違わない）。"""
     p = Path(out_dir) / USED_BABA_FILE
+    data = _baba_record(baba_turf, baba_dirt, by_place)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".part")
-    tmp.write_text(json.dumps({"baba_turf": norm_baba_choice(baba_turf), "baba_dirt": norm_baba_choice(baba_dirt)},
-                              ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, p)
     return p
 
 
-def load_used_baba(entries_dir: Path | str) -> dict[str, str] | None:
-    """save_used_baba の記録。無い・読めない・知らない値なら None。"""
+def load_used_baba(entries_dir: Path | str) -> dict | None:
+    """save_used_baba の記録（baba_turf・baba_dirt・by_place）。無い・読めない・知らない値なら None。
+    by_place の無い前の形の記録は、場所別の指定なしとして読む。"""
     try:
         data = json.loads((Path(entries_dir) / USED_BABA_FILE).read_text(encoding="utf-8"))
-        return {"baba_turf": norm_baba_choice(data["baba_turf"]), "baba_dirt": norm_baba_choice(data["baba_dirt"])}
-    except (OSError, ValueError, KeyError, TypeError):
+        return _baba_record(data["baba_turf"], data["baba_dirt"], data.get("by_place"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
-def baba_text(baba_turf: str, baba_dirt: str) -> str:
+def baba_text(baba_turf: str, baba_dirt: str, by_place=None, norm: Callable | None = None) -> str:
+    """想定の馬場状態の表示。場所別の指定が無ければ「芝 自動・ダ 良」、あれば
+    「全体: 芝 自動・ダ 自動 ／ 場所別: 東京(芝 良・ダ 良), 京都(芝 稍・重・ダ 不)」。"""
+    norm = norm or norm_baba_choice
+
     def one(v: str) -> str:
         return "自動" if v == BABA_AUTO else v
-    return f"芝 {one(norm_baba_choice(baba_turf))}・ダ {one(norm_baba_choice(baba_dirt))}"
+    whole = f"芝 {one(norm(baba_turf))}・ダ {one(norm(baba_dirt))}"
+    places = norm_baba_by_place(by_place, norm)
+    if not places:
+        return whole
+    names = dict((k, label) for k, label in PLACE_SURFACES)
+    each = ", ".join(f"{p}({'・'.join(f'{names[k]} {v}' for k, v in d.items())})" for p, d in places.items())
+    return f"全体: {whole} ／ 場所別: {each}"
 
 
 __all__ = [
     "INDICATORS", "KEYS", "KEY_TO_INDICATOR", "EXT_FOLDER", "KINDS", "WINDOW_DAYS", "DIST_TOL", "BABA_AUTO", "BABA_CHOICES",
     "HISTORY_FILE", "HISTORY_META", "HISTORY_COLUMNS", "ResultFile", "History", "Computed",
     "find_result_files", "load_results", "parse_result_text", "target_frame", "history_rows", "select_runs", "aggregate",
-    "compute", "resolve_baba", "age_limited", "baba3", "norm_baba_choice", "base_csv_paths", "source_signature",
+    "compute", "resolve_baba", "target_places", "PLACE_OF_CODE", "age_limited", "baba3", "norm_baba_choice", "base_csv_paths", "source_signature",
     "build_history_frame", "save_history", "load_history_cache", "get_history", "has_result_files",
-    "load_settings", "save_settings", "baba_text", "stage_text", "STAGE_LABELS", "STAGE_RULE", "MIN_RUNS_OLDER",
+    "load_settings", "save_settings", "save_used_baba", "load_used_baba", "USED_BABA_FILE", "baba_text",
+    "JRA_PLACES", "PLACE_SURFACES", "norm_place", "norm_baba_by_place", "parse_baba_place", "merge_baba_place",
+    "lenient_baba_by_place", "stage_text", "STAGE_LABELS", "STAGE_RULE", "MIN_RUNS_OLDER",
     "MIN_RUNS_LIMITED", "LIMITED_STAGE", "column_notes", "recent_form", "RECENT_COLUMNS",
     "RECENT_RUNS", "RECENT_DIST_TOL", "history_frame",
 ]

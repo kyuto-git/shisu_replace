@@ -229,16 +229,36 @@ def resolve_baba(cli_turf, cli_dirt, settings_path=None) -> tuple[str, str, str]
     return out[0], out[1], "・".join(dict.fromkeys(src))
 
 
+def resolve_baba_place(cli_items, settings_path=None, base=None) -> tuple[dict, str]:
+    """場所別の想定の馬場状態 → ({場所: {"turf": 値, "dirt": 値}}, どこから決めたか)。
+    --baba-place で書いた (場所, 芝・ダ) はその値（自動 と書けば「全体の指定に従う」）、書かなかったものは base
+    （一部の指数だけの差し替えのときの、前の計算の記録）→ base が None なら設定ファイル（/ingest の画面で保存した値）。
+    書式・場所・値が違えば ValueError。"""
+    from shisu import past_perf_indices as PP
+    cli = PP.parse_baba_place(cli_items)
+    saved = PP.norm_baba_by_place(base) if base is not None else PP.load_settings(settings_path)["by_place"]
+    merged = PP.merge_baba_place(saved, cli)
+    kept = any(k not in cli.get(place, {}) for place, d in merged.items() for k in d)     # 保存してある値が残っているか
+    src = (["引数"] if cli else []) + ([("前の計算の記録" if base is not None else "設定ファイル")] if kept else [])
+    return merged, "・".join(src) or "指定なし"
+
+
 def past_perf_lookups(raws: dict, baba_turf: str = "auto", baba_dirt: str = "auto", csv_dir=None, result_dir=None,
-                      master_dir=None, only: Iterable[str] | None = None, log=print) -> dict:
+                      master_dir=None, only: Iterable[str] | None = None, log=print, baba_by_place=None,
+                      raw_dir=None) -> dict:
     """出馬表の各馬の 過去SP・ST の8指数（結果指数から計算）→ {正式名: ExtLookup}。結果指数も履歴も無ければ {}。
     履歴は master_csv/__horse_perf_history__.csv.gz（replace が書く。元の基本CSV・結果指数が変わっていれば作り直す）。
-    今走の馬場状態は、指定（良 / 稍・重 / 不）があればその芝・ダのレースはその値、auto なら出馬表の 馬場状態 の列（無ければ指定なし）。
+    raw_dir を渡すと、履歴を読む前に、そこ（raw_csv/）の未統合の基本CSVを csv_dir（csv_files/）に統合する
+    （raw_merge.auto_merge。無ければ何もしない。統合できなくても [WARN] を出して続ける）。
+    今走の馬場状態は、場所別の指定（baba_by_place）→ 全体の指定（良 / 稍・重 / 不）→ auto なら出馬表の 馬場状態 の列（無ければ指定なし）。
     only を渡すと、その指数だけ（1つも無ければ何も読まない）。"""
     from shisu import past_perf_indices as PP
     names = [n for n in PP.INDICATORS if only is None or n in set(only)]
     if not names or not raws:
         return {}
+    if raw_dir is not None:
+        from shisu import raw_merge
+        raw_merge.auto_merge(raw_dir, csv_dir if csv_dir is not None else config.csv_dir(), log, master_dir=master_dir)
     history = PP.get_history(csv_dir, result_dir, master_dir, log=log)
     if history is None or not history.has_results:        # 結果指数のある走が無ければ、8指数は作れない
         return {}
@@ -248,8 +268,12 @@ def past_perf_lookups(raws: dict, baba_turf: str = "auto", baba_dirt: str = "aut
                 log(note)
     targets = pd.concat([PP.target_frame(raw) for raw in raws.values()], ignore_index=True)
     kinds = {PP.INDICATORS[n][0] for n in names}
-    comp = PP.compute(targets, history, baba_turf, baba_dirt, kinds)
-    log(f"[INFO] 過去SP・ST: 想定の馬場状態 {PP.baba_text(baba_turf, baba_dirt)}・{len(targets)} 頭")
+    by_place = PP.norm_baba_by_place(baba_by_place)
+    comp = PP.compute(targets, history, baba_turf, baba_dirt, kinds, baba_by_place=by_place)
+    log(f"[INFO] 過去SP・ST: 想定の馬場状態 {PP.baba_text(baba_turf, baba_dirt, by_place)}・{len(targets)} 頭")
+    absent = [place for place in by_place if place not in set(PP.target_places(targets))]
+    if absent:                                 # 先週の設定が残っているときなどに気づけるように
+        log(f"[INFO] 過去SP・ST: 場所別の想定のうち {'・'.join(absent)} は、今回の出馬表に無い場所です（使われません）")
     for kind in PP.KINDS:
         if kind in kinds:
             log(f"[INFO] 過去{kind}: {PP.stage_text(comp.stages[kind])}")
@@ -497,6 +521,16 @@ def main(argv=None) -> int:
                     help="過去SP・ST指数の想定の馬場状態（芝）。auto = 出馬表の 馬場状態 の列（無ければ指定なし）。"
                          "省くと /ingest の画面で保存した値（past_perf_settings.json。無ければ auto）")
     ap.add_argument("--baba-dirt", default=None, metavar="{auto,良,稍・重,不}", help="同（ダ）")
+    ap.add_argument("--baba-place", action="append", default=None, metavar="場所:芝=値,ダ=値",
+                    help="場所別の想定の馬場状態（何回でも書ける。例 --baba-place 東京:芝=良,ダ=稍重 --baba-place 京都:芝=重,ダ=不。"
+                         "片方だけ 東京:芝=良 でもよい）。その場所のその芝・ダは、--baba-turf / --baba-dirt より先に使う。"
+                         "値は 良 / 稍・重 / 不 / 自動（稍重・重・稍 は 稍・重、不良 は 不）。自動 = 全体の指定に従う。"
+                         "書かなかった場所は /ingest の画面で保存した値（無ければ全体の指定に従う）。"
+                         "使った想定は entries_out/past_perf_baba.json に残り、build_db.py が同じ想定で基準値を引く")
+    ap.add_argument("--raw-dir", default=None,
+                    help="未統合の過去基本CSVのフォルダ（既定は --csv-dir の隣の raw_csv）。過去SP・ST の計算の前に、"
+                         "ここにファイルがあれば csv_files/全場_*.csv に自動で統合する（済んだものは merged_done/ へ）")
+    ap.add_argument("--no-raw-merge", action="store_true", help="raw_csv/ の未統合ファイルを自動で統合しない")
     ap.add_argument("--result-dir", default=str(config.result_indices_dir()),
                     help="結果指数（SP指数・ST指数）のフォルダ（既定 result_indices）")
     ap.add_argument("--csv-dir", default=str(config.csv_dir()), help="過去の基本CSVのフォルダ（過去走の履歴を作り直すとき）")
@@ -526,14 +560,32 @@ def main(argv=None) -> int:
         baba_turf, baba_dirt, baba_from = resolve_baba(
             args.baba_turf if args.baba_turf is not None or not used_before else used_before["baba_turf"],
             args.baba_dirt if args.baba_dirt is not None or not used_before else used_before["baba_dirt"])
+        baba_place, place_from = resolve_baba_place(args.baba_place, base=used_before["by_place"] if used_before else None)
     except ValueError as e:
-        print(f"[ERROR] --baba-turf / --baba-dirt: {e}", file=sys.stderr)
+        print(f"[ERROR] --baba-turf / --baba-dirt / --baba-place: {e}", file=sys.stderr)
         return 2
+    from shisu import raw_merge
+    raw_dir = None if args.no_raw_merge else (args.raw_dir or raw_merge.default_raw_dir(args.csv_dir))
 
     def perf(only=None) -> dict:
         if args.no_past_perf:
             return {}
-        return past_perf_lookups(raws, baba_turf, baba_dirt, args.csv_dir, args.result_dir, args.master_dir, only=only)
+        merge_from = raw_dir
+        mine = set(PP.INDICATORS) & set(only or ())
+        if only is not None and merge_from is not None and mine != set(PP.INDICATORS):
+            # 過去SP・ST の一部だけ（または他の指数だけ）の差し替えでは統合しない: 統合すると履歴が変わり、差し替えない
+            # 過去SP・ST の値（前の履歴で計算したもの）と、同じファイルの中でそろわなくなる
+            merge_from = None
+            try:
+                waiting = raw_merge.pending_files(raw_dir) if mine else []
+            except OSError:
+                waiting = []
+            if waiting:
+                print(f"[INFO] raw_csv/ に未統合のファイルが {len(waiting)} 本ありますが、過去SP・ST の一部の指数だけの差し替えでは"
+                      "統合しません（差し替えない指数の値と、元の履歴がそろわなくなるため）。次の全部の計算"
+                      "（--merge-only。または8指数とも --indicators に書いた差し替え）で統合します")
+        return past_perf_lookups(raws, baba_turf, baba_dirt, args.csv_dir, args.result_dir, args.master_dir, only=only,
+                                 baba_by_place=baba_place, raw_dir=merge_from)
 
     files = sorted(Path(args.in_dir).glob("*.csv"))
     if not files:
@@ -563,13 +615,15 @@ def main(argv=None) -> int:
             lookups = {} if args.no_ext else load_ext(Path(args.ext_dir), only=targets)
             computed = perf(only=targets)
             if computed:                               # 過去SP・ST を計算し直した: 使った想定を残す（build_db が読む）
-                now = {"baba_turf": PP.norm_baba_choice(baba_turf), "baba_dirt": PP.norm_baba_choice(baba_dirt)}
+                now = {"baba_turf": PP.norm_baba_choice(baba_turf), "baba_dirt": PP.norm_baba_choice(baba_dirt),
+                       "by_place": PP.norm_baba_by_place(baba_place)}       # 全体も場所別も同じ想定か
                 if used_before is None or used_before == now or set(PP.INDICATORS) <= set(targets):
-                    PP.save_used_baba(out_dir, baba_turf, baba_dirt)
+                    PP.save_used_baba(out_dir, baba_turf, baba_dirt, baba_place)
                 else:                                  # 8指数の一部だけを、前と違う想定で計算し直した: 記録は前のまま
+                    before = PP.baba_text(used_before["baba_turf"], used_before["baba_dirt"], used_before["by_place"])
                     print(f"[WARN] 過去SP・ST: {'・'.join(t for t in targets if t in PP.INDICATORS)} だけを、前と違う想定の馬場状態"
-                          f"（{PP.baba_text(baba_turf, baba_dirt)}）で計算し直しました。ほかの 過去SP・ST の指数は前の想定"
-                          f"（{PP.baba_text(used_before['baba_turf'], used_before['baba_dirt'])}）の値のままで、build_db もその想定で"
+                          f"（{PP.baba_text(baba_turf, baba_dirt, baba_place)}）で計算し直しました。ほかの 過去SP・ST の指数は前の想定"
+                          f"（{before}）の値のままで、build_db もその想定で"
                           "基準値を引きます。想定をそろえるには --merge-only --clean で全部計算し直してください")
             lookups.update(computed)                   # 計算した値を優先（ext_indices/past_sp_st のファイルより）
             if refresh_indicators(raws, merged_path, targets, lookups):
@@ -585,9 +639,10 @@ def main(argv=None) -> int:
         print(f"[ERROR] 過去SP・ST の計算: {type(e).__name__}: {e}", file=sys.stderr)
         computed, rc = {}, 1
     if computed:
-        print(f"[INFO] 過去SP・ST: 想定の馬場状態は {baba_from} から")
+        print(f"[INFO] 過去SP・ST: 想定の馬場状態は {baba_from} から"
+              + (f"（場所別は {place_from} から）" if baba_place or args.baba_place else ""))
         lookups.update(computed)                       # 計算した値を優先（ext_indices/past_sp_st のファイルより）
-        PP.save_used_baba(out_dir, baba_turf, baba_dirt)   # build_db が同じ想定で今走の基準値を引く
+        PP.save_used_baba(out_dir, baba_turf, baba_dirt, baba_place)   # build_db が同じ想定（全体・場所別）で今走の基準値を引く
     else:
         (out_dir / PP.USED_BABA_FILE).unlink(missing_ok=True)   # 過去SP・ST を計算していない出力に、前の想定を残さない
     for p, raw in raws.items():

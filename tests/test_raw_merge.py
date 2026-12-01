@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import time
@@ -14,6 +15,13 @@ sys.path.insert(0, str(Path(__file__).parent))
 import synth  # noqa: E402
 
 from shisu import raw_merge as rm  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _own_base_dir(tmp_path, monkeypatch):
+    """既定の場所（master_csv/ など）を、このテストの一時フォルダの中に向ける（自動統合は master_csv/ の履歴の有無を見る。
+    手元の本物の master_csv/ に左右されないように）。"""
+    monkeypatch.setenv("SHISU_BASE_DIR", str(tmp_path / "base_default"))
 
 
 def rows(year: int, races: int = 1, heads: int = 10, value: int = 50, day: str = "1025") -> pd.DataFrame:
@@ -370,3 +378,321 @@ def test_web_accepts_patch_upload(client, tmp_path):
                     content_type="multipart/form-data")
     assert r.status_code == 400 and "列パッチなら" in r.get_data(as_text=True)
     assert not (tmp_path / "raw_csv" / "202611.csv").exists()                          # 受け付けないファイルは消す
+
+
+# ---------------------------------------------------------------- 自動統合（過去SP・ST の計算の前。2026-11-30〜）
+def test_auto_merge_merges_pending_files_and_skips_when_there_are_none(tmp_path, monkeypatch):
+    csv_dir, raw = tmp_path / "csv_files", tmp_path / "raw_csv"
+    logs = []
+    assert rm.auto_merge(raw, csv_dir, logs.append) == [] and logs == [] and not csv_dir.exists()    # raw_csv/ が無い
+    raw.mkdir()
+    (raw / "merged_done").mkdir()
+    _write(rows(2024), raw / "merged_done" / "タイム_済み.csv")
+    (raw / "メモ.txt").write_text("x", encoding="utf-8")
+    with monkeypatch.context() as m:                                    # 未統合の CSV が無ければ、統合の処理を呼ばない
+        m.setattr(rm, "merge_raw", lambda *a, **k: (_ for _ in ()).throw(AssertionError("統合した")))
+        assert rm.auto_merge(raw, csv_dir, logs.append) == [] and logs == []
+    _write(rows(2025), raw / "先週_タイムM.csv", mtime=1000)
+    _write(rows(2025, value=60), raw / "先週_対戦M.csv", mtime=2000)
+    res = rm.auto_merge(raw, csv_dir, logs.append)
+    assert [r.kind for r in res] == ["タイムM", "対戦M"] and all(len(r.moved) == 1 for r in res)
+    assert logs[0] == ("[INFO] raw_csv/ に未統合のファイルが 2 本あります（先週_タイムM.csv・先週_対戦M.csv）。"
+                       "csv_files/全場_*.csv に自動で統合します")
+    assert logs[-1] == "[INFO] raw_csv/ の自動統合: 2 本を統合して raw_csv/merged_done/ に移しました（先週_タイムM.csv・先週_対戦M.csv）"
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 10 and len(read(csv_dir / "全場_対戦M.csv")) == 10
+    assert rm.pending_files(raw) == [] and not (raw / rm.AUTO_SKIP_FILE).exists()
+    logs.clear()
+    assert rm.auto_merge(raw, csv_dir, logs.append) == [] and logs == []                             # 2回目は何もしない
+    # ファイルが多いときは、名前は5本まで
+    for i in range(7):
+        _write(rows(2026, day=f"01{i + 10}"), raw / f"追加{i}_タイムM.csv", mtime=3000 + i)
+    rm.auto_merge(raw, csv_dir, logs.append)
+    assert "未統合のファイルが 7 本あります（追加0_タイムM.csv・追加1_タイムM.csv・追加2_タイムM.csv・追加3_タイムM.csv・追加4_タイムM.csv ほか2本）" in logs[0]
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 80
+
+
+def test_auto_merge_remembers_leftovers_until_something_changes(tmp_path, monkeypatch):
+    """統合できずに残ったファイル（当たらない列パッチ・種類の分からない基本CSV・読めないCSV）は、raw_csv/ と 全場_*.csv が
+    そのままなら読み直さない（残っていることだけ知らせる）。どちらかが変われば、もう一度試す。"""
+    csv_dir, raw = tmp_path / "csv_files", tmp_path / "raw_csv"
+    _write(rows(2025), csv_dir / "全場_タイムM.csv")
+    _write(rows(2025), csv_dir / "全場_対戦M.csv")
+    _write(patch_rows(rows(2026), 前走場所="東京"), raw / "前走.csv")                 # 2026年の行はまだ無い → 当たらない
+    _write(rows(2026), raw / "202610.csv")                                           # 名前で種類が分からない基本CSV
+    logs = []
+    res = rm.auto_merge(raw, csv_dir, logs.append)
+    assert len(res) == 1 and not res[0].moved and any("名前から タイムM か 対戦M か分からない" in m for m in logs)
+    assert "自動統合: 0 本を統合して raw_csv/merged_done/ に移しました。統合できずに raw_csv/ に残したファイル 2 本: " in logs[-1]
+    skip = raw / rm.AUTO_SKIP_FILE
+    assert skip.exists() and sorted(p.name for p in rm.pending_files(raw)) == ["202610.csv", "前走.csv"]   # 覚えは統合の対象にならない
+    logs.clear()
+    with monkeypatch.context() as m:
+        m.setattr(rm, "merge_raw", lambda *a, **k: (_ for _ in ()).throw(AssertionError("読み直した")))
+        assert rm.auto_merge(raw, csv_dir, logs.append) == []
+    assert len(logs) == 1 and logs[0].startswith("[WARN] raw_csv/ に、前に統合できなかったファイルが 2 本残っています（")
+    # 名前を直した（＝ raw_csv/ が変わった）: もう一度統合する。パッチも今度は当たる
+    (raw / "202610.csv").rename(raw / "202610_タイムM.csv")
+    logs.clear()
+    rm.auto_merge(raw, csv_dir, logs.append)
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 20 and any("未統合のファイルが 2 本" in m for m in logs)
+    assert [p.name for p in rm.pending_files(raw)] == ["前走.csv"] and skip.exists()   # 対戦M にまだ無いので、パッチは残る
+    logs.clear()
+    assert rm.auto_merge(raw, csv_dir, logs.append) == [] and "前に統合できなかったファイルが 1 本残っています（前走.csv）" in logs[0]
+    # 統合先が変わった（ほかの手段で 対戦M に行が入った）: もう一度試して、今度は全部当たる
+    _write(pd.concat([rows(2025), rows(2026)], ignore_index=True), csv_dir / "全場_対戦M.csv")
+    logs.clear()
+    rm.auto_merge(raw, csv_dir, logs.append)
+    assert rm.pending_files(raw) == [] and not skip.exists() and (raw / "merged_done" / "前走.csv").exists()
+    assert set(read(csv_dir / "全場_対戦M.csv")["前走場所"]) == {"", "東京"}
+    # 覚えが壊れていても、ふつうに統合を試す
+    _write(rows(2026), raw / "202611.csv")
+    skip.write_text("こわれた", encoding="utf-8")
+    logs.clear()
+    rm.auto_merge(raw, csv_dir, logs.append)
+    assert any("未統合のファイルが 1 本" in m for m in logs) and json.loads(skip.read_text(encoding="utf-8"))["files"][0][0] == "202611.csv"
+    # 覚えは 名前・大きさ・更新時刻 と、2本の統合先それぞれ（検証の指摘: どれか1つを見なくても通っていた）
+    left = raw / "202611.csv"
+
+    def retried():
+        logs.clear()
+        rm.auto_merge(raw, csv_dir, logs.append)
+        return any("未統合のファイルが 1 本あります" in m for m in logs)
+    assert not retried() and "前に統合できなかったファイルが 1 本残っています" in logs[0]
+    st = left.stat()
+    os.utime(left, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))               # 同じ大きさ・更新時刻だけ違う
+    assert retried() and not retried()
+    st = left.stat()
+    left.write_bytes(left.read_bytes() + b"\r\n")                                     # 大きさだけ違う（更新時刻は戻す）
+    os.utime(left, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert retried() and not retried()
+    for name in ("全場_タイムM.csv", "全場_対戦M.csv"):                                # 統合先のどちらが変わっても
+        t = csv_dir / name
+        st = t.stat()
+        os.utime(t, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        assert retried() and not retried(), name
+
+
+def test_auto_merge_keeps_a_file_that_arrives_during_the_merge_for_the_next_run(tmp_path, monkeypatch):
+    """統合の間に置かれたファイル（今回は試していない）を「統合できなかったファイル」として覚えない（検証の指摘:
+    覚えに入って、ほかの何かが変わるまでずっと読まれなかった）。"""
+    csv_dir, raw = tmp_path / "csv_files", tmp_path / "raw_csv"
+    _write(rows(2025), csv_dir / "全場_タイムM.csv")
+    _write(rows(2025), csv_dir / "全場_対戦M.csv")
+    _write(rows(2026), raw / "先週_対戦M.csv")
+    real = rm.merge_raw
+
+    def slow(*a, **k):
+        out = real(*a, **k)
+        _write(rows(2026), raw / "先週_タイムM.csv")                                   # 統合が終わるまでのあいだに置かれた
+        return out
+    logs = []
+    with monkeypatch.context() as m:
+        m.setattr(rm, "merge_raw", slow)
+        rm.auto_merge(raw, csv_dir, logs.append)
+    assert "1 本を統合して" in logs[-1] and "残したファイル" not in logs[-1] and not (raw / rm.AUTO_SKIP_FILE).exists()
+    logs.clear()
+    rm.auto_merge(raw, csv_dir, logs.append)                                           # 次の実行で統合する
+    assert any("未統合のファイルが 1 本あります（先週_タイムM.csv）" in m for m in logs)
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 20 and rm.pending_files(raw) == []
+
+
+def test_auto_merge_does_not_create_a_new_merged_file_that_would_replace_the_history(tmp_path):
+    """csv_files/ に 全場_タイムM.csv が無い場所（地域別の基本CSV・全場_対戦M.csv だけ）で自動統合すると、今回の分だけの
+    全場_タイムM.csv ができ、過去走の履歴（全場_タイムM → 全場_対戦M → 地域別 の順に読む）がその1本だけになる（検証の指摘）。
+    そのときは統合せずに [WARN] を出す。"""
+    from shisu import past_perf_indices as PP
+
+    def site(name, existing):
+        csv_dir, raw = tmp_path / name / "csv_files", tmp_path / name / "raw_csv"
+        for f in existing:
+            _write(rows(2025), csv_dir / f)
+        csv_dir.mkdir(parents=True, exist_ok=True)
+        return csv_dir, raw
+
+    def run(csv_dir, raw):
+        logs = []
+        return rm.auto_merge(raw, csv_dir, logs.append), logs
+    # 地域別の基本CSVだけ: タイムM も 対戦M も統合しない
+    csv_dir, raw = site("regional", ["主５場_タイムM.csv", "ローカル５場_タイムM.csv"])
+    before = [p.name for p in PP.base_csv_paths(csv_dir)]
+    for pending in ("先週_タイムM.csv", "先週_対戦M.csv"):
+        _write(rows(2026), raw / pending)
+        res, logs = run(csv_dir, raw)
+        assert res == [] and len(logs) == 1 and logs[0].startswith("[WARN] raw_csv/ に未統合のファイルが 1 本ありますが"), logs
+        assert "自動では統合しません" in logs[0] and "過去の走が消えます" in logs[0] and "主５場_タイムM.csv" in logs[0]
+        assert (raw / pending).exists() and not (raw / "merged_done").exists()
+        assert [p.name for p in PP.base_csv_paths(csv_dir)] == before and not (raw / rm.AUTO_SKIP_FILE).exists()
+        assert rm.auto_blocker([raw / pending], csv_dir)
+        (raw / pending).unlink()
+    # 全場_対戦M.csv だけ: タイムM のファイルは統合しない（履歴の元が替わる）。対戦M だけなら統合する
+    csv_dir, raw = site("taisen", ["全場_対戦M.csv"])
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    _write(rows(2026), raw / "先週_対戦M.csv")
+    res, logs = run(csv_dir, raw)
+    assert res == [] and "全場_タイムM.csv が無く" in logs[0] and "全場_対戦M.csv から" in logs[0]
+    assert len(read(csv_dir / "全場_対戦M.csv")) == 10 and not (csv_dir / "全場_タイムM.csv").exists()
+    (raw / "先週_タイムM.csv").unlink()
+    res, logs = run(csv_dir, raw)
+    assert len(read(csv_dir / "全場_対戦M.csv")) == 20 and rm.pending_files(raw) == []
+    # 全場_タイムM.csv があれば、対戦M の 全場 ファイルが新しくできても履歴の元は替わらない → 統合する
+    csv_dir, raw = site("time", ["全場_タイムM.csv"])
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    _write(rows(2026), raw / "先週_対戦M.csv")
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir) is None
+    res, logs = run(csv_dir, raw)
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 20 and len(read(csv_dir / "全場_対戦M.csv")) == 10
+    assert [p.name for p in PP.base_csv_paths(csv_dir)] == ["全場_タイムM.csv"] and rm.pending_files(raw) == []
+    # 基本CSVがまだ1本も無い場所: 今回のファイルが最初の履歴になる → 統合する。列パッチだけ・名前の分からないファイルは止めない
+    csv_dir, raw = site("empty", [])
+    _write(rows(2026), raw / "最初_タイムM.csv")
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir) is None
+    res, logs = run(csv_dir, raw)
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 10
+    csv_dir, raw = site("patch", ["主５場_タイムM.csv"])
+    _write(patch_rows(rows(2025), 前走場所="東京"), raw / "前走.csv")
+    _write(rows(2026), raw / "202610.csv")
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir) is None
+    # 基本CSVは無いが、master_csv/ に前に作った履歴が残っている場所（履歴だけを持ってきた場所）: 統合すると履歴が今回の分だけで
+    # 作り直されるので、統合しない（検証の指摘: 998 走の履歴が 35 走で上書きされた）
+    csv_dir, raw = site("history_only", [])
+    master = tmp_path / "history_only" / "master_csv"
+    master.mkdir()
+    (master / PP.HISTORY_FILE).write_bytes(b"x")
+    (master / PP.HISTORY_META).write_text(json.dumps({"version": 4, "rows": 998}), encoding="utf-8")
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    logs = []
+    assert rm.auto_merge(raw, csv_dir, logs.append, master_dir=master) == []
+    assert len(logs) == 1 and "自動では統合しません" in logs[0] and "__horse_perf_history__.csv.gz（998 走）" in logs[0]
+    assert (raw / "先週_タイムM.csv").exists() and not (csv_dir / "全場_タイムM.csv").exists()
+    (master / PP.HISTORY_META).write_text("こわれた", encoding="utf-8")            # 記録が読めなくても、履歴のファイルがあれば止める
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir, master)
+    (master / PP.HISTORY_META).write_text(json.dumps({"version": 4, "rows": 0}), encoding="utf-8")    # 空の履歴は「無い」と同じ
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir, master) is None
+    (master / PP.HISTORY_META).write_text(json.dumps({"version": 4, "rows": 998}), encoding="utf-8")
+    assert rm.auto_blocker([raw / "前走.csv", raw / "202610.csv"], csv_dir, master) is None    # 全場 を作らないファイルだけなら止めない
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir, tmp_path / "history_only" / "ほかの場所") is None
+    res = rm.auto_merge(raw, csv_dir, logs.append)                                # 既定の master_csv/（このテストの一時フォルダ）には履歴が無い
+    assert len(res) == 1 and [p.name for p in res[0].moved] == ["先週_タイムM.csv"]
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 10
+
+
+def test_auto_merge_skips_files_whose_name_cannot_be_logged(tmp_path, monkeypatch):
+    """名前を UTF-8 で書けないファイル（Windows の zip を Linux で展開した cp932 の名前）が raw_csv/ にあっても、ほかのファイルは
+    統合する（検証の指摘: 最初のログの print が例外になり、「統合に失敗」として毎回なにも統合しなかった）。
+    覚えを書けなくても、統合の結果は返す。"""
+    csv_dir, raw = tmp_path / "csv_files", tmp_path / "raw_csv"
+    _write(rows(2025), csv_dir / "全場_タイムM.csv")
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    odd = os.fsdecode(os.fsencode(str(raw)) + b"/" + "メモ_タイム".encode("cp932") + b".csv")
+    try:
+        with open(odd, "wb") as f:
+            f.write((raw / "先週_タイムM.csv").read_bytes())
+    except OSError:
+        pytest.skip("このファイルシステムには UTF-8 でない名前のファイルを作れない")
+    logs = []
+
+    def strict(msg):                                   # 端末・ログファイルと同じに、UTF-8 にできない文字で例外にする
+        msg.encode("utf-8")
+        logs.append(msg)
+    res = rm.auto_merge(raw, csv_dir, strict)
+    assert len(res) == 1 and [p.name for p in res[0].moved] == ["先週_タイムM.csv"]
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 20 and os.path.exists(odd)
+    assert any(m.startswith("[WARN] raw_csv/ に、名前を UTF-8 で読めないファイルが 1 本あります（") and "自動統合の対象から外します" in m
+               for m in logs)
+    assert not any("自動統合に失敗しました" in m for m in logs)
+    logs.clear()
+    assert rm.auto_merge(raw, csv_dir, strict) == [] and len(logs) == 1 and "名前を UTF-8 で読めないファイル" in logs[0]
+    os.remove(odd)
+    # 覚えのファイルを書けない（同じ名前のフォルダがある）ときも、統合は済んでいるので結果を返す
+    _write(rows(2027), raw / "来週_タイムM.csv")
+    _write(rows(2027), raw / "202710.csv")             # 名前で種類が分からない → 残る → 覚えを書こうとする
+    (raw / rm.AUTO_SKIP_FILE).mkdir()
+    logs.clear()
+    res = rm.auto_merge(raw, csv_dir, strict)
+    assert len(res) == 1 and [p.name for p in res[0].moved] == ["来週_タイムM.csv"] and len(read(csv_dir / "全場_タイムM.csv")) == 30
+    assert any(m.startswith(f"[WARN] raw_csv/{rm.AUTO_SKIP_FILE} を書けませんでした") for m in logs)
+    assert not any("自動統合に失敗しました" in m for m in logs)
+
+
+def test_auto_merge_never_raises(tmp_path, monkeypatch):
+    csv_dir, raw = tmp_path / "csv_files", tmp_path / "raw_csv"
+    _write(rows(2025), csv_dir / "全場_タイムM.csv")
+    kept = (csv_dir / "全場_タイムM.csv").read_bytes()
+    _write(rows(2026), raw / "追加_タイムM.csv")
+    logs = []
+    with monkeypatch.context() as m:                                    # 書き込みの失敗（満杯など）
+        m.setattr(rm.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("満杯")))
+        assert rm.auto_merge(raw, csv_dir, logs.append) == []
+    assert logs[-1].startswith("[WARN] raw_csv/ の自動統合に失敗しました（OSError: 満杯）。今の csv_files/ で計算を続けます")
+    assert "一部が更新済みのことがあります" in logs[-1] and "次の実行でもう一度統合します" in logs[-1]
+    with monkeypatch.context() as m:                                    # Ctrl-C は握りつぶさない（ロックは外れる）
+        m.setattr(rm, "merge_raw", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            rm.auto_merge(raw, csv_dir, logs.append)
+    assert not rm.MERGE_LOCK.locked()
+    assert (csv_dir / "全場_タイムM.csv").read_bytes() == kept and (raw / "追加_タイムM.csv").exists()
+    with monkeypatch.context() as m:                                    # raw_csv/ そのものが読めない
+        m.setattr(rm, "pending_files", lambda *a, **k: (_ for _ in ()).throw(PermissionError("読めない")))
+        logs.clear()
+        assert rm.auto_merge(raw, csv_dir, logs.append) == [] and "自動統合を飛ばします（PermissionError: 読めない）" in logs[0]
+    with monkeypatch.context() as m:                                    # 統合先（全場_*.csv）が読めない
+        real = rm.read_csv_any
+        m.setattr(rm, "read_csv_any", lambda p, *a, **k: (_ for _ in ()).throw(ValueError("壊れている"))
+                  if Path(p).parent == csv_dir else real(p, *a, **k))
+        logs.clear()
+        assert rm.auto_merge(raw, csv_dir, logs.append) == []
+        assert logs[-1].startswith("[WARN] raw_csv/ の自動統合に失敗しました（ValueError: 壊れている）")
+    assert (csv_dir / "全場_タイムM.csv").read_bytes() == kept and (raw / "追加_タイムM.csv").exists()
+    # 統合のボタン（/ingest）と同じロック: ほかの統合が動いているあいだは待つ
+    from shisu.ingest import web
+    assert web.RAW_LOCK is rm.MERGE_LOCK
+    import threading
+    done = []
+    with rm.MERGE_LOCK:
+        t = threading.Thread(target=lambda: done.append(rm.auto_merge(raw, csv_dir, lambda _m: None)))
+        t.start()
+        t.join(timeout=0.5)
+        assert t.is_alive() and (raw / "追加_タイムM.csv").exists()
+    t.join(timeout=30)
+    assert done and len(done[0]) == 1 and not (raw / "追加_タイムM.csv").exists()
+
+
+def test_default_raw_dir_sits_next_to_the_csv_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHISU_BASE_DIR", str(tmp_path / "base"))
+    assert rm.default_raw_dir() == tmp_path / "base" / "raw_csv"
+    assert rm.default_raw_dir(tmp_path / "base" / "csv_files") == tmp_path / "base" / "raw_csv"
+    assert rm.default_raw_dir(tmp_path / "trial" / "csv") == tmp_path / "trial" / "raw_csv"       # 試しの場所では、その隣
+
+
+def test_auto_merge_looks_again_after_waiting_for_the_lock(tmp_path):
+    """ほかの統合（ボタン）を待っているあいだにファイルが統合済みになったら、何もしない・何も出さない（待つ前の一覧で
+    統合しようとしない。検証の指摘）。"""
+    import threading
+    csv_dir, raw = tmp_path / "csv_files", tmp_path / "raw_csv"
+    _write(rows(2025), csv_dir / "全場_タイムM.csv")
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    logs, out = [], []
+    rm.MERGE_LOCK.acquire()
+    try:
+        t = threading.Thread(target=lambda: out.append(rm.auto_merge(raw, csv_dir, logs.append)))
+        t.start()
+        t.join(0.3)
+        assert t.is_alive()                                                          # 待っている
+        (raw / "merged_done").mkdir()
+        (raw / "先週_タイムM.csv").rename(raw / "merged_done" / "先週_タイムM.csv")      # ボタンのほうが統合して移した
+    finally:
+        rm.MERGE_LOCK.release()
+    t.join(10)
+    assert not t.is_alive() and out == [[]] and logs == []
+
+
+def test_web_merge_button_is_refused_while_another_merge_runs(client, tmp_path):
+    _write(rows(2025), tmp_path / "raw_csv" / "タイム_置いた.csv")
+    with rm.MERGE_LOCK:                                                 # 自動統合が動いているつもり
+        r = client.post("/ingest/raw_merge", data={"raw_pick": ["タイム_置いた.csv"]}, content_type="multipart/form-data")
+        assert r.status_code == 409 and "ほかの統合を実行中" in r.get_data(as_text=True)
+    assert (tmp_path / "raw_csv" / "タイム_置いた.csv").exists()
+    r = client.post("/ingest/raw_merge", data={"raw_pick": ["タイム_置いた.csv"]}, content_type="multipart/form-data")
+    assert r.status_code == 200 and not (tmp_path / "raw_csv" / "タイム_置いた.csv").exists()
+    assert "このボタンを押さなくても" in client.get("/ingest").get_data(as_text=True)
+

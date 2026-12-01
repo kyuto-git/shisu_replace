@@ -1379,3 +1379,144 @@ def test_cli_sequential_flag(tmp_path, monkeypatch):
     assert cli_mod.main(["--sources", "omega", "--base", str(base)]) == 0 and seen.pop("req").parallel is True
     assert cli_mod.main(["--sources", "omega", "--base", str(base), "--sequential"]) == 0
     assert seen["req"].parallel is False
+
+
+# ---------------------------------------------------------------- 過去SP・ST指数の欄（説明・場所別の想定馬場。2026-11-30〜）
+def test_ingest_page_explains_the_past_index_inputs_and_logic(web_app):
+    """画面だけを見て運用できるように: 必要なファイルと置き場所・算出ロジック・想定馬場の優先順位が書いてある。"""
+    c, _web = web_app
+    page = c.get("/ingest").get_data(as_text=True)
+    for text in ("過去SP・ST指数に必要なファイルと置き場所",
+                 "<code>result_indices/</code>", "<code>SP*.csv</code>", "<code>speed*.zip</code>", "<code>st_se*.csv</code>",
+                 "<code>st_se*.zip</code>",
+                 "<code>raw_csv/</code>", "TARGET ★6タブ", "ここに置くだけ", "<code>csv_files/</code> へ自動で統合",
+                 "<code>raw_csv/merged_done/</code> に移ります", "<code>全場_タイムM.csv</code>", "手で動かす必要はありません",
+                 "算出ロジック", "600日以内", "取消・除外・障害は除く", "同じ芝ダ・距離差400m以内・同じ馬場状態3区分",
+                 "古馬戦は最低3走", "2歳戦・3歳限定戦は最低1走", "直近3走・5走", "8指数",
+                 "場所別の上書き → 全体の設定 → 出馬表の 馬場状態 の列", "確定の馬場状態で計算し直します",
+                 "このボタンを押さなくても",
+                 "地域別の基本CSV（または <code>全場_対戦M.csv</code>）だけがある場所では", "自動では統合せず警告を出します",
+                 "<code>csv_files/</code> が空で、前に作った履歴も無ければ、そのまま統合します",
+                 "履歴だけが <code>master_csv/</code> に残っている場所でも統合しません",
+                 # 検証の指摘: 想定の馬場は段階③にも効く・保存されるのは 過去SP・ST の取得元が成功したときだけ
+                 "③ 距離差400m以内（今走の馬場状態が分かれば、同じ馬場状態も）", "段階①・③の「同じ馬場状態」の判定",
+                 "取得元「過去SP・ST指数」にチェックして実行し、成功すると全体・場所別とも保存され",
+                 "ほかの取得元だけの実行・失敗した実行では保存しません"):
+        assert text in page, text
+    assert all(mark in page for mark in "①②③④⑤")
+    assert "段階①の「同じ馬場状態」" not in page and "\n実行すると全体・場所別とも保存され" not in page
+
+
+def test_week_places_come_from_entries_in_and_ingest_base(web_app, tmp_path):
+    """場所別の上書きの欄の上段に出す「今週の開催場」: entries_in/ と ingest_in/base/ の CSV の、いちばん新しい開催週の場所。"""
+    import re
+    c, web = web_app
+    from shisu import past_perf_indices as PP
+
+    def boxes():
+        page = c.get("/ingest").get_data(as_text=True)
+        return [(cls.split(), place) for cls, place in re.findall(r'<span class="bp([^"]*)" data-place="([^"]+)">', page)], page
+    assert web.week_places() == []
+    got, page = boxes()
+    assert got == [([], p) for p in PP.JRA_PLACES] and "ほかの場（" not in page and "今週の出馬表CSVがあれば" in page
+    # ingest_in/base/ のベースCSV（場所の列なし）: レースID(新) の場所コードから。いちばん新しい開催日（11/8 小倉）の週だけ
+    write_base(tmp_path / "ingest_in" / "base" / "b.csv")
+    assert web.week_places() == ["小倉"]
+    # entries_in/ の出馬表（場所の列あり）: 土・日・月の開催（3日以内）をまとめる。JRA の場でない行・古い週は入れない
+    rows = [("202511150501010101", "東京"), ("202511150801010101", "京都"), ("202511170301010101", "福島"),
+            ("202511154401010101", "大井"), ("2025111505010102", "東 京"), ("20251115", "阪神"), ("202511130901010101", "阪神")]
+    ent = pd.DataFrame([{"レースID(新)": r, "場所": pl, "馬番": "1"} for r, pl in rows])
+    f = tmp_path / "entries_in" / "shisu_20251115_1.csv"
+    f.parent.mkdir()
+    f.write_bytes(ent.to_csv(index=False).encode("cp932"))
+    (tmp_path / "entries_in" / "こわれた.csv").write_bytes(b"\x00\xff\x00,\"")          # 読めないファイル・列の無いファイルは見ない
+    (tmp_path / "entries_in" / "メモ.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    assert web.week_places() == ["福島", "東京", "京都"]
+    got, page = boxes()
+    assert got[:3] == [(["bp-week"], "福島"), (["bp-week"], "東京"), (["bp-week"], "京都")]
+    assert [p for _c, p in got[3:]] == [p for p in PP.JRA_PLACES if p not in ("福島", "東京", "京都")] and all(c == [] for c, _p in got[3:])
+    assert "今週の開催場" in page and "福島・東京・京都" in page and "ほかの場（7場）を開く" in page
+    # ファイルを書き換えれば読み直す（同じファイルは読み直さない）
+    ent2 = pd.DataFrame([{"レースID(新)": "202511220901010101", "場所": "阪神", "馬番": "1"}])
+    f.write_bytes(ent2.to_csv(index=False).encode("cp932"))
+    assert web.week_places() == ["阪神"]
+    # フォームの値 → 場所別の指定。フォームを経ない POST（印が無い）は None（保存してある値を使う）
+    assert web.form_baba_place({}) is None and web.form_baba_place({"baba_turf_東京": "良"}) is None
+    form = {"baba_place_shown": "1", "baba_turf_東京": "良", "baba_dirt_東京": "auto", "baba_dirt_京都": " 不 ", "baba_turf_小倉": "",
+            "baba_turf_大井": "良"}
+    assert web.form_baba_place(form) == {"東京": {"turf": "良"}, "京都": {"dirt": "不"}}
+    assert web.form_baba_place({"baba_place_shown": "1"}) == {}
+
+
+def test_week_places_boundaries_encodings_and_cache(web_app, tmp_path, monkeypatch):
+    """今週の開催場の境目（検証の指摘）: ちょうど3日・16桁だけの ID・場所の列が空や JRA の名前でないときは場所コードから。
+    取得元が読めるファイル（BOM なし UTF-8・大文字の .CSV）はここでも読む。ファイルが多くても毎回は読み直さない。"""
+    c, web = web_app
+    monkeypatch.setattr(web, "_PLACES_CACHE", {})
+    f = tmp_path / "entries_in" / "e.csv"
+
+    def w(path, rows, cols=("レースID(新)", "場所", "馬番"), encoding="cp932"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(pd.DataFrame(rows, columns=list(cols)).to_csv(index=False).encode(encoding))
+    w(f, [("202511141001010101", "小倉", "1"), ("202511170301010101", "福島", "1")])      # 金 + 月 = ちょうど3日
+    assert web.week_places() == ["福島", "小倉"]
+    w(f, [("202511131001010101", "小倉", "1"), ("202511170301010101", "福島", "1")])      # 4日あけば前の週
+    assert web.week_places() == ["福島"]
+    w(f, [("2025111505010101", "1")], cols=("レースID(新)", "馬番"))                        # 16桁だけ・場所の列なし
+    assert web.week_places() == ["東京"]
+    w(f, [("202511150801010101", "", "1"), ("202511150901010101", "阪神(外)", "1")])        # 場所が空・JRA の名前でない → コードから
+    assert web.week_places() == ["京都", "阪神"]
+    f.unlink()
+    # BOM なしの UTF-8（Mac の Numbers の書き出し）・大文字の拡張子: 取得元は読めるので、開催場の検出でも読む
+    w(tmp_path / "ingest_in" / "base" / "numbers.csv", [("202511220401010101", "新潟", "1")], encoding="utf-8")
+    assert web.week_places() == ["新潟"]
+    w(tmp_path / "ingest_in" / "base" / "BASE.CSV", [("202511220201010101", "函館", "1")])
+    assert web.week_places() == ["函館", "新潟"]
+    # ★5タブのベースCSVの見出し（レースID(新),日付S,枠番,馬番,ワーク1）の BOM なし UTF-8 は、cp932 として「読めてしまう」
+    # （見出しが化ける）ので、取得元と同じ読み方（read_table）でないと レースID(新) の列が見つからない（検証の指摘: 上の
+    # 見出しは cp932 では読めないバイトなので、読み方を戻しても通っていた）。ID の前後の空白・引用符も数字だけにして読む
+    star5 = tmp_path / "ingest_in" / "base" / "star5.csv"
+    star5.write_bytes("レースID(新),日付S,枠番,馬番,ワーク1\n202511230701010101,20251123,1,1,\n".encode("utf-8"))
+    from shisu.csvio import read_csv_any
+    assert "レースID(新)" not in read_csv_any(star5).columns                            # cp932 では見出しが化ける
+    assert web.week_places() == ["函館", "新潟", "中京"]
+    star5.write_bytes('レースID(新),日付S,枠番,馬番,ワーク1\n" 202511230901010101 ",20251123,1,1,\n'.encode("utf-8"))
+    assert web.week_places() == ["函館", "新潟", "阪神"]
+    monkeypatch.setattr(web, "WEEK_FILE_MAX_BYTES", star5.stat().st_size - 1)           # 大きすぎるファイルは読まない
+    star5.write_bytes('レースID(新),日付S,枠番,馬番,ワーク1\n" 202511230101010101 ",20251123,1,1,\n'.encode("utf-8"))
+    assert web.week_places() == ["函館", "新潟"]
+    monkeypatch.setattr(web, "WEEK_FILE_MAX_BYTES", 20_000_000)
+    star5.unlink()
+    assert web.week_places() == ["函館", "新潟"]
+    # ファイルが200本を超えても、2回目からは読み直さない（覚えは今あるファイルの今の中身だけ）
+    for i in range(230):
+        w(tmp_path / "ingest_in" / "base" / f"b{i:03d}.csv", [("202511220601010101", "中山", "1")])
+    assert web.week_places() == ["函館", "新潟", "中山"] and len(web._PLACES_CACHE) == 232
+    from shisu.ingest import common
+    with monkeypatch.context() as m:
+        m.setattr(common, "read_table", lambda *a, **k: (_ for _ in ()).throw(AssertionError("読み直した")))
+        assert web.week_places() == ["函館", "新潟", "中山"]
+    for i in range(230):
+        (tmp_path / "ingest_in" / "base" / f"b{i:03d}.csv").unlink()
+    w(tmp_path / "ingest_in" / "base" / "numbers.csv", [("202511290401010101", "新潟", "1"), ("202511290701010101", "中京", "1")],
+      encoding="utf-8")
+    assert web.week_places() == ["新潟", "中京"] and len(web._PLACES_CACHE) == 2      # 消えたファイル・前の中身の覚えは捨てる
+
+
+def test_validation_error_page_keeps_the_picked_by_place_values(web_app, tmp_path):
+    """受け付けなかった POST のあとの画面は、保存してある値ではなく、いま選んだ値を出す（検証の指摘）。"""
+    import json
+    import re
+    c, _web = web_app
+    saved = {"baba_turf": "良", "baba_dirt": "auto", "by_place": {"小倉": {"turf": "不"}}}
+    (tmp_path / "past_perf_settings.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    r = c.post("/ingest/run", data={"baba_turf": "不", "baba_place_shown": "1", "baba_turf_東京": "稍・重", "baba_turf_小倉": "auto"},
+               content_type="multipart/form-data")
+    assert r.status_code == 400
+    page = r.get_data(as_text=True)
+
+    def selected(name):
+        body = re.search(r'<select name="%s"[^>]*>(.*?)</select>' % name, page, re.S).group(1)
+        return re.findall(r'<option value="([^"]*)" selected', body)
+    assert selected("baba_turf") == ["不"] and selected("baba_turf_東京") == ["稍・重"] and selected("baba_turf_小倉") == ["auto"]
+    assert json.loads((tmp_path / "past_perf_settings.json").read_text(encoding="utf-8")) == saved      # 保存はしない
