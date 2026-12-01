@@ -1736,4 +1736,123 @@ def test_pending_raw_csv_is_merged_before_the_history_is_read(tmp_path, monkeypa
     assert any("未統合のファイルが 1 本あります（試し_タイムM.csv）" in m for m in logs)
     f = tmp_path / "trial_out" / "past_sp_avg3" / "20260530_past_sp_avg3.csv"
     assert [v or "0" for v in read_target(f)["ワーク1"]] == want([old, w1])
+    # raw_dir= で見るフォルダを変えられる・auto_merge=False なら統合しない（検証の指摘: どちらも無視する変異が通っていた）
+    other = tmp_path / "other_raw"
+    other.mkdir()
+    w2.to_csv(other / "別_タイムM.csv", index=False, encoding="cp932")
+    w3.to_csv(trial / "raw_csv" / "残す_タイムM.csv", index=False, encoding="cp932")
+    kw = dict(csv_dir=trial / "csv_files", result_dir=root / "result_indices", master_dir=trial / "master_csv",
+              settings_path=trial / "settings.json")
+    ingest_past.run(common.read_base([ent_path], logs.append), tmp_path / "trial_out2", logs.append, auto_merge=False, **kw)
+    assert (other / "別_タイムM.csv").exists() and (trial / "raw_csv" / "残す_タイムM.csv").exists()
+    f = tmp_path / "trial_out2" / "past_sp_avg3" / "20260530_past_sp_avg3.csv"
+    assert [v or "0" for v in read_target(f)["ワーク1"]] == want([old, w1])
+    ingest_past.run(common.read_base([ent_path], logs.append), tmp_path / "trial_out3", logs.append, raw_dir=other, **kw)
+    assert (other / "merged_done" / "別_タイムM.csv").exists() and (trial / "raw_csv" / "残す_タイムM.csv").exists()
+    f = tmp_path / "trial_out3" / "past_sp_avg3" / "20260530_past_sp_avg3.csv"
+    assert [v or "0" for v in read_target(f)["ワーク1"]] == want([old, w1, w2])
+    # calc_entry_hensachi も、--csv-dir を別の場所にしたらその隣の raw_csv だけ・--raw-dir でそのフォルダだけを統合する
+    # （本物の raw_csv/・csv_files/ に触らない。検証の指摘: 既定のフォルダを見る変異・--csv-dir を無視する変異が通っていた）
+    real_rows = rows_in_csv()
+    t2 = tmp_path / "trial2"
+    (t2 / "csv_files").mkdir(parents=True)
+    (t2 / "raw_csv").mkdir()
+    old.to_csv(t2 / "csv_files" / "全場_タイムM.csv", index=False, encoding="cp932")
+    w1.to_csv(t2 / "raw_csv" / "試し2_タイムM.csv", index=False, encoding="cp932")
+    t2_rows = lambda: len(pd.read_csv(t2 / "csv_files" / "全場_タイムM.csv", encoding="cp932", dtype=str, keep_default_na=False))
+    cargs = ["--merge-only", "--clean", "--csv-dir", str(t2 / "csv_files"), "--master-dir", str(t2 / "master_csv"),
+             "--out-dir", str(t2 / "entries_out")]
+    assert C.main(cargs) == 0
+    assert (t2 / "raw_csv" / "merged_done" / "試し2_タイムM.csv").exists() and t2_rows() == len(old) + len(w1)
+    assert (raw / "もう一度_タイムM.csv").exists() and rows_in_csv() == real_rows
+    got = pd.read_csv(t2 / "entries_out" / "entries_merged_hensachi.csv", encoding="cp932", dtype=str, keep_default_na=False)
+    assert got["過去SP_3走平均"].tolist() == want([old, w1])
+    other2 = tmp_path / "other_raw2"
+    other2.mkdir()
+    w2.to_csv(other2 / "別2_タイムM.csv", index=False, encoding="cp932")
+    w3.to_csv(t2 / "raw_csv" / "残す2_タイムM.csv", index=False, encoding="cp932")
+    assert C.main(cargs + ["--raw-dir", str(other2)]) == 0
+    assert (other2 / "merged_done" / "別2_タイムM.csv").exists() and (t2 / "raw_csv" / "残す2_タイムM.csv").exists()
+    assert t2_rows() == len(old) + len(w1) + len(w2) and rows_in_csv() == real_rows and (raw / "もう一度_タイムM.csv").exists()
+    capsys.readouterr()
+
+
+def test_partial_recalc_does_not_merge_pending_raw_csv(tmp_path, monkeypatch, capsys):
+    """過去SP・ST の一部の指数だけの差し替え（--indicators 過去SP_5走最高）では raw_csv/ を統合しない（検証の指摘: 統合すると
+    履歴が変わり、差し替えた指数だけが新しい履歴・ほかの7指数は前の履歴の値になって、1つのファイルの中で混ざった）。
+    8指数とも書いた差し替え・全部の計算では統合する。"""
+    import calc_entry_hensachi as C
+    from shisu import raw_merge
+    root = tmp_path / "site"
+    monkeypatch.setenv("SHISU_BASE_DIR", str(root))
+    for k in ("RESULT_INDICES_DIR", "PAST_PERF_SETTINGS", "SHISU_EXT_DIR", "DB_PATH"):
+        monkeypatch.delenv(k, raising=False)
+    base, sp, st = make_base(seed=5, days=30)
+    day = base[RID].str[:8]
+    d1, d2 = sorted(day.unique())[-2:]
+    old, w1, w2 = base[day < d1], base[day == d1], base[day == d2]
+    write_sources(root, old, sp, st)
+    ent = make_entries(base)
+    (root / "entries_in").mkdir()
+    ent.to_csv(root / "entries_in" / "shisu_20260530_1.csv", index=False, encoding="cp932")
+    raw = root / "raw_csv"
+    raw.mkdir()
+
+    def want(rows, name):
+        kind, n, how = PP.INDICATORS[name]
+        return [v or "0" for v in entries_oracle(pd.concat(rows, ignore_index=True), sp if kind == "SP" else st, ent, kind, n, how)]
+
+    def values():
+        m = read_merged(root)
+        return {n: m[n].tolist() for n in PP.INDICATORS}
+    assert C.main(["--merge-only", "--clean"]) == 0
+    assert values() == {n: want([old], n) for n in PP.INDICATORS}
+    w1.to_csv(raw / "先週_タイムM.csv", index=False, encoding="cp932")
+    capsys.readouterr()
+    assert C.main(["--indicators", "過去SP_5走最高"]) == 0                              # 一部だけ: 統合しない・知らせる
+    log = capsys.readouterr().out
+    assert "[INFO] raw_csv/ に未統合のファイルが 1 本ありますが、過去SP・ST の一部の指数だけの差し替えでは統合しません" in log
+    assert (raw / "先週_タイムM.csv").exists() and "自動で統合します" not in log
+    assert values() == {n: want([old], n) for n in PP.INDICATORS}                      # 8指数とも同じ履歴（前の履歴）のまま
+    assert want([old, w1], "過去SP_5走最高") != want([old], "過去SP_5走最高")            # 統合していれば値が変わるデータ
+    assert C.main(["--mining-only"]) == 0 and (raw / "先週_タイムM.csv").exists()        # 過去SP・ST を含まない差し替え: 何も言わない
+    assert "raw_csv" not in capsys.readouterr().out
+    assert C.main(["--indicators", ",".join(PP.INDICATORS)]) == 0                       # 8指数とも: 統合する
+    assert "csv_files/全場_*.csv に自動で統合します" in capsys.readouterr().out
+    assert raw_merge.pending_files(raw) == [] and values() == {n: want([old, w1], n) for n in PP.INDICATORS}
+    w2.to_csv(raw / "今週_タイムM.csv", index=False, encoding="cp932")
+    assert C.main(["--indicators", "過去ST_3走平均", "--no-raw-merge"]) == 0             # --no-raw-merge なら知らせもしない
+    assert "raw_csv" not in capsys.readouterr().out and (raw / "今週_タイムM.csv").exists()
+    assert C.main(["--merge-only", "--clean"]) == 0                                     # 全部の計算: 統合する
+    assert raw_merge.pending_files(raw) == [] and values() == {n: want([old, w1, w2], n) for n in PP.INDICATORS}
+
+
+def test_calc_keeps_the_history_when_there_is_no_merged_base_csv(tmp_path, monkeypatch, capsys):
+    """csv_files/ に地域別の基本CSVしか無い場所で、先週分を raw_csv/ に置いて calc を回しても、履歴が先週分だけに縮まない
+    （検証の指摘: 今回の分だけの 全場_タイムM.csv ができて、998 走の履歴が 35 走になり、値の付く馬が減った）。"""
+    import calc_entry_hensachi as C
+    root = tmp_path / "site"
+    monkeypatch.setenv("SHISU_BASE_DIR", str(root))
+    for k in ("RESULT_INDICES_DIR", "PAST_PERF_SETTINGS", "SHISU_EXT_DIR", "DB_PATH"):
+        monkeypatch.delenv(k, raising=False)
+    base, sp, st = make_base(seed=5, days=30)
+    day = base[RID].str[:8]
+    d1 = sorted(day.unique())[-1]
+    old, w1 = base[day < d1], base[day == d1]
+    write_sources(root, old, sp, st)
+    (root / "csv_files" / "全場_タイムM.csv").rename(root / "csv_files" / "主５場_タイムM.csv")
+    ent = make_entries(base)
+    (root / "entries_in").mkdir()
+    ent.to_csv(root / "entries_in" / "shisu_20260530_1.csv", index=False, encoding="cp932")
+    name = "過去SP_3走平均"
+    want = [v or "0" for v in entries_oracle(old, sp, ent, "SP", 3, "avg")]
+    assert C.main(["--merge-only", "--clean"]) == 0 and read_merged(root)[name].tolist() == want
+    (root / "raw_csv").mkdir()
+    w1.to_csv(root / "raw_csv" / "先週_タイムM.csv", index=False, encoding="cp932")
+    capsys.readouterr()
+    assert C.main(["--merge-only", "--clean"]) == 0
+    log = capsys.readouterr().out
+    assert "自動では統合しません" in log and "全場_タイムM.csv が無く" in log and "主５場_タイムM.csv から" in log
+    assert (root / "raw_csv" / "先週_タイムM.csv").exists() and not (root / "csv_files" / "全場_タイムM.csv").exists()
+    assert read_merged(root)[name].tolist() == want and sum(v != "0" for v in want) > 0
 

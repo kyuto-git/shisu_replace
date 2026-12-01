@@ -570,8 +570,22 @@ def main(argv=None) -> int:
     def perf(only=None) -> dict:
         if args.no_past_perf:
             return {}
+        merge_from = raw_dir
+        mine = set(PP.INDICATORS) & set(only or ())
+        if only is not None and merge_from is not None and mine != set(PP.INDICATORS):
+            # 過去SP・ST の一部だけ（または他の指数だけ）の差し替えでは統合しない: 統合すると履歴が変わり、差し替えない
+            # 過去SP・ST の値（前の履歴で計算したもの）と、同じファイルの中でそろわなくなる
+            merge_from = None
+            try:
+                waiting = raw_merge.pending_files(raw_dir) if mine else []
+            except OSError:
+                waiting = []
+            if waiting:
+                print(f"[INFO] raw_csv/ に未統合のファイルが {len(waiting)} 本ありますが、過去SP・ST の一部の指数だけの差し替えでは"
+                      "統合しません（差し替えない指数の値と、元の履歴がそろわなくなるため）。次の全部の計算"
+                      "（--merge-only。または8指数とも --indicators に書いた差し替え）で統合します")
         return past_perf_lookups(raws, baba_turf, baba_dirt, args.csv_dir, args.result_dir, args.master_dir, only=only,
-                                 baba_by_place=baba_place, raw_dir=raw_dir)
+                                 baba_by_place=baba_place, raw_dir=merge_from)
 
     files = sorted(Path(args.in_dir).glob("*.csv"))
     if not files:

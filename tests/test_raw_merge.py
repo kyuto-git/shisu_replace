@@ -443,6 +443,108 @@ def test_auto_merge_remembers_leftovers_until_something_changes(tmp_path, monkey
     logs.clear()
     rm.auto_merge(raw, csv_dir, logs.append)
     assert any("未統合のファイルが 1 本" in m for m in logs) and json.loads(skip.read_text(encoding="utf-8"))["files"][0][0] == "202611.csv"
+    # 覚えは 名前・大きさ・更新時刻 と、2本の統合先それぞれ（検証の指摘: どれか1つを見なくても通っていた）
+    left = raw / "202611.csv"
+
+    def retried():
+        logs.clear()
+        rm.auto_merge(raw, csv_dir, logs.append)
+        return any("未統合のファイルが 1 本あります" in m for m in logs)
+    assert not retried() and "前に統合できなかったファイルが 1 本残っています" in logs[0]
+    st = left.stat()
+    os.utime(left, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))               # 同じ大きさ・更新時刻だけ違う
+    assert retried() and not retried()
+    st = left.stat()
+    left.write_bytes(left.read_bytes() + b"\r\n")                                     # 大きさだけ違う（更新時刻は戻す）
+    os.utime(left, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert retried() and not retried()
+    for name in ("全場_タイムM.csv", "全場_対戦M.csv"):                                # 統合先のどちらが変わっても
+        t = csv_dir / name
+        st = t.stat()
+        os.utime(t, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        assert retried() and not retried(), name
+
+
+def test_auto_merge_keeps_a_file_that_arrives_during_the_merge_for_the_next_run(tmp_path, monkeypatch):
+    """統合の間に置かれたファイル（今回は試していない）を「統合できなかったファイル」として覚えない（検証の指摘:
+    覚えに入って、ほかの何かが変わるまでずっと読まれなかった）。"""
+    csv_dir, raw = tmp_path / "csv_files", tmp_path / "raw_csv"
+    _write(rows(2025), csv_dir / "全場_タイムM.csv")
+    _write(rows(2025), csv_dir / "全場_対戦M.csv")
+    _write(rows(2026), raw / "先週_対戦M.csv")
+    real = rm.merge_raw
+
+    def slow(*a, **k):
+        out = real(*a, **k)
+        _write(rows(2026), raw / "先週_タイムM.csv")                                   # 統合が終わるまでのあいだに置かれた
+        return out
+    logs = []
+    with monkeypatch.context() as m:
+        m.setattr(rm, "merge_raw", slow)
+        rm.auto_merge(raw, csv_dir, logs.append)
+    assert "1 本を統合して" in logs[-1] and "残したファイル" not in logs[-1] and not (raw / rm.AUTO_SKIP_FILE).exists()
+    logs.clear()
+    rm.auto_merge(raw, csv_dir, logs.append)                                           # 次の実行で統合する
+    assert any("未統合のファイルが 1 本あります（先週_タイムM.csv）" in m for m in logs)
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 20 and rm.pending_files(raw) == []
+
+
+def test_auto_merge_does_not_create_a_new_merged_file_that_would_replace_the_history(tmp_path):
+    """csv_files/ に 全場_タイムM.csv が無い場所（地域別の基本CSV・全場_対戦M.csv だけ）で自動統合すると、今回の分だけの
+    全場_タイムM.csv ができ、過去走の履歴（全場_タイムM → 全場_対戦M → 地域別 の順に読む）がその1本だけになる（検証の指摘）。
+    そのときは統合せずに [WARN] を出す。"""
+    from shisu import past_perf_indices as PP
+
+    def site(name, existing):
+        csv_dir, raw = tmp_path / name / "csv_files", tmp_path / name / "raw_csv"
+        for f in existing:
+            _write(rows(2025), csv_dir / f)
+        csv_dir.mkdir(parents=True, exist_ok=True)
+        return csv_dir, raw
+
+    def run(csv_dir, raw):
+        logs = []
+        return rm.auto_merge(raw, csv_dir, logs.append), logs
+    # 地域別の基本CSVだけ: タイムM も 対戦M も統合しない
+    csv_dir, raw = site("regional", ["主５場_タイムM.csv", "ローカル５場_タイムM.csv"])
+    before = [p.name for p in PP.base_csv_paths(csv_dir)]
+    for pending in ("先週_タイムM.csv", "先週_対戦M.csv"):
+        _write(rows(2026), raw / pending)
+        res, logs = run(csv_dir, raw)
+        assert res == [] and len(logs) == 1 and logs[0].startswith("[WARN] raw_csv/ に未統合のファイルが 1 本ありますが"), logs
+        assert "自動では統合しません" in logs[0] and "過去の走が消えます" in logs[0] and "主５場_タイムM.csv" in logs[0]
+        assert (raw / pending).exists() and not (raw / "merged_done").exists()
+        assert [p.name for p in PP.base_csv_paths(csv_dir)] == before and not (raw / rm.AUTO_SKIP_FILE).exists()
+        assert rm.auto_blocker([raw / pending], csv_dir)
+        (raw / pending).unlink()
+    # 全場_対戦M.csv だけ: タイムM のファイルは統合しない（履歴の元が替わる）。対戦M だけなら統合する
+    csv_dir, raw = site("taisen", ["全場_対戦M.csv"])
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    _write(rows(2026), raw / "先週_対戦M.csv")
+    res, logs = run(csv_dir, raw)
+    assert res == [] and "全場_タイムM.csv が無く" in logs[0] and "全場_対戦M.csv から" in logs[0]
+    assert len(read(csv_dir / "全場_対戦M.csv")) == 10 and not (csv_dir / "全場_タイムM.csv").exists()
+    (raw / "先週_タイムM.csv").unlink()
+    res, logs = run(csv_dir, raw)
+    assert len(read(csv_dir / "全場_対戦M.csv")) == 20 and rm.pending_files(raw) == []
+    # 全場_タイムM.csv があれば、対戦M の 全場 ファイルが新しくできても履歴の元は替わらない → 統合する
+    csv_dir, raw = site("time", ["全場_タイムM.csv"])
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    _write(rows(2026), raw / "先週_対戦M.csv")
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir) is None
+    res, logs = run(csv_dir, raw)
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 20 and len(read(csv_dir / "全場_対戦M.csv")) == 10
+    assert [p.name for p in PP.base_csv_paths(csv_dir)] == ["全場_タイムM.csv"] and rm.pending_files(raw) == []
+    # 基本CSVがまだ1本も無い場所: 今回のファイルが最初の履歴になる → 統合する。列パッチだけ・名前の分からないファイルは止めない
+    csv_dir, raw = site("empty", [])
+    _write(rows(2026), raw / "最初_タイムM.csv")
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir) is None
+    res, logs = run(csv_dir, raw)
+    assert len(read(csv_dir / "全場_タイムM.csv")) == 10
+    csv_dir, raw = site("patch", ["主５場_タイムM.csv"])
+    _write(patch_rows(rows(2025), 前走場所="東京"), raw / "前走.csv")
+    _write(rows(2026), raw / "202610.csv")
+    assert rm.auto_blocker(rm.pending_files(raw), csv_dir) is None
 
 
 def test_auto_merge_never_raises(tmp_path, monkeypatch):
@@ -454,7 +556,13 @@ def test_auto_merge_never_raises(tmp_path, monkeypatch):
     with monkeypatch.context() as m:                                    # 書き込みの失敗（満杯など）
         m.setattr(rm.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("満杯")))
         assert rm.auto_merge(raw, csv_dir, logs.append) == []
-    assert logs[-1] == "[WARN] raw_csv/ の自動統合に失敗しました（OSError: 満杯）。csv_files/ は前のままで計算を続けます"
+    assert logs[-1].startswith("[WARN] raw_csv/ の自動統合に失敗しました（OSError: 満杯）。今の csv_files/ で計算を続けます")
+    assert "一部が更新済みのことがあります" in logs[-1] and "次の実行でもう一度統合します" in logs[-1]
+    with monkeypatch.context() as m:                                    # Ctrl-C は握りつぶさない（ロックは外れる）
+        m.setattr(rm, "merge_raw", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            rm.auto_merge(raw, csv_dir, logs.append)
+    assert not rm.MERGE_LOCK.locked()
     assert (csv_dir / "全場_タイムM.csv").read_bytes() == kept and (raw / "追加_タイムM.csv").exists()
     with monkeypatch.context() as m:                                    # raw_csv/ そのものが読めない
         m.setattr(rm, "pending_files", lambda *a, **k: (_ for _ in ()).throw(PermissionError("読めない")))
@@ -487,6 +595,28 @@ def test_default_raw_dir_sits_next_to_the_csv_dir(tmp_path, monkeypatch):
     assert rm.default_raw_dir() == tmp_path / "base" / "raw_csv"
     assert rm.default_raw_dir(tmp_path / "base" / "csv_files") == tmp_path / "base" / "raw_csv"
     assert rm.default_raw_dir(tmp_path / "trial" / "csv") == tmp_path / "trial" / "raw_csv"       # 試しの場所では、その隣
+
+
+def test_auto_merge_looks_again_after_waiting_for_the_lock(tmp_path):
+    """ほかの統合（ボタン）を待っているあいだにファイルが統合済みになったら、何もしない・何も出さない（待つ前の一覧で
+    統合しようとしない。検証の指摘）。"""
+    import threading
+    csv_dir, raw = tmp_path / "csv_files", tmp_path / "raw_csv"
+    _write(rows(2025), csv_dir / "全場_タイムM.csv")
+    _write(rows(2026), raw / "先週_タイムM.csv")
+    logs, out = [], []
+    rm.MERGE_LOCK.acquire()
+    try:
+        t = threading.Thread(target=lambda: out.append(rm.auto_merge(raw, csv_dir, logs.append)))
+        t.start()
+        t.join(0.3)
+        assert t.is_alive()                                                          # 待っている
+        (raw / "merged_done").mkdir()
+        (raw / "先週_タイムM.csv").rename(raw / "merged_done" / "先週_タイムM.csv")      # ボタンのほうが統合して移した
+    finally:
+        rm.MERGE_LOCK.release()
+    t.join(10)
+    assert not t.is_alive() and out == [[]] and logs == []
 
 
 def test_web_merge_button_is_refused_while_another_merge_runs(client, tmp_path):
