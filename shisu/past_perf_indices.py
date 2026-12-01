@@ -213,15 +213,13 @@ def parse_baba_place(items: Iterable[str] | None, norm: Callable | None = None) 
         pairs = [x for x in re.split(r"[,、]", rest) if x]
         if not sep or not place or not pairs:
             raise ValueError(f"--baba-place は 場所:芝=値,ダ=値 の形で指定してください（例 東京:芝=良,ダ=稍重）: {item!r}")
-        one: dict[str, str] = {}
-        for pair in pairs:
+        one = out.setdefault(_place_key(place), {})
+        for pair in pairs:                         # 1組ずつ確かめて入れる（同じ芝・ダを別の書き方で2回書いても、後の値）
             k, eq, v = pair.partition("=")
             if not eq or not k or not v:
                 raise ValueError(f"--baba-place は 場所:芝=値,ダ=値 の形で指定してください（例 東京:芝=良,ダ=稍重）: {item!r}")
-            one[k] = v
-        for p, d in norm_baba_by_place({place: one}, norm, keep_auto=True).items():
-            out.setdefault(p, {}).update(d)
-    return {p: out[p] for p in JRA_PLACES if p in out}
+            one[_surface_key(k)] = (norm or norm_baba_choice)(v)
+    return {p: {k: out[p][k] for k, _s in PLACE_SURFACES if k in out[p]} for p in JRA_PLACES if out.get(p)}
 
 
 def merge_baba_place(base, override, norm: Callable | None = None) -> dict[str, dict[str, str]]:

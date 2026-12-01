@@ -1395,6 +1395,8 @@ def test_ingest_page_explains_the_past_index_inputs_and_logic(web_app):
                  "古馬戦は最低3走", "2歳戦・3歳限定戦は最低1走", "直近3走・5走", "8指数",
                  "場所別の上書き → 全体の設定 → 出馬表の 馬場状態 の列", "確定の馬場状態で計算し直します",
                  "このボタンを押さなくても",
+                 "地域別の基本CSV（または <code>全場_対戦M.csv</code>）だけがある場所では", "自動では統合せず警告を出します",
+                 "<code>csv_files/</code> が空なら、そのまま統合します",
                  # 検証の指摘: 想定の馬場は段階③にも効く・保存されるのは 過去SP・ST の取得元が成功したときだけ
                  "③ 距離差400m以内（今走の馬場状態が分かれば、同じ馬場状態も）", "段階①・③の「同じ馬場状態」の判定",
                  "取得元「過去SP・ST指数」にチェックして実行し、成功すると全体・場所別とも保存され",
@@ -1468,6 +1470,22 @@ def test_week_places_boundaries_encodings_and_cache(web_app, tmp_path, monkeypat
     w(tmp_path / "ingest_in" / "base" / "numbers.csv", [("202511220401010101", "新潟", "1")], encoding="utf-8")
     assert web.week_places() == ["新潟"]
     w(tmp_path / "ingest_in" / "base" / "BASE.CSV", [("202511220201010101", "函館", "1")])
+    assert web.week_places() == ["函館", "新潟"]
+    # ★5タブのベースCSVの見出し（レースID(新),日付S,枠番,馬番,ワーク1）の BOM なし UTF-8 は、cp932 として「読めてしまう」
+    # （見出しが化ける）ので、取得元と同じ読み方（read_table）でないと レースID(新) の列が見つからない（検証の指摘: 上の
+    # 見出しは cp932 では読めないバイトなので、読み方を戻しても通っていた）。ID の前後の空白・引用符も数字だけにして読む
+    star5 = tmp_path / "ingest_in" / "base" / "star5.csv"
+    star5.write_bytes("レースID(新),日付S,枠番,馬番,ワーク1\n202511230701010101,20251123,1,1,\n".encode("utf-8"))
+    from shisu.csvio import read_csv_any
+    assert "レースID(新)" not in read_csv_any(star5).columns                            # cp932 では見出しが化ける
+    assert web.week_places() == ["函館", "新潟", "中京"]
+    star5.write_bytes('レースID(新),日付S,枠番,馬番,ワーク1\n" 202511230901010101 ",20251123,1,1,\n'.encode("utf-8"))
+    assert web.week_places() == ["函館", "新潟", "阪神"]
+    monkeypatch.setattr(web, "WEEK_FILE_MAX_BYTES", star5.stat().st_size - 1)           # 大きすぎるファイルは読まない
+    star5.write_bytes('レースID(新),日付S,枠番,馬番,ワーク1\n" 202511230101010101 ",20251123,1,1,\n'.encode("utf-8"))
+    assert web.week_places() == ["函館", "新潟"]
+    monkeypatch.setattr(web, "WEEK_FILE_MAX_BYTES", 20_000_000)
+    star5.unlink()
     assert web.week_places() == ["函館", "新潟"]
     # ファイルが200本を超えても、2回目からは読み直さない（覚えは今あるファイルの今の中身だけ）
     for i in range(230):

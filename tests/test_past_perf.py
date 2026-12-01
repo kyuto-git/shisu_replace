@@ -1266,14 +1266,24 @@ def test_by_place_going_parsing_precedence_and_storage(tmp_path):
     assert got == {"京都": {"turf": "不", "dirt": "auto"}, "阪神": {"turf": "良", "dirt": "auto"}} and list(got) == ["京都", "阪神"]
     assert PP.parse_baba_place(["京都:芝=重,ダ=稍重"], baselines.norm_baba_choice) == {"京都": {"turf": "重", "dirt": "稍"}}
     for bad in (["東京"], ["東亰:芝=良"], ["東京:芝=晴"], ["東京:坂=良"], ["東京:芝"], [":芝=良"], ["東京:"], ["東京:=良"],
-                ["東京:芝=良", "大井:ダ=不"]):
+                ["東京:芝=良", "大井:ダ=不"], ["東京:芝="], ["東京:芝=,ダ=不"],
+                # 検証の指摘: 同じ芝・ダを2回書くと、前のほうの誤り（知らない値・書式）が後の値で隠れていた
+                ["東京:芝=晴,芝=良"], ["東京:芝==良,芝=不"], ["東京:芝=良,芝=晴"]):
         with pytest.raises(ValueError):
             PP.parse_baba_place(bad)
+    # 同じ芝・ダを別の書き方（ダ・ダート・dirt）で何回書いても、最後の値（検証の指摘: 間に書いた別の書き方の値が残った）
+    assert PP.parse_baba_place(["東京:ダ=良,ダート=不,ダ=重"]) == {"東京": {"dirt": "稍・重"}}
+    assert PP.parse_baba_place(["東京:ダ=不,dirt=良,ダ=自動"]) == {"東京": {"dirt": "auto"}}
+    assert PP.parse_baba_place(["東京:ダ=不", "東京:ダート=良,芝=不"]) == {"東京": {"turf": "不", "dirt": "良"}}
+    assert PP.parse_baba_place(["東京:TURF=良,Dirt=不"]) == {"東京": {"turf": "良", "dirt": "不"}}        # 大文字でも
     # 正規化: auto は落とす（全体に従う）・JRA の場の順・知らない場所や値は ValueError
     norm = PP.norm_baba_by_place({"京都": {"dirt": "不良", "turf": "auto"}, "東京": {"芝": "稍"}, "中山": {}, "小倉": {"ダ": "自動"}})
     assert norm == {"東京": {"turf": "稍・重"}, "京都": {"dirt": "不"}} and list(norm) == ["東京", "京都"]
     assert PP.norm_baba_by_place(None) == {} == PP.norm_baba_by_place({})
     assert PP.norm_baba_by_place({"東 京": {"turf": "良"}}) == {"東京": {"turf": "良"}}
+    # 同じ場所が2通りの書き方で入っていても（手で直した設定ファイルなど）、両方を合わせる。芝・ダのキーは大文字でも
+    assert PP.norm_baba_by_place({"東京": {"turf": "良"}, "東 京": {"dirt": "不"}}) == {"東京": {"turf": "良", "dirt": "不"}}
+    assert PP.lenient_baba_by_place({"東京": {"TURF": "良"}, "東 京": {"Dirt": "不"}}) == {"東京": {"turf": "良", "dirt": "不"}}
     for bad in ([1], "東京", {"火星": {"turf": "良"}}, {"東京": "良"}, {"東京": {"坂": "良"}}, {"東京": {"turf": "晴"}}):
         with pytest.raises(ValueError):
             PP.norm_baba_by_place(bad)

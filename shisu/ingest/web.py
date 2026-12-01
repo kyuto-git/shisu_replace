@@ -303,7 +303,7 @@ ul.need{margin:4px 0 4px 18px;padding:0}ul.need li{margin:1px 0}</style>
 <ul class="need">
 <li><code>result_indices/</code>：SP・ST の結果指数（<code>SP*.csv</code>／<code>speed*.zip</code>／<code>st_se*.csv</code>／<code>st_se*.zip</code>。サブフォルダ・ZIP のままでよい）</li>
 <li><code>raw_csv/</code>：先週分など直近の過去基本CSV（<b>TARGET ★6タブ</b>から出したタイムM・対戦MのCSV。名前に「タイム」か「対戦」を入れる）。
-<b>ここに置くだけ</b>で、計算の前に <code>csv_files/</code> へ自動で統合され、済んだファイルは <code>raw_csv/merged_done/</code> に移ります（<code>csv_files/</code> に全期間ぶんの <code>全場_タイムM.csv</code> がある運用が前提。無い場所では、履歴が今回の分だけにならないように、自動では統合せず警告を出します）</li>
+<b>ここに置くだけ</b>で、計算の前に <code>csv_files/</code> へ自動で統合され、済んだファイルは <code>raw_csv/merged_done/</code> に移ります（<code>csv_files/</code> に全期間ぶんの <code>全場_タイムM.csv</code> がある運用が前提。<code>全場_タイムM.csv</code> が無く、地域別の基本CSV（または <code>全場_対戦M.csv</code>）だけがある場所では、履歴が今回の分だけにならないように、自動では統合せず警告を出します。<code>csv_files/</code> が空なら、そのまま統合します）</li>
 <li><code>csv_files/</code>：統合済みの全期間の過去基本CSV（<code>全場_タイムM.csv</code>・<code>全場_対戦M.csv</code>。自動で管理するので、手で動かす必要はありません）</li>
 <li>ベースCSV（下の「2. 入力ファイル」）：馬名・芝ダ・距離・年限定 のある出馬表CSV（<code>entries_in/</code> に置く形）</li>
 </ul>
@@ -382,7 +382,9 @@ BABA_OPTIONS = (("auto", "自動（出馬表の列／無ければ指定なし）
 # 場所別の上書きのプルダウン（値, 表示）
 BABA_PLACE_OPTIONS = (("auto", "全体設定に従う"), ("良", "良"), ("稍・重", "稍・重"), ("不", "不"))
 WEEK_SPAN_DAYS = 3            # 「今週の開催場」= いちばん新しい開催日から、この日数以内の開催日の場所（土・日・月の3日開催まで）
+WEEK_FILE_MAX_BYTES = 20_000_000   # これより大きいファイル（出馬表・ベースCSVではない）は、開催場の検出では読まない
 _PLACES_CACHE: dict[tuple, frozenset] = {}
+_PLACES_LOCK = threading.Lock()    # 画面を同時に開いたときに、覚えの掃除と書き込みが重ならないように
 
 
 def _baba_saved() -> dict:
@@ -399,9 +401,10 @@ def _file_days(path: Path) -> frozenset:
     try:
         st = path.stat()
         key = (str(path), st.st_size, st.st_mtime_ns)
-        if key in _PLACES_CACHE:
-            return _PLACES_CACHE[key]
-        if st.st_size > 20_000_000:                 # 出馬表・ベースCSVではない大きなファイルは読まない
+        hit = _PLACES_CACHE.get(key)
+        if hit is not None:
+            return hit
+        if st.st_size > WEEK_FILE_MAX_BYTES:        # 出馬表・ベースCSVではない大きなファイルは読まない
             raise ValueError("too large")
         df = read_table(path, RID, log=lambda _m: None)      # 取得元と同じ読み方（BOM なし UTF-8 も）
         rid = df[RID].astype(str).str.replace(r"\D", "", regex=True) if RID in df.columns else None
@@ -415,7 +418,8 @@ def _file_days(path: Path) -> frozenset:
     except Exception:
         out = frozenset()
     if key is not None:
-        _PLACES_CACHE[key] = out
+        with _PLACES_LOCK:
+            _PLACES_CACHE[key] = out
     return out
 
 
@@ -433,14 +437,16 @@ def week_places() -> list[str]:
         seen.update(str(p) for p in files)
         for p in files:
             pairs |= _file_days(p)
-    for key in [k for k in _PLACES_CACHE if k[0] not in seen]:      # 無くなったファイル・前の中身の覚えを捨てる
-        del _PLACES_CACHE[key]
-    stale: dict = {}
-    for key in _PLACES_CACHE:
-        stale.setdefault(key[0], []).append(key)
-    for keys in stale.values():
-        for key in sorted(keys, key=lambda k: k[2])[:-1]:
-            del _PLACES_CACHE[key]
+    with _PLACES_LOCK:                                              # 無くなったファイル・前の中身の覚えを捨てる
+        by_path: dict = {}
+        for key in list(_PLACES_CACHE):
+            if key[0] not in seen:
+                _PLACES_CACHE.pop(key, None)
+            else:
+                by_path.setdefault(key[0], []).append(key)
+        for keys in by_path.values():
+            for key in sorted(keys, key=lambda k: k[2])[:-1]:
+                _PLACES_CACHE.pop(key, None)
     days = {}
     for day, place in pairs:
         try:

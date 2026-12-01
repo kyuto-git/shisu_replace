@@ -1029,6 +1029,21 @@ def test_conditions_use_the_by_place_going_before_the_overall_going():
     for bad in ({"火星": {"turf": "良"}}, {"東京": {"turf": "晴"}}, {"東京": "良"}):
         with pytest.raises(ValueError):
             now(baba_by_place=bad)
+    # 場所 の列が空の行は、過去SP・ST の計算（PP.resolve_baba）と同じに レースID(新) の場所コードから（検証の指摘: calc は
+    # 場所コードで想定を当てるのに、基準値の側は 場所 の列だけを見て、同じ馬で想定が食い違った）
+    raw2 = raw.assign(場所=["", " ", "京都", "", "", "大井"])
+    raw2[RID] = ["202605300501010101", "202605300501010102", "202605300501010103", "202605300801010104", "", "202605300901010106"]
+    parts2 = B.today_parts(raw2)
+    assert parts2[RID].tolist() == raw2[RID].tolist() and parts2["場所"].tolist() == ["", "", "京都", "", "", "大井"]
+
+    def now2(**kw):
+        return B.conditions(parts2, None, None, {"SP": table}, values, {}, **kw)["過去SP今走基準比"].tolist()
+    assert now2() == [lo, lo, lo, lo, hi, lo]
+    assert now2(baba_by_place={"東京": {"turf": "不", "dirt": "不"}}) == [hi, hi, lo, lo, hi, lo]        # 空の行は場所コード 05 = 東京
+    assert now2(baba_by_place={"京都": {"turf": "不", "dirt": "不"}}) == [lo, lo, hi, hi, hi, lo]        # 列の 京都（コードは 05）・空の行の 08
+    assert now2(baba_by_place={"阪神": {"dirt": "不"}}) == now2()                                       # 列に名前（大井）があればそれが先
+    assert B.conditions(parts2.drop(columns=[RID]), None, None, {"SP": table}, values, {},
+                        baba_by_place={"東京": {"turf": "不", "dirt": "不"}})["過去SP今走基準比"].tolist() == now2()
     # 前走の基準値は、前走の実際の馬場で引く（場所別の想定は今走だけ）
     hist = PP.History(pd.DataFrame([
         {"馬ID": "", "馬名": "A", "日付": "20260501", RID: "202605010501010103", "場所": "東京", "芝・ダ": "芝", "距離": "1600",
@@ -1115,6 +1130,25 @@ def test_by_place_going_reaches_the_entries_through_calc_and_build_db(site, caps
         record.write_text('{"baba_turf": "auto", "baba_dirt": "不"}', encoding="utf-8")
         _rc, old = entries_table(root)
         assert old["過去SP今走基準比"].tolist() == want(old, dirt="不")
+        # 場所 の列が空の出馬表でも、calc（過去SP・ST の値）と build_db（今走の基準値）が同じ場所別の想定を使う
+        # （レースID(新) の場所コード。検証の指摘）: 全体に同じ想定を付けた計算と、出馬表の表が同じ
+        ent_file = next((root / "entries_in").glob("*.csv"))
+        kept = ent_file.read_bytes()
+        try:
+            pd.read_csv(ent_file, encoding="cp932", dtype=str, keep_default_na=False).assign(場所="").to_csv(
+                ent_file, index=False, encoding="cp932")
+            assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-place", "東京:芝=不,ダ=不"]) == 0
+            _rc, blank_by = entries_table(root)
+            assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-turf", "不", "--baba-dirt", "不"]) == 0
+            _rc, blank_whole = entries_table(root)
+            assert calc_entry_hensachi.main(["--merge-only", "--clean"]) == 0
+            _rc, blank_plain = entries_table(root)
+            assert set(blank_by["場所"]) == {""} and blank_by[cols].equals(blank_whole[cols])
+            assert not blank_by[cols].equals(blank_plain[cols])
+            assert blank_by["過去SP今走基準比"].tolist() != blank_plain["過去SP今走基準比"].tolist()
+        finally:
+            ent_file.write_bytes(kept)
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-place", "東京:芝=不,ダ=不", "--baba-place", "京都:芝=良"]) == 0
         # 場所別の想定だけを変えた --mining-only は、6列が変わるので全部の照合に切り替わる
         record.write_bytes(held)
         assert build_db.main(["--entries-only"]) == 0

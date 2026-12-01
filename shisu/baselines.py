@@ -580,7 +580,8 @@ def _rank(v) -> str:
 
 def today_parts(raw: pd.DataFrame) -> pd.DataFrame:
     """基本CSV・出馬表の列 → 今走の基準値を引く部品と馬の見分け（index は raw のまま）:
-    芝・ダ・距離（数）・クラス（race_class）・馬場（baba4。列が無ければ ""）・場所・馬ID・馬名。"""
+    芝・ダ・距離（数）・クラス（race_class）・馬場（baba4。列が無ければ ""）・場所・馬ID・馬名・レースID(新)（18桁。読めなければ ""。
+    場所 の列が空の行に場所別の想定を当てるときだけ使う）。"""
     from . import past_perf_indices as PP
     from .normalize import distance_series, split_surface_distance
     out = pd.DataFrame(index=raw.index)
@@ -593,6 +594,7 @@ def today_parts(raw: pd.DataFrame) -> pd.DataFrame:
     out["場所"] = PP._col(raw, "場所").map(_n)
     out["馬ID"] = PP._col(raw, "血統登録番号").map(PP.norm_horse_id)
     out["馬名"] = PP._col(raw, "馬名", "馬名S", "馬名1").map(PP.norm_horse_name)
+    out[PP.RID] = PP._rid18(raw)
     return out
 
 
@@ -624,6 +626,8 @@ def conditions(parts: pd.DataFrame, prev_rid16: pd.Series | None, history, table
     classes = parts["クラス"].tolist()
     babas = parts["馬場"].tolist()
     places = parts["場所"].tolist()
+    # 場所別の想定を当てる場所は、過去SP・ST の計算（PP.resolve_baba）と同じ決め方: 場所 の列。空なら レースID(新) の場所コード
+    going_places = PP.target_places(parts).tolist() if by_place else places
     ids, names = parts["馬ID"].tolist(), parts["馬名"].tolist()
     prev = prev_rid16.reindex(parts.index).fillna("").astype(str).tolist() if prev_rid16 is not None else [""] * n
     now_base: dict[str, list] = {}
@@ -633,7 +637,7 @@ def conditions(parts: pd.DataFrame, prev_rid16: pd.Series | None, history, table
             s = surfaces[i]
             b = babas[i]
             if s in choice:
-                here = by_place.get(PP.norm_place(places[i]), {}).get(place_key[s], BABA_AUTO) if by_place else BABA_AUTO
+                here = by_place.get(going_places[i], {}).get(place_key[s], BABA_AUTO) if by_place else BABA_AUTO
                 if here != BABA_AUTO:
                     b = here
                 elif choice[s] != BABA_AUTO:
