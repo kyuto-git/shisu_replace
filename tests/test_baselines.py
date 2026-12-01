@@ -1001,6 +1001,133 @@ def test_assumed_going_for_the_entries_and_the_snapshot_in_master_csv(site, caps
     assert back[list(C.BASELINE_CONDITIONS)].equals(plain[list(C.BASELINE_CONDITIONS)])
 
 
+def test_conditions_use_the_by_place_going_before_the_overall_going():
+    """今走の基準値の馬場: 場所別の想定 → 全体の想定 → 馬場状態の列（無ければ 良）。前走の基準値は前走の実際の馬場のまま。"""
+    table = B.Baseline("SP", {"芝 × 古馬1勝 × 良": 60, "芝 × 古馬1勝 × 良以外": 40, "ダ × 古馬1勝 × 良稍": 50, "ダ × 古馬1勝 × 重不良": 30})
+    raw = pd.DataFrame({"馬名": list("ABCDEF"), "場所": ["東京", "東京", "京都", "京都", "阪神", "阪 神"],
+                        "芝ダ": ["芝", "ダ", "芝", "ダ", "芝", "ダ"], "距離": ["1600"] * 6, "クラス": ["1勝"] * 6,
+                        "年限定": ["3上"] * 6, "馬場状態": ["", "", "", "", "重", ""]})
+    parts = B.today_parts(raw)
+    v = pd.Series(["45"] * 6)                                  # 45: 芝は 良以外（40）でだけ基準超、ダは 重不良（30）・良稍…は未達
+    values = {n: v for n in B.NOW_INDICATORS["SP"]}
+    hi, lo = "SP平均基準超", "SP今走基準未達"
+
+    def now(**kw):
+        return B.conditions(parts, None, None, {"SP": table}, values, {}, **kw)["過去SP今走基準比"].tolist()
+    assert now() == [lo, lo, lo, lo, hi, lo]                   # 想定なし: 列（阪神の芝だけ 重）。無ければ 良・良稍
+    # 東京＝良・京都＝重（芝）／不（ダ）を同時に
+    by = {"東京": {"turf": "良", "dirt": "良"}, "京都": {"turf": "重", "dirt": "不"}}
+    assert now(baba_by_place=by) == [lo, lo, hi, hi, hi, lo]
+    assert now(baba_turf="不", baba_dirt="不") == [hi] * 6
+    assert now(baba_turf="不", baba_dirt="不", baba_by_place=by) == [lo, lo, hi, hi, hi, hi]        # 場所別が全体より先
+    assert now(baba_turf="良", baba_by_place={"阪神": {"turf": "不"}}) == [lo, lo, lo, lo, hi, lo]
+    assert now(baba_turf="良", baba_by_place={"阪神": {"turf": "auto", "dirt": "重"}}) == [lo, lo, lo, lo, lo, hi]   # auto = 全体に従う
+    # ダの 稍 と 重 は別の区分（良稍・重不良）。calc が残す「稍・重」は 良稍 の側
+    assert now(baba_by_place={"東京": {"dirt": "稍"}}) == now() and now(baba_by_place={"東京": {"dirt": "稍・重"}}) == now()
+    assert now(baba_by_place={"東京": {"dirt": "重"}}) == [lo, hi, lo, lo, hi, lo]
+    assert now(baba_by_place={"小倉": {"turf": "不"}}) == now() == now(baba_by_place={}) == now(baba_by_place=None)
+    for bad in ({"火星": {"turf": "良"}}, {"東京": {"turf": "晴"}}, {"東京": "良"}):
+        with pytest.raises(ValueError):
+            now(baba_by_place=bad)
+    # 前走の基準値は、前走の実際の馬場で引く（場所別の想定は今走だけ）
+    hist = PP.History(pd.DataFrame([
+        {"馬ID": "", "馬名": "A", "日付": "20260501", RID: "202605010501010103", "場所": "東京", "芝・ダ": "芝", "距離": "1600",
+         "馬場": "良", "着順": "5", "SP": "63", "ST": "", "クラス": "古馬1勝", "馬場4": "良"}], columns=PP.HISTORY_COLUMNS))
+    prev = pd.Series(["2026050105010101"] + [""] * 5)
+    a = B.conditions(parts, prev, hist, {"SP": table}, values, {})
+    b = B.conditions(parts, prev, hist, {"SP": table}, values, {}, baba_by_place={"東京": {"turf": "不", "dirt": "不"}})
+    assert a["前走SP基準比"].tolist() == b["前走SP基準比"].tolist() == ["前走SP基準突破", "", "", "", "", ""]
+    assert a["過去SP今走基準比"].tolist() != b["過去SP今走基準比"].tolist()
+
+
+def test_by_place_going_reaches_the_entries_through_calc_and_build_db(site, capsys):
+    """calc_entry_hensachi の --baba-place は entries_out/past_perf_baba.json に残り、引数なしの build_db --entries-only が
+    同じ場所別の想定で今走の基準値を引く。build_db の --baba-place は、書いた (場所, 芝・ダ) だけを置き換える。"""
+    root, _base, ent, _sp, _st = site
+    import build_db, calc_entry_hensachi
+    ent = ent.sort_values(RID).reset_index(drop=True)
+    assert set(ent["場所"]) == {"東京"} and set(ent["芝ダ"]) == {"芝", "ダ"}
+    cells = o_cells(root / "baseline" / B.FILES["SP"])
+    record = root / "entries_out" / PP.USED_BABA_FILE
+
+    def want(e, by=None, turf="", dirt=""):
+        out = []
+        for i, r in ent.iterrows():
+            key, whole = ("turf", turf) if r["芝ダ"] == "芝" else ("dirt", dirt)
+            baba = (by or {}).get(r["場所"], {}).get(key) or whole
+            b = o_lookup(cells, r["芝ダ"], "古馬1勝", O_TRACK[r["芝ダ"]][baba], O_PG[r["場所"]], O_BAND[(r["芝ダ"], int(r["距離"]))])
+            out.append(o_now_label("SP", *[o_num(e.loc[i, n]) for n in B.NOW_INDICATORS["SP"]], b))
+        return out
+    _rc, plain = entries_table(root)
+    assert plain["過去SP今走基準比"].tolist() == want(plain)
+    # build_db の --baba-place（稍 と 重 を分けて指定できる）
+    capsys.readouterr()
+    _rc, t = entries_table(root, "--baba-place", "東京:芝=不,ダ=重", "--baba-place", "京都:芝=不")
+    log = capsys.readouterr().out
+    assert "今走の馬場の想定 芝 自動（出馬表の 馬場状態 の列。無ければ 良）・ダ 自動" in log
+    assert "／場所別: 東京(芝 不・ダ 重), 京都(芝 不)\n" in log               # 引数で書いたものだけ（calc の想定ではない）
+    assert t["過去SP今走基準比"].tolist() == want(t, {"東京": {"turf": "不", "dirt": "重"}}) != plain["過去SP今走基準比"].tolist()
+    assert t["前走SP基準比"].tolist() == plain["前走SP基準比"].tolist()            # 前走は実際の馬場で引く
+    _rc, t = entries_table(root, "--baba-place", "東京:ダ=稍")                      # ダの 稍 は 良稍（想定なしと同じ区分）
+    assert t["過去SP今走基準比"].tolist() == want(t, {"東京": {"dirt": "稍"}}) == plain["過去SP今走基準比"].tolist()
+    _rc, t = entries_table(root, "--baba-place", "京都:芝=不,ダ=不")                # 出馬表に無い場所の指定は効かない
+    assert t["過去SP今走基準比"].tolist() == plain["過去SP今走基準比"].tolist()
+    _rc, t = entries_table(root, "--baba-turf", "良", "--baba-dirt", "良", "--baba-place", "東京:芝=重")      # 場所別が全体より先
+    assert t["過去SP今走基準比"].tolist() == want(t, {"東京": {"turf": "重"}}, "良", "良")
+    # 書式・場所・値が違えば、DB に触らずに終了コード2
+    digest = lambda: hashlib.md5((root / "racing.db").read_bytes()).hexdigest()
+    assert build_db.main(["--entries-only"]) == 0
+    before = digest()
+    for bad in ("東亰:芝=良", "東京:芝=晴", "東京", "東京:坂=良"):
+        assert build_db.main(["--entries-only", "--baba-place", bad]) == 2 and digest() == before, bad
+    assert "[ERROR] --baba-place:" in capsys.readouterr().err
+    try:
+        # calc に付けた場所別の想定が記録に残り、引数なしの build_db が同じ想定で引く
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-place", "東京:芝=不,ダ=不", "--baba-place", "京都:芝=良"]) == 0
+        by = {"東京": {"turf": "不", "dirt": "不"}, "京都": {"turf": "良"}}
+        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": by}
+        capsys.readouterr()
+        _rc, used = entries_table(root)
+        assert "／場所別: 東京(芝 不・ダ 不), 京都(芝 良)（calc_entry_hensachi が使った想定）" in capsys.readouterr().out
+        assert used["過去SP今走基準比"].tolist() == want(used, by) != want(used)
+        # 全体だけを同じ「不」にした計算と、出馬表の表が同じ（過去SP・ST の値の選び方も基準値の馬場区分も、場所別の想定で）
+        cols = [c for c in used.columns if c.startswith("過去") or c.endswith("基準比")]
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-turf", "不", "--baba-dirt", "不"]) == 0
+        _rc, whole = entries_table(root)
+        assert whole[cols].equals(used[cols])
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-place", "東京:芝=不,ダ=不", "--baba-place", "京都:芝=良"]) == 0
+        # build_db の --baba-place は、書いたものだけ置き換える（東京の芝は calc の想定のまま）。自動 と書けば全体に従う
+        _rc, mixed = entries_table(root, "--baba-place", "東京:ダ=良")
+        assert mixed["過去SP今走基準比"].tolist() == want(mixed, {"東京": {"turf": "不", "dirt": "良"}})
+        _rc, back = entries_table(root, "--baba-place", "東京:芝=自動", "--baba-dirt", "良")
+        assert back["過去SP今走基準比"].tolist() == want(back, {"東京": {"dirt": "不"}}, dirt="良")
+        # 設定ファイルの場所別より、calc の記録が先。記録が無ければ設定ファイル（/ingest で保存した値）
+        PP.save_settings("auto", "auto", by_place={"東京": {"turf": "良", "dirt": "良"}})
+        _rc, still = entries_table(root)
+        assert still["過去SP今走基準比"].tolist() == used["過去SP今走基準比"].tolist()
+        held = record.read_bytes()
+        record.unlink()
+        PP.save_settings("auto", "auto", by_place={"東京": {"turf": "不"}})
+        _rc, saved = entries_table(root)
+        assert saved["過去SP今走基準比"].tolist() == want(saved, {"東京": {"turf": "不"}})
+        record.write_bytes(held)
+        # 前の形の記録（by_place なし）は、場所別なしとして読む（設定ファイルの場所別は使わない）
+        record.write_text('{"baba_turf": "auto", "baba_dirt": "不"}', encoding="utf-8")
+        _rc, old = entries_table(root)
+        assert old["過去SP今走基準比"].tolist() == want(old, dirt="不")
+        # 場所別の想定だけを変えた --mining-only は、6列が変わるので全部の照合に切り替わる
+        record.write_bytes(held)
+        assert build_db.main(["--entries-only"]) == 0
+        PP.save_used_baba(record.parent, "auto", "auto", {"東京": {"turf": "良", "dirt": "良"}})
+        capsys.readouterr()
+        assert build_db.main(["--entries-only", "--mining-only"]) == 0
+        assert "全部の指数を照合し直します" in capsys.readouterr().out
+    finally:
+        PP.config.past_perf_settings_path().unlink(missing_ok=True)
+        assert calc_entry_hensachi.main(["--merge-only", "--clean"]) == 0 and build_db.main(["--entries-only"]) == 0
+    assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": {}}
+
+
 def past_entries(base, dates):
     """過去の開催日を出馬表の形に（馬場状態の列つき。取消・除外の馬は出馬表に出ないので除く）。"""
     day = base[base[RID].str[:8].isin(dates)]
@@ -1089,7 +1216,7 @@ def test_assumed_going_from_calc_and_partial_rebuild(site, capsys):
     assert "の行だけ作り直しました" in capsys.readouterr().out and xjoin_rows(a) == xjoin_rows(b)
     # calc_entry_hensachi に付けた想定は出力のフォルダに残り、引数なしの build_db が同じ想定で今走の基準値を引く
     record = root / "entries_out" / PP.USED_BABA_FILE
-    assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto"}
+    assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": {}}
     # calc の記録が無いとき、ダの想定は設定ファイル（/ingest で選んだ値）から
     held_record = record.read_bytes()
     record.unlink()
@@ -1100,7 +1227,7 @@ def test_assumed_going_from_calc_and_partial_rebuild(site, capsys):
     record.write_bytes(held_record)
     try:
         assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-turf", "不", "--baba-dirt", "不"]) == 0
-        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "不", "baba_dirt": "不"} and PP.load_used_baba(record.parent)
+        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "不", "baba_dirt": "不", "by_place": {}} and PP.load_used_baba(record.parent)
         capsys.readouterr()
         _rc, used = entries_table(root)
         assert "今走の馬場の想定 芝 不・ダ 不（指定の無いほうは calc_entry_hensachi が使った想定）" in capsys.readouterr().out
@@ -1117,7 +1244,7 @@ def test_assumed_going_from_calc_and_partial_rebuild(site, capsys):
         record.unlink()
         PP.config.past_perf_settings_path().unlink()
         assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-turf", "稍・重", "--baba-dirt", "稍・重"]) == 0
-        mid = {"baba_turf": "稍・重", "baba_dirt": "稍・重"}
+        mid = {"baba_turf": "稍・重", "baba_dirt": "稍・重", "by_place": {}}
         merged = root / "entries_out" / "entries_merged_hensachi.csv"
         before_bytes = merged.read_bytes()
         assert json.loads(record.read_text(encoding="utf-8")) == mid
@@ -1128,16 +1255,16 @@ def test_assumed_going_from_calc_and_partial_rebuild(site, capsys):
         assert "だけを、前と違う想定の馬場状態" in capsys.readouterr().out               # 一部だけ違う想定: 記録は前のまま（WARN）
         assert json.loads(record.read_text(encoding="utf-8")) == mid and merged.read_bytes() != before_bytes
         assert calc_entry_hensachi.main(["--indicators", ",".join(PP.INDICATORS), "--baba-turf", "不", "--baba-dirt", "不"]) == 0
-        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "不", "baba_dirt": "不"}     # 8指数とも計算し直した → 記録も
+        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "不", "baba_dirt": "不", "by_place": {}}     # 8指数とも計算し直した → 記録も
         record.unlink()                                                             # 記録が無ければ、差し替えでも残す
         assert calc_entry_hensachi.main(["--indicators", "過去ST_3走平均", "--baba-dirt", "良"]) == 0
-        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "良"}
+        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "良", "by_place": {}}
         assert calc_entry_hensachi.main(["--mining-only"]) == 0                     # 過去SP・ST を計算し直さない差し替えは記録に触らない
-        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "良"}
+        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "良", "by_place": {}}
     finally:
         PP.config.past_perf_settings_path().unlink(missing_ok=True)
         assert calc_entry_hensachi.main(["--merge-only", "--clean"]) == 0
-    assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto"}
+    assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": {}}
     assert calc_entry_hensachi.main(["--merge-only", "--clean", "--no-past-perf"]) == 0 and not record.exists()   # 計算していない出力には残さない
     assert calc_entry_hensachi.main(["--merge-only", "--clean"]) == 0 and build_db.main(["--entries-only"]) == 0
     assert digest() != "" and xjoin_rows(root / "racing.db") != xjoin_rows(a)

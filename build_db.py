@@ -469,14 +469,15 @@ def entry_perf_values(raw: pd.DataFrame) -> tuple[dict, dict]:
 
 def normalize_entries_df(raw: pd.DataFrame, inner_lookup: dict | None = None, marks=None, history=None,
                          tables=None, baba_turf: str = "auto", baba_dirt: str = "auto",
-                         use_perf: bool = True) -> pd.DataFrame:
+                         use_perf: bool = True, baba_by_place=None) -> pd.DataFrame:
     """出馬表（calc_entry_hensachi の出力）を、キーの部品が過去側と同じ表記になるよう正規化する。
     条件（shisu/conditions.py）の列も足す。inner_lookup は前走の内外を引く表（replace が master_csv/ に書く）。
     marks は外部レース印（race_marks.RaceMarks。前走メンバーLv など）、history は馬ごとの過去走の履歴
     （past_perf_indices.History。近5走同条件・近5走同場・前走の基準比）。どちらも過去側（replace）と同じ関数を通す。
     tables は3着内基準値（baselines.Baseline の {SP, ST}）。baba_turf・baba_dirt は今走の馬場の想定（基準値を引くときに使う。
     auto なら出馬表の 馬場状態 の列、無ければ 良）。無ければその列は空。use_perf=False なら、出馬表の 過去SP・ST の列を
-    使わない（今走基準比・3走順が空。replace --no-past-perf の master と同じ）。"""
+    使わない（今走基準比・3走順が空。replace --no-past-perf の master と同じ）。
+    baba_by_place は場所別の想定（{場所: {"turf": 値, "dirt": 値}}。その場所のその芝・ダは、全体の想定より先に使う）。"""
     df = raw.copy()
     if df.columns.duplicated().any():
         df = df.loc[:, ~df.columns.duplicated()]
@@ -549,7 +550,8 @@ def normalize_entries_df(raw: pd.DataFrame, inner_lookup: dict | None = None, ma
     std = standardize_entries(raw, df)
     perf = None
     if parts is not None:
-        perf = baselines.conditions(parts, std["前走RID16"], history, tables, perf_values, perf_ranks, baba_turf, baba_dirt)
+        perf = baselines.conditions(parts, std["前走RID16"], history, tables, perf_values, perf_ranks, baba_turf, baba_dirt,
+                                    baba_by_place=baba_by_place)
     cond = derive(std, inner_lookup, marks, recent, perf)
     for c in CONDITION_COLUMNS:
         df[c] = cond[c]
@@ -583,11 +585,14 @@ def entries_side_sources(log=print, marks_dir=None, no_marks: bool = False):
     return marks, history
 
 
-def entries_baselines(baba_turf=None, baba_dirt=None, log=print, entries_dir=None) -> tuple[dict, str, str, bool]:
-    """出馬表の基準比の条件に使う (3着内基準値の表, 芝の想定馬場, ダの想定馬場, 過去SP・ST の値を使うか)。
+def entries_baselines(baba_turf=None, baba_dirt=None, log=print, entries_dir=None,
+                      baba_place=None) -> tuple[dict, str, str, bool, dict]:
+    """出馬表の基準比の条件に使う (3着内基準値の表, 芝の想定馬場, ダの想定馬場, 過去SP・ST の値を使うか, 場所別の想定)。
     基準値は master と同じもの（replace が master_csv/ に写したもの。記録が無ければ基準値マスタ shisu/data/）。
     想定の馬場は、引数（auto / 良 / 稍 / 重 / 不 / 稍・重）→ 省いたほうは calc_entry_hensachi が 過去SP・ST の計算に
     使った想定（entries_out/past_perf_baba.json）→ 設定ファイル past_perf_settings.json（/ingest の画面で選んだ値）→ auto。
+    場所別の想定（baba_place = --baba-place の指定のリスト）も同じ順: 書いた (場所, 芝・ダ) はその値、書かなかったものは
+    calc_entry_hensachi が使った想定の by_place → 設定ファイルの by_place。その場所のその芝・ダは、全体の想定より先に使う。
     replace を --no-past-perf で回した master（記録の past_perf が false）なら、今走基準比・3走順は付けない（master と同じ）。"""
     from shisu import baselines
     from shisu import past_perf_indices as PP
@@ -602,20 +607,29 @@ def entries_baselines(baba_turf=None, baba_dirt=None, log=print, entries_dir=Non
     saved = used or PP.load_settings()
     turf = baselines.norm_baba_choice(saved["baba_turf"] if baba_turf is None else baba_turf)
     dirt = baselines.norm_baba_choice(saved["baba_dirt"] if baba_dirt is None else baba_dirt)
+    cli_place = PP.parse_baba_place(baba_place, baselines.norm_baba_choice)
+    by_place = PP.merge_baba_place(saved.get("by_place"), cli_place, baselines.norm_baba_choice)
     if tables:
         show = lambda v: "自動（出馬表の 馬場状態 の列。無ければ 良）" if v == baselines.BABA_AUTO else v
         src = "" if (baba_turf is not None and baba_dirt is not None) else (
             "（指定の無いほうは calc_entry_hensachi が使った想定）" if used else "")
+        each = ""
+        if by_place:
+            names = dict(PP.PLACE_SURFACES)
+            each = "／場所別: " + ", ".join(
+                f"{place}({'・'.join(f'{names[k]} {v}' for k, v in d.items())})" for place, d in by_place.items())
+            if used and used.get("by_place") and any(k not in cli_place.get(place, {}) for place, d in by_place.items() for k in d):
+                each += "（calc_entry_hensachi が使った想定）"
         log(f"[INFO] 3着内基準値: {'・'.join(f'{k} {len(t)} セル' for k, t in tables.items())}"
-            f"／今走の馬場の想定 芝 {show(turf)}・ダ {show(dirt)}{src}")
+            f"／今走の馬場の想定 芝 {show(turf)}・ダ {show(dirt)}{src}{each}")
     if not use_perf:
         log("[INFO] 3着内基準値: master は 過去SP・ST の8指数なし（replace --no-past-perf）で作られているので、"
             "出馬表にも 今走基準比・過去SP/ST 3走順 は付けません")
-    return tables, turf, dirt, use_perf
+    return tables, turf, dirt, use_perf, by_place
 
 
 def load_entries_tables(con: sqlite3.Connection, entries_dir: Path, marks_dir=None, no_marks: bool = False,
-                        baba_turf=None, baba_dirt=None) -> list[dict]:
+                        baba_turf=None, baba_dirt=None, baba_place=None) -> list[dict]:
     files = sorted(Path(entries_dir).glob("*.csv"))
     if not files:
         print(f"[entries] 出馬表CSVがありません: {entries_dir}")
@@ -623,9 +637,10 @@ def load_entries_tables(con: sqlite3.Connection, entries_dir: Path, marks_dir=No
     loaded = []
     inner = load_inner_lookup()
     marks, history = entries_side_sources(marks_dir=marks_dir, no_marks=no_marks)
-    tables, turf, dirt, use_perf = entries_baselines(baba_turf, baba_dirt, entries_dir=entries_dir)
+    tables, turf, dirt, use_perf, by_place = entries_baselines(baba_turf, baba_dirt, entries_dir=entries_dir,
+                                                               baba_place=baba_place)
     for p in files:
-        df = normalize_entries_df(read_csv_any(p), inner, marks, history, tables, turf, dirt, use_perf)
+        df = normalize_entries_df(read_csv_any(p), inner, marks, history, tables, turf, dirt, use_perf, by_place)
         tname = table_name_for_entries(p.name)
         df.to_sql(tname, con, if_exists="replace", index=False)
         con.execute(f'CREATE INDEX IF NOT EXISTS {q("idx_" + tname + "_race")} ON {q(tname)}("レースID(新/馬番無)")')
@@ -830,6 +845,11 @@ def parse_cli(argv=None):
                    help="今走の馬場の想定（芝）: auto / 良 / 稍 / 重 / 不 / 稍・重。3着内基準値を引くときに使う"
                         "（省くと /ingest で選んだ値。無ければ auto = 出馬表の 馬場状態 の列、無ければ 良）")
     p.add_argument("--baba-dirt", default=None, help="今走の馬場の想定（ダ）。--baba-turf と同じ")
+    p.add_argument("--baba-place", action="append", default=None, metavar="場所:芝=値,ダ=値",
+                   help="場所別の今走の馬場の想定（何回でも書ける。例 --baba-place 東京:芝=良,ダ=稍重 --baba-place 京都:芝=重,ダ=不）。"
+                        "その場所のその芝・ダは --baba-turf / --baba-dirt より先に使う。値は auto / 良 / 稍 / 重 / 不 / 稍・重"
+                        "（自動 = 全体の想定に従う）。省くと calc_entry_hensachi が使った想定（entries_out/past_perf_baba.json）→ "
+                        "/ingest で保存した値")
     p.add_argument("--marks-dir", default=None,
                    help="出馬表の前走条件に使う外部レース印のフォルダ。省くと replace と同じ読み方（既定は race_marks。"
                         "ファイルが無ければ master_csv/__race_marks__.csv.gz）")
@@ -845,6 +865,12 @@ def parse_cli(argv=None):
         except ValueError as e:
             print(f"[ERROR] --{name.replace('_', '-')}: {e}", file=sys.stderr)
             return 2
+    try:
+        from shisu import past_perf_indices as _pp
+        _pp.parse_baba_place(args.baba_place, _baselines.norm_baba_choice)
+    except ValueError as e:
+        print(f"[ERROR] --baba-place: {e}", file=sys.stderr)
+        return 2
     targets: list[str] = []
     for raw in re.split(r"[,、，]", args.indicators or ""):
         raw = raw.strip()
@@ -930,7 +956,7 @@ def main(argv=None) -> int:
             if db_fams:
                 fam_registry.set_active(db_fams, f"DB の {FAMILIES_TABLE}（{len(db_fams)} family）")
         entries = load_entries_tables(con, Path(args.entries_dir), marks_dir=args.marks_dir, no_marks=args.no_race_marks,
-                                      baba_turf=args.baba_turf, baba_dirt=args.baba_dirt)
+                                      baba_turf=args.baba_turf, baba_dirt=args.baba_dirt, baba_place=args.baba_place)
         build_entries_all(con, entries)
         con.commit()                         # 出馬表はここまでで確定（照合結果は下で、テーブルごとに1つのトランザクション）
         gc.collect()                         # 正規化に使った DataFrame を手放してから照合に入る（照合がいちばんメモリを使う）

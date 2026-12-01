@@ -1628,3 +1628,85 @@ def test_pages_classify_db_rows_with_their_win_rate_and_wedge(base, monkeypatch,
     where = {k: [cat for cat, rows in b.items() if any(ident(h) == k for h in rows)] for k in want}
     assert where == {ident(two): ["abs"], ident(by_wedge): ["keshi"], ident(not_keshi): []}
     assert c.get("/entries/hits", query_string={"table": t, "rid": rid}).status_code == 200
+
+
+def test_weekly_routine_with_raw_csv_and_by_place_going(tmp_path, monkeypatch, capsys):
+    """毎週の流れを通す（2026-11-30〜）: 先週分の基本CSVを raw_csv/ に置くだけ → calc_entry_hensachi（--baba-place で場所別の想定）
+    → build_db。calc が raw_csv/ を csv_files/ に統合して履歴を作り直し、使った想定（全体・場所別）を残し、build_db が同じ想定で
+    今走の基準値を引く。"""
+    import json
+    import synth2
+    import aggregate_stats_ver2, build_db, calc_entry_hensachi, replace_csv_ver3
+    from shisu import families as F
+    from shisu import past_perf_indices as PP
+    RID = "レースID(新)"
+    root = tmp_path / "site"
+    monkeypatch.setenv("SHISU_BASE_DIR", str(root))
+    for k in ("RESULT_INDICES_DIR", "RACE_MARKS_DIR", "SHISU_EXT_DIR", "DB_PATH", "SHISU_FAMILIES_FILE", "NOTES_PATH", "PAST_PERF_SETTINGS"):
+        monkeypatch.delenv(k, raising=False)
+    base, _marks, ent, _names = synth2.write_site(root, days=40, marks_as="none")
+    assert set(ent["場所"]) == {"東京"}
+    day = base[RID].str[:8]
+    last = day.max()
+    old, week = base[day < last], base[day == last]
+    old.to_csv(root / "csv_files" / "全場_タイムM.csv", index=False, encoding="cp932")      # 先週分はまだ入っていない
+    (root / "result_indices").mkdir()
+    (root / "result_indices" / "SP_all.csv").write_text("".join(f"{r},{40 + (i * 7) % 50}\n" for i, r in enumerate(base[RID])), encoding="utf-8")
+    (root / "result_indices" / "st_se_all.csv").write_text("".join(f"{r},{30 + (i * 5) % 40}\n" for i, r in enumerate(base[RID])), encoding="utf-8")
+    fams = [{"name": "normal", "parts": ["COURSE", "重量種別", "クラス名"], "tail": "RANK", "layer": "A"},
+            {"name": "X_spb", "parts": ["過去SP今走基準比"], "tail": "RBAND"}]
+    (root / "selected_families.json").write_text(json.dumps({"families": fams}, ensure_ascii=False), encoding="utf-8")
+    try:
+        assert replace_csv_ver3.main(["--clean"]) == 0
+        assert aggregate_stats_ver2.main(["--clean", *AGG_TEST_ARGS]) == 0
+        master_bytes = (root / "master_csv" / "master_全場_過去SP_3走平均.csv.gz").read_bytes()
+        # --- 週末: 先週分の基本CSVを raw_csv/ に置くだけ。東京＝不（芝・ダ）、京都＝良 の想定で計算
+        (root / "raw_csv").mkdir()
+        week.to_csv(root / "raw_csv" / "先週_タイムM.csv", index=False, encoding="cp932")
+        capsys.readouterr()
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-place", "東京:芝=不,ダ=不", "--baba-place", "京都:芝=良"]) == 0
+        log = capsys.readouterr().out
+        assert "raw_csv/ に未統合のファイルが 1 本あります（先週_タイムM.csv）" in log and "自動統合: 1 本を統合して raw_csv/merged_done/ に移しました" in log
+        assert "場所別: 東京(芝 不・ダ 不), 京都(芝 良)" in log and "京都 は、今回の出馬表に無い場所です" in log
+        assert (root / "raw_csv" / "merged_done" / "先週_タイムM.csv").exists() and not list((root / "raw_csv").glob("*.csv"))
+        merged = pd.read_csv(root / "csv_files" / "全場_タイムM.csv", encoding="cp932", dtype=str, keep_default_na=False)
+        assert len(merged) == len(base) and merged[RID].str[:8].max() == last
+        hist = pd.read_csv(root / "master_csv" / PP.HISTORY_FILE, encoding="utf-8", dtype=str, keep_default_na=False)
+        assert hist["日付"].max() == last                                              # 先週の走が履歴に入った
+        by = {"東京": {"turf": "不", "dirt": "不"}, "京都": {"turf": "良"}}
+        assert json.loads((root / "entries_out" / PP.USED_BABA_FILE).read_text(encoding="utf-8")) == {
+            "baba_turf": "auto", "baba_dirt": "auto", "by_place": by}
+        assert (root / "master_csv" / "master_全場_過去SP_3走平均.csv.gz").read_bytes() == master_bytes   # master は作り直していない
+        capsys.readouterr()
+        assert build_db.main(["--fresh"]) == 0
+        assert "／場所別: 東京(芝 不・ダ 不), 京都(芝 良)（calc_entry_hensachi が使った想定）" in capsys.readouterr().out
+
+        def table():
+            con = sqlite3.connect(root / "racing.db")
+            try:
+                t = pd.read_sql('SELECT * FROM entries_merged_hensachi ORDER BY "レースID(新)"', con).fillna("")
+                n = con.execute("SELECT COUNT(*) FROM entries_xjoin_merged_hensachi").fetchone()[0]
+            finally:
+                con.close()
+            return t[[c for c in t.columns if c.startswith("過去") or c.endswith("基準比")]], n
+        placed, hits = table()
+        assert hits > 0 and (placed["過去SP今走基準比"] != "").sum() > 12 and (placed["過去SP_3走平均"] != "0").sum() > 12
+        am = _app(root, monkeypatch)
+        rid = sqlite3.connect(root / "racing.db").execute('SELECT "レースID(新/馬番無)" FROM entries_merged_hensachi LIMIT 1').fetchone()[0]
+        page = am.app.test_client().get("/entries/hits", query_string={"table": "entries_merged_hensachi", "rid": rid})
+        assert page.status_code == 200 and "条件ヒット馬" in page.get_data(as_text=True)
+        # 出馬表は東京だけなので、全体に同じ想定（芝・ダ 不）を付けた計算と同じ表になる。想定なしとは違う
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-turf", "不", "--baba-dirt", "不"]) == 0
+        assert build_db.main(["--entries-only"]) == 0
+        whole, _n = table()
+        assert whole.equals(placed)
+        assert calc_entry_hensachi.main(["--merge-only", "--clean"]) == 0 and build_db.main(["--entries-only"]) == 0
+        plain, _n = table()
+        assert not plain.equals(placed) and plain["過去SP今走基準比"].tolist() != placed["過去SP今走基準比"].tolist()
+        # 京都だけの指定は、東京の出馬表には効かない
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-place", "京都:芝=不,ダ=不"]) == 0
+        assert build_db.main(["--entries-only"]) == 0
+        assert table()[0].equals(plain)
+    finally:
+        F.reset()
+

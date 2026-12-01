@@ -18,12 +18,22 @@
     そこに無い行があるパッチは、当たった分は反映して raw_csv に残す。次に回すとまた当てる。値は同じなので害は無い）。
     指数順位 の列はタイムM・対戦M で値が違うので、パッチにあっても書き換えない
 replace_csv_ver3.py は raw_csv/ に未統合のCSVがあれば、master を作る前にこれを実行する。
+
+自動統合（auto_merge。2026-11-30〜）: 過去SP・ST指数の計算（/ingest の取得元 past・calc_entry_hensachi.py）が過去走の履歴を
+読む直前にも、raw_csv/ に未統合のファイルがあれば同じ統合を実行する（毎週「先週分の基本CSV」を raw_csv/ に置くだけでよい）。
+  - 未統合のファイルが無ければ何もしない
+  - 読めないファイル・名前で種類の分からないファイル・全部の行が当たらなかった列パッチは [WARN] を出して raw_csv/ に残し、
+    計算は続ける（統合そのものが失敗しても、例外にせず [WARN] を出して csv_files/ は前のまま）
+  - 残ったファイルは .auto_merge_skip.json に覚えておき、raw_csv/ のファイルと 全場_*.csv がそのときのままなら、次からは
+    読み直さない（残っていることだけ [WARN] で知らせる。何年分もの 全場_*.csv を、計算のたびに読み直さないため）
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -378,6 +388,81 @@ def merge_raw(raw_dir: Path | str, csv_dir: Path | str, files: Iterable[Path | s
     return results
 
 
+# 同じプロセスの中で統合を2つ同時に動かさない（/ingest の「統合する」ボタンと、過去SP・ST の計算の前の自動統合）
+MERGE_LOCK = threading.Lock()
+AUTO_SKIP_FILE = ".auto_merge_skip.json"      # 自動統合で統合できずに残ったファイルの覚え（raw_csv/ の中。CSV ではないので統合の対象外）
+
+
+def _file_stamp(p: Path) -> list:
+    try:
+        st = p.stat()
+        return [p.name, st.st_size, st.st_mtime_ns]
+    except OSError:
+        return [p.name, None, None]
+
+
+def _auto_state(files: Iterable[Path], csv_dir: Path | str) -> dict:
+    """残ったファイルと統合先の今の状態（名前・大きさ・更新時刻）。どちらかが変われば、もう一度統合を試す。"""
+    return {"files": sorted(_file_stamp(p) for p in files),
+            "targets": [_file_stamp(Path(csv_dir) / MERGED_NAME.format(kind=k)) for k in KINDS]}
+
+
+def _names(files: list[Path], limit: int = 5) -> str:
+    return "・".join(p.name for p in files[:limit]) + (f" ほか{len(files) - limit}本" if len(files) > limit else "")
+
+
+def auto_merge(raw_dir: Path | str, csv_dir: Path | str, log: Logger = print) -> list:
+    """raw_csv/ に未統合のファイルがあれば csv_files/全場_*.csv に統合する（merge_raw。済んだものは merged_done/ へ）。
+    未統合のファイルが無ければ何もしない。統合できないファイルがあっても・統合に失敗しても、例外にせず [WARN] を出して戻る
+    （呼んだ側の計算は、今の csv_files/ のまま続ける）。戻り値は merge_raw の結果（何もしなかったら []）。"""
+    raw_dir = Path(raw_dir)
+    try:
+        if not pending_files(raw_dir):
+            return []
+    except OSError as e:
+        log(f"[WARN] raw_csv/ を読めないので、自動統合を飛ばします（{type(e).__name__}: {e}）")
+        return []
+    with MERGE_LOCK:                           # ほかの統合が動いていれば終わるのを待ってから、もう一度見る
+        try:
+            files = pending_files(raw_dir)
+            if not files:
+                return []
+            skip = raw_dir / AUTO_SKIP_FILE
+            try:
+                before = json.loads(skip.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                before = None
+            if before is not None and before == _auto_state(files, csv_dir):
+                log(f"[WARN] raw_csv/ に、前に統合できなかったファイルが {len(files)} 本残っています（{_names(files)}）。"
+                    "中身・名前を直すか、要らなければ消してください（今回は読み直さずに、今の csv_files/ で計算します）")
+                return []
+            log(f"[INFO] raw_csv/ に未統合のファイルが {len(files)} 本あります（{_names(files)}）。"
+                "csv_files/全場_*.csv に自動で統合します")
+            results = merge_raw(raw_dir, csv_dir, files=files, log=log)
+            moved = [p for r in results for p in r.moved]
+            left = pending_files(raw_dir)
+            log(f"[INFO] raw_csv/ の自動統合: {len(moved)} 本を統合して raw_csv/{DONE_DIR}/ に移しました"
+                + (f"（{_names(moved)}）" if moved else "")
+                + (f"。統合できずに raw_csv/ に残したファイル {len(left)} 本: {_names(left)}" if left else ""))
+            if left:
+                skip.write_text(json.dumps(_auto_state(left, csv_dir), ensure_ascii=False), encoding="utf-8")
+            else:
+                skip.unlink(missing_ok=True)
+            return results
+        except Exception as e:                 # 壊れた 全場_*.csv・書けない場所など。計算は今の csv_files/ のまま続ける
+            log(f"[WARN] raw_csv/ の自動統合に失敗しました（{type(e).__name__}: {e}）。csv_files/ は前のままで計算を続けます")
+            return []
+
+
+def default_raw_dir(csv_dir: Path | str | None = None) -> Path:
+    """自動統合が見る raw_csv/。csv_dir を既定と違う場所にしたときは、その隣の raw_csv
+    （試しの実行で、本物の raw_csv/ を取り込んで merged_done/ に移さない。replace の --raw-dir の既定と同じ決め方）。"""
+    from . import config
+    if csv_dir is None:
+        return config.raw_dir()
+    return Path(csv_dir).parent / config.raw_dir().name
+
+
 def safe_upload_name(name: str) -> str:
     """アップロードのファイル名（パスの部分・制御文字を除く）。"""
     s = unicodedata.normalize("NFC", str(name or "")).replace("\\", "/").split("/")[-1]
@@ -386,4 +471,5 @@ def safe_upload_name(name: str) -> str:
 
 
 __all__ = ["KINDS", "DEFAULT_YEARS", "DONE_DIR", "PATCH_KIND", "MergeResult", "PatchResult", "kind_of", "file_role",
-           "pending_files", "merge_kind", "apply_patches", "merge_raw", "safe_upload_name"]
+           "pending_files", "merge_kind", "apply_patches", "merge_raw", "safe_upload_name", "auto_merge",
+           "default_raw_dir", "MERGE_LOCK", "AUTO_SKIP_FILE"]

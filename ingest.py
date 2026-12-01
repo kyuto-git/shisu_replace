@@ -56,6 +56,10 @@ def main(argv=None) -> int:
                     help="過去SP・ST指数（--sources past）の想定の馬場状態（芝）。auto = ベースCSVの 馬場状態 の列（無ければ指定なし）。"
                          "省くと前に保存した値（past_perf_settings.json。無ければ auto）")
     ap.add_argument("--baba-dirt", default=None, metavar="{auto,良,稍・重,不}", help="同（ダ）")
+    ap.add_argument("--baba-place", action="append", default=None, metavar="場所:芝=値,ダ=値",
+                    help="場所別の想定の馬場状態（何回でも書ける。例 --baba-place 東京:芝=良,ダ=稍重 --baba-place 京都:芝=重,ダ=不）。"
+                         "その場所のその芝・ダは --baba-turf / --baba-dirt より先に使う。自動 = 全体の指定に従う。"
+                         "書かなかった場所は前に保存した値")
     ap.add_argument("--sequential", action="store_true",
                     help="取得元を1つずつ実行する（既定は同時に実行。ログを取得元ごとにまとめて読みたいとき用）")
     ap.add_argument("--no-ext-copy", action="store_true",
@@ -66,8 +70,13 @@ def main(argv=None) -> int:
 
     names = list(ORDER) if args.sources.strip() == "all" else [s.strip() for s in args.sources.split(",") if s.strip()]
     inp = config.ingest_in_dir()
-    from shisu.past_perf_indices import load_settings
+    from shisu.past_perf_indices import load_settings, merge_baba_place, parse_baba_place
     saved = load_settings()
+    try:
+        by_place = merge_baba_place(saved["by_place"], parse_baba_place(args.baba_place))
+    except ValueError as e:
+        print(f"[ERROR] --baba-place: {e}", file=sys.stderr)
+        return 2
     req = IngestRequest(
         sources=names,
         base_paths=_files(args.base, inp / "base", ("*.csv",)),
@@ -80,6 +89,7 @@ def main(argv=None) -> int:
         parallel=not args.sequential,
         baba_turf=args.baba_turf if args.baba_turf is not None else saved["baba_turf"],
         baba_dirt=args.baba_dirt if args.baba_dirt is not None else saved["baba_dirt"],
+        baba_by_place=by_place,
     )
     errors = validate(req)
     if errors:

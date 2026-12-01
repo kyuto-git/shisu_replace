@@ -598,14 +598,18 @@ def today_parts(raw: pd.DataFrame) -> pd.DataFrame:
 
 def conditions(parts: pd.DataFrame, prev_rid16: pd.Series | None, history, tables: Mapping[str, Baseline] | None,
                values: Mapping[str, pd.Series] | None = None, ranks: Mapping[str, pd.Series] | None = None,
-               baba_turf: str = BABA_AUTO, baba_dirt: str = BABA_AUTO) -> pd.DataFrame:
+               baba_turf: str = BABA_AUTO, baba_dirt: str = BABA_AUTO,
+               baba_by_place: Mapping[str, Mapping[str, str]] | None = None) -> pd.DataFrame:
     """基準比の4列と 過去SP3走順・過去ST3走順（CONDITION_NAMES。index は parts と同じ。分からなければ ""）。
     過去側（replace）と出馬表側（build_db）で共通。
 
     parts: today_parts() の結果。prev_rid16: 前走のレースID(新)先頭16桁（conditions の 前走RID16）。
     history: 馬ごとの過去走の履歴（前走の指数と前走の条件を引く）。tables: 種類 → Baseline。
     values: 指数名（過去SP_3走平均 など8つ）→ 値。ranks: 種類 → 過去{kind}_3走平均 のレース内順位。
-    baba_turf・baba_dirt: 今走の馬場の想定（auto なら parts の 馬場。出馬表側で使う）。"""
+    baba_turf・baba_dirt: 今走の馬場の想定（auto なら parts の 馬場。出馬表側で使う）。
+    baba_by_place: 場所別の想定（{場所: {"turf": 値, "dirt": 値}}）。その場所のその芝・ダは、全体の想定より先に使う
+    （場所別 → 全体 → parts の 馬場。past_perf_indices.resolve_baba と同じ順。効くのは今走の基準値だけで、
+    前走の基準値は前走の実際の馬場で引く）。"""
     from . import past_perf_indices as PP
     n = len(parts)
     out = {c: [""] * n for c in CONDITION_NAMES}
@@ -613,6 +617,8 @@ def conditions(parts: pd.DataFrame, prev_rid16: pd.Series | None, history, table
     values = values or {}
     ranks = ranks or {}
     choice = {"芝": norm_baba_choice(baba_turf), "ダ": norm_baba_choice(baba_dirt)}
+    by_place = PP.norm_baba_by_place(baba_by_place, norm_baba_choice)
+    place_key = {surface: key for key, surface in PP.PLACE_SURFACES}
     surfaces = parts["芝・ダ"].tolist()
     dists = parts["距離"].tolist()
     classes = parts["クラス"].tolist()
@@ -625,7 +631,13 @@ def conditions(parts: pd.DataFrame, prev_rid16: pd.Series | None, history, table
         col = []
         for i in range(n):
             s = surfaces[i]
-            b = choice[s] if s in choice and choice[s] != BABA_AUTO else babas[i]
+            b = babas[i]
+            if s in choice:
+                here = by_place.get(PP.norm_place(places[i]), {}).get(place_key[s], BABA_AUTO) if by_place else BABA_AUTO
+                if here != BABA_AUTO:
+                    b = here
+                elif choice[s] != BABA_AUTO:
+                    b = choice[s]
             col.append(table.lookup(s, classes[i], track_of(s, b), place_group(places[i]), dist_band(s, dists[i])))
         now_base[kind] = col
     for kind in KINDS:

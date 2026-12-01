@@ -179,6 +179,8 @@ class IngestRequest:
     parallel: bool = True                     # 選んだ取得元を同時に動かす（False なら1つずつ）
     baba_turf: str = "auto"                   # 過去SP・ST指数の想定の馬場状態（芝）: auto / 良 / 稍・重 / 不
     baba_dirt: str = "auto"                   # 同（ダ）
+    # 場所別の想定（{場所: {"turf": 値, "dirt": 値}}。その場所のその芝・ダは、全体の想定より先に使う）
+    baba_by_place: dict = field(default_factory=dict)
 
     def interval_for(self, name: str) -> float:
         v = self.intervals.get(name, SOURCES[name].default_interval)
@@ -216,6 +218,11 @@ def validate(req: IngestRequest) -> list[str]:
                 norm_baba_choice(v)
             except ValueError:
                 errors.append(f"想定馬場状態（{label}）は 自動 / 良 / 稍・重 / 不 のどれかです: {v}")
+        try:
+            from ..past_perf_indices import norm_baba_by_place
+            norm_baba_by_place(req.baba_by_place)
+        except (ValueError, TypeError) as e:
+            errors.append(f"場所別の想定馬場状態: {e}")
     for name, v in req.intervals.items():
         try:
             float(v)
@@ -303,7 +310,7 @@ def run_ingest(req: IngestRequest, out_dir: Path, log: Logger = default_log, sto
             elif name == "lap":
                 res = lap.run(req.lap_paths, dest, slog)
             elif name == "past":
-                res = past_perf.run(base, dest, slog, req.baba_turf, req.baba_dirt)
+                res = past_perf.run(base, dest, slog, req.baba_turf, req.baba_dirt, baba_by_place=req.baba_by_place)
             else:
                 # ベースCSVの指定が無い開催日は ingest_in/base/ と entries_in/ の CSV から探す
                 res = yasui_extractor.run(req.yasui_paths, base, dest, slog,
