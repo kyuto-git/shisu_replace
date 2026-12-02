@@ -13,10 +13,13 @@
                  オッズ帯別の行と重なる「通常」の行は省き、10〜50倍・50倍以上の軸の行は赤字で出す
   /entries/wedge レース別 WEDGE 一覧（全馬 × 該当する全キーの WEDGE / adjusted_WEDGE。閾値で足切りしない）
   /ingest        指数の取得（Ω・吉馬・かよちん・keibaAI のスクレイピング、ラップ計算、安井Excel。shisu/ingest/web.py）
+  /bias          馬場バイアス調査（DB を使わない。shisu/bias_web.py。Markdown は /bias.md）
   /healthz       DB 接続確認
 
 条件ヒット馬は entries_xjoin_*（build_db が事前計算した照合結果）があればそれを読み、
 無ければ同じ照合関数（shisu.matching）でその場で照合する。分類は shisu.classify だけで行う。
+照合結果に区分の列（hit_cat・low_tail_cat）があれば、条件ヒット馬は区分のある行だけを、WEDGE 一覧は
+SQLite 側で絞り込み・集計・並べ替えをして読む（XJOIN_SQL。結果は全行を読んだときと同じ）。
 DB の率はすべて 0–100（%）。
 """
 from __future__ import annotations

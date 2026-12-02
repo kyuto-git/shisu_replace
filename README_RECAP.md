@@ -2,7 +2,7 @@
 
 開発再開時の「思い出し用」要約。詳細な仕様は **CLAUDE.md** を参照（コードが正、CLAUDE.md はコードに合わせて更新）。
 
-更新日: 2026-11-30
+更新日: 2026-12-02
 
 ## 流れ
 
@@ -67,13 +67,17 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python ingest.py --sources 
 - 近5走の要約条件（2026-11-17。`past_perf_indices.recent_form`）: 馬ごとの過去走の履歴（基本CSVから。結果指数が無くても作る）の、600日以内の直近5走のうち「同じ芝ダ・距離差200以内」「同じ場所・同じ芝ダ」の走の最高着順 → `近5走同条件`・`近5走同場`（連対あり / 3着あり / 4着以下）。replace と build_db が同じ関数で付ける
 - 指数を使わない family（条件のみ。2026-11-17。`tail="NONE"`）: キーは部品の値だけ。地域ごとの基準の master 1本（タイムM → 対戦M → 先頭）・全部の行で集計して `agg_csv/agg_master_{地域}_条件のみ.csv.gz` に書き、指数の名前は「条件のみ」。照合・逆引きも1回だけ。指数の上限ゲートは掛けない。`screen_families.py --tails RBAND,HBAND,NONE` で候補に入る
 - SP・ST の3着内基準値と基準比の条件（2026-11-18。`shisu/baselines.py`）: 基準値マスタ `shisu/data/index_baseline_SP.csv`・`index_baseline_ST.csv`（芝ダ × クラス13区分 × 馬場区分 × 場所区分 × 距離帯。3着馬の指数の上位1/3カット平均・年度減衰 0.65・K=30 の縮約。L1 → L2 → L3 で引く）。replace が結果指数から作り直し（標本 2,000 件未満なら据え置き）、`master_csv/__index_baseline_*__.csv` に写す。条件は `前走SP基準比`・`前走ST基準比`・`過去SP今走基準比`・`過去ST今走基準比`・`過去SP3走順`・`過去ST3走順`（キーでは帯 `SP3走1~5位` など）。過去側は replace、出馬表側は build_db（`--baba-turf`／`--baba-dirt`）が同じ関数で付ける。その指数自身の順位を部品にした family は、その指数の master では作らない
+- 想定馬場の4区分保存（2026-12-02）: `past_perf_settings.json`・`entries_out/past_perf_baba.json` は 良 / 稍 / 重 / 不（と auto・前の形の 稍・重）。過去SP・ST は計算の直前に3区分（`PP.choice3`）へ丸め、基準値（build_db）は4区分のまま ダ = 良稍（良・稍）/ 重不良（重・不）。calc に `--baba-dirt 重` と書けば、引数なしの build_db が 重不良 で引く。/ingest のプルダウンは 自動 / 良 / 稍重 / 重 / 不良
+- 照合（xjoin）の一括照合（2026-12-02。`build_db.insert_hits`・`match_chunk`・`build_extract`）: 候補 (結合データ, family, 指数) を10万件ずつ一時テーブルに入れて成績表と1回の JOIN で引く（成績表が500万行以上なら、先に「当たる行だけの写し」を一時ファイルに作る。`SQLITE_TMPDIR`）。結果は前の1キーずつの SELECT と行の順まで同じ。(馬, 指数, family, キー, 集計表) で一意・区分の列 `hit_cat`・`low_tail_cat` と索引3本。行は1行も削らない。実データでの時間は未確認（CLAUDE.md §9 の83）
+- 画面の SQL 化（2026-12-02）: /entries/hits は区分のある行だけを読む（`collect_hits(cats_only=True)`。結果は全行を読んだときと同じ）。/entries/wedge は「馬 × 指数」を GROUP BY、表を ORDER BY … LIMIT、CSV を逐次に返す。区分の列の無い前の形の照合結果・その場照合は今までの経路
+- 馬場バイアス調査 /bias（2026-12-02。`shisu/bias.py`・`shisu/bias_web.py`）: 基本CSV・race_marks/（5種＋気象3種 avg_wind_speed・temperature・precipitation）・ext_indices（StridePlus・安井）・騎手マトリクスから1頭1行の表（`master_csv/__bias_cache__.csv.gz`）を作り、似た開催日を探して O/E（脚質・枠・指数上位・騎手・血統・掛け合わせ）を出す。Markdown のコピーと /bias.md。DB は使わない
 - 場所別の想定馬場（2026-11-30）: 出馬表側の想定の馬場状態は、全体（芝・ダ）＋ JRA 10場ごとの上書き（`baba_by_place`）。優先は 場所別 → 全体 → 出馬表の 馬場状態 の列。`--baba-place 東京:芝=良,ダ=稍重`（calc_entry_hensachi・build_db・ingest.py。何回でも）か /ingest の「場所別の上書き」（今週の開催場が上・ほかは折りたたみ）。`past_perf_settings.json`・`entries_out/past_perf_baba.json` に `by_place`（前の形も読める）。calc が使った想定を build_db が引き継いで今走の3着内基準値を引く。replace は全体も場所別も使わない（確定の馬場状態だけ）
 - raw_csv/ の自動統合（2026-11-30。`raw_merge.auto_merge`）: 先週分の基本CSV（TARGET ★6タブ・名前に「タイム」「対戦」）を raw_csv/ に置くだけ。calc_entry_hensachi と /ingest の過去SP・ST が履歴を読む直前に csv_files/全場_*.csv へ統合する（無ければ何もしない・統合できないファイルは WARN で残して続ける・残ったファイルは変化があるまで読み直さない）。master・成績表は作り直さない（過去側は次のフルリビルドから）。止めるなら calc の `--no-raw-merge`
 - 逆引き `/entries/drill`（2026-11-16）: 条件（地域・指数・family・スキーム・オッズ帯・結合データ）に当たった過去の馬を master_csv から集計と同じ規則で取り出す。TARGET 貼付用のレースID（18桁・16桁。全件／好走／凡走）・コア分布サマリー・明細・CSV
 - 危険条件メモ（2026-11-16）: 逆引きページで書く → `condition_notes.json`（DB の外。`NOTES_PATH`）→ 条件ヒット馬・WEDGE 一覧の「危険条件メモ / 調査」の列に赤の太字。地域ごと・全地域共通
 - 絶対軸・消し候補の見直し（2026-11-23。`shisu/classify.py`）: 絶対軸 = ①（件数≧10・連対率_val≧80）または ②（件数≧20・勝率_val≧40・複勝率_val≧80）で、どちらも 複勝回収値≧100 か 単勝適正回収値≧100。希少条件でも絶対軸の件数は下げない（`RARE_ABS_CNT` 廃止）。odds10u 専用の消しは「件数≧20（希少 12）・複勝率_val<20 かつ（掲示板率_val<35 または WEDGE<0.350）」（WEDGE 欠損は満たさない）。判定の入力に `wv`（勝率_val）・`wedge`（WEDGE）を追加（`classify.record` が行から rec を作る）。1行版・ベクトル版・SQL 版・条件特化ヒット・`keshi_rule`・説明文が同じ規則。`rule_settings()` が変わるので、コンパクト化した成績表は次の `aggregate --resume` で全部作り直し
 - 軸候補の最低件数（2026-11-14）: 10件 → 20件（`AX_CNT`。消し候補と同じ）。絶対軸 10・希少条件（軸候補 6）・高回収率 30・相手 30 はそのまま。画面を開くたびに判定するので、DB を作り直さなくても効く
-- 照合（xjoin）のメモリ（2026-11-14）: build_db はヒット行を1行ずつ受けて 5,000行ごとに INSERT し、照合のキャッシュは照合1回ごとに上限（2万件・5万行）を見る。family・指数の数に依らずメモリは一定（合成のストレス DB で最大 RSS 1,555MB → 126MB・時間 92秒 → 71秒・結果は行の順まで同じ）。トランザクションは1つのまま（途中で止まれば前の照合結果に戻る）
+- 照合（xjoin）のメモリ（2026-11-14。build_db は 2026-12-02 に一括照合へ置き換え。画面のその場照合はこのまま）: build_db はヒット行を1行ずつ受けて 5,000行ごとに INSERT し、照合のキャッシュは照合1回ごとに上限（2万件・5万行）を見る。family・指数の数に依らずメモリは一定（合成のストレス DB で最大 RSS 1,555MB → 126MB・時間 92秒 → 71秒・結果は行の順まで同じ）。トランザクションは1つのまま（途中で止まれば前の照合結果に戻る）
 - /ingest の取得元は同時に実行（取得元ごとのスレッド。サイトごとの間隔はそのまま。CLI は --sequential で順に）。StridePlus の *_border* は読まない
 - 成績表のコンパクト化（aggregate の既定）: 4区分（絶対軸・軸候補・相手候補・消し候補）・WEDGE か adjusted_WEDGE ≧0.70・layer A・件数≧30 のどれかの行だけを書く（区分と高 WEDGE は1行も落とさない）。全部の行は `--no-compact`
 - aggregate の --workers は master を1本ずつ渡し、workers × 2 本ごとに子プロセスを作り直す。--resume は書き終わりの印（.done: 設定のハッシュ・master の大きさと更新時刻・ファイルの大きさ）が今と合う master だけを飛ばす（違えば作り直す）。コンパクト化の下限を外すのは none

@@ -1185,7 +1185,19 @@ def test_heavy_going_chosen_at_calc_reaches_the_dirt_baseline_of_build_db(site, 
     root, _base, ent, _sp, _st = site
     import build_db, calc_entry_hensachi
     ent = ent.sort_values(RID).reset_index(drop=True)
-    cells = o_cells(root / "baseline" / B.FILES["SP"])
+    # 出馬表側が引く基準値の写しを書き換えて、ダートの 良稍 と 重不良 でラベルが必ず分かれるようにする
+    # （良稍 = 1 ＝ 値のある馬は全部 基準超、重不良 = 999 ＝ 全部 未達。もとの値では、たまたま同じラベルになることがある）
+    snap = root / "master_csv" / B.MASTER_FILES["SP"]
+    kept_snap = snap.read_bytes()
+    lines = kept_snap.decode("utf-8").split("\r\n")
+    for n, ln in enumerate(lines[1:], 1):
+        c = ln.split(",")
+        if len(c) > 3 and c[1].startswith("ダ × "):
+            c[3] = "999" if " × 重不良" in c[1] else "1"
+            lines[n] = ",".join(c)
+    snap.write_bytes("\r\n".join(lines).encode("utf-8"))
+    cells = o_cells(snap)
+    assert {v for k, v in cells.items() if k.startswith("ダ × ")} == {1, 999}
     record = root / "entries_out" / PP.USED_BABA_FILE
     track = {**O_TRACK, "芝": {**O_TRACK["芝"], "稍・重": "良以外"}, "ダ": {**O_TRACK["ダ"], "稍・重": "良稍"}}
 
@@ -1211,7 +1223,7 @@ def test_heavy_going_chosen_at_calc_reaches_the_dirt_baseline_of_build_db(site, 
         assert "想定の馬場状態 芝 重・ダ 重" in capsys.readouterr().out
         assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "重", "baba_dirt": "重", "by_place": {}}
         _rc, heavy = entries_table(root)
-        assert "今走の馬場の想定 芝 重・ダ 重（calc_entry_hensachi が使った想定）" in capsys.readouterr().out
+        assert "今走の馬場の想定 芝 重・ダ 重（指定の無いほうは calc_entry_hensachi が使った想定）" in capsys.readouterr().out
         assert heavy["過去SP今走基準比"].tolist() == want(heavy, turf="重", dirt="重")
         # 稍重 は 稍 として残る: 過去SP・ST の値は 重 のときと同じ、ダートの基準値だけが 良稍 の側
         assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-turf", "稍重", "--baba-dirt", "稍重"]) == 0
@@ -1255,6 +1267,7 @@ def test_heavy_going_chosen_at_calc_reaches_the_dirt_baseline_of_build_db(site, 
         assert "[WARN] 過去SP・ST: 過去SP_3走平均 だけを、前と違う想定の馬場状態" in capsys.readouterr().out
         assert json.loads(record.read_text(encoding="utf-8"))["baba_dirt"] == "重"
     finally:
+        snap.write_bytes(kept_snap)
         PP.config.past_perf_settings_path().unlink(missing_ok=True)
         assert calc_entry_hensachi.main(["--merge-only", "--clean"]) == 0 and build_db.main(["--entries-only"]) == 0
     assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": {}}

@@ -464,6 +464,7 @@ def oracle(base: pd.DataFrame, results: dict, kind: str, n: int, how: str, baba_
         here = (baba_by_place or {}).get(t.get("場所", ""), {})   # 場所別の想定は、全体の想定より先
         if t["sd"] in ("芝", "ダ") and here.get("turf" if t["sd"] == "芝" else "dirt"):
             baba = here["turf" if t["sd"] == "芝" else "dirt"]
+        baba = b3.get(baba, baba)                            # 想定は4区分で受けて、段階①は3区分で見る（稍・重 はそのまま）
         if len(mine):                                        # 古馬戦は3走以上・2歳/3歳限定戦は1走以上の最初の段階。無ければ全部
             near = (mine["dist"] - t["dist"]).abs() <= 400
             same = (mine["sd"] == t["sd"]) & (t["sd"] != "")
