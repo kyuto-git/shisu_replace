@@ -1831,6 +1831,11 @@ def test_local_racing_rows_in_weather_files_are_skipped_without_warnings(tmp_pat
             '"JRA の壊れた行",RX05XX,"0811.0"\n"JRA の桁違い",RX0526110,"0811.0"\n"中京",RX07261102,"0815.5"\n')
     rows, bad = bias.parse_weather_text("temp", text)
     assert [(rx, v) for rx, v, _d in rows] == [("RX05261101", 10.0), ("RX07261102", 15.5)] and bad == 2
+    # 場所コードの両端: RX01（札幌）・RX10（小倉）は読む。RX00・RX11 は地方の行として数えずに飛ばす
+    edge = '"札幌",RX01261101,"0810.0"\n"小倉",RX10261101,"0811.0"\n"x",RX00261101,"0812.0"\n"y",RX11261101,"0813.0"\n'
+    rows, bad = bias.parse_weather_text("temp", edge)
+    assert [(rx, v) for rx, v, _d in rows] == [("RX01261101", 10.0), ("RX10261101", 11.0)] and bad == 0
+    assert bias.JRA_RX_PLACES == frozenset(f"{i:02d}" for i in range(1, 11))
     # 地方の行だけのファイルは警告なし。JRA の壊れた行があれば、その数だけ
     marks = tmp_path / "race_marks"
     marks.mkdir()
@@ -1929,3 +1934,50 @@ def test_cross_approximation_is_capped_at_one(tmp_path):
     x = next(c for c in r["cross2"]["top"] + r["cross2"]["bottom"] if c["label"] == "脚質:前 × 先行1〜3位")
     assert (x["n"], x["o"]) == (40, 40) and x["e"] == pytest.approx(40.0) and x["base_rate"] == pytest.approx(1.0)
     assert x["oe"] == pytest.approx(1.0) and x["verdict"] == "平常"                    # 頭打ちが無いと 1.333 → O/E 0.75（不利）
+
+
+def test_popularity_and_other_alias_columns_are_read_per_row(tmp_path):
+    '''地域別の基本CSVが2本で、片方の見出しが「人気」・もう片方が「単勝人気」でも、どちらの馬も人気が付く（列は行ごとに選ぶ）。
+    「単勝人気」だけのファイルも読む。'''
+    rng = random.Random(3)
+    tokyo = [race("20260301", place="東京", R=1, seed=1), race("20260301", place="東京", R=2, seed=2)]
+    niigata = [race("20260301", place="新潟", R=1, seed=3), race("20260301", place="新潟", R=2, seed=4)]
+    for r in tokyo + niigata:
+        started = [h for h in r["horses"] if h["state"] in ("run", "止")]
+        for h, k in zip(started, rng.sample(range(1, len(started) + 1), len(started))):
+            h["pop"] = str(k)
+    head, rows_t = base_rows(tokyo)
+    _h, rows_n = base_rows(niigata)
+    i = head.index("人気")
+    head_n = head[:i] + ["単勝人気"] + head[i + 1:]
+    write_csv(tmp_path / "csv_files" / "主５場_タイムM.csv", head, rows_t)
+    write_csv(tmp_path / "csv_files" / "ローカル５場_タイムM.csv", head_n, rows_n)
+    d = bias.load(csv_dir=tmp_path / "csv_files", marks_dir=tmp_path / "x", ext_dir=tmp_path / "x", matrix_path=tmp_path / "x.csv",
+                  master_dir=tmp_path / "master_csv")
+    want = {(f"{r['rid16']}", h["uma"]): int(h["pop"]) for r in tokyo + niigata for h in r["horses"] if h["state"] in ("run", "止")}
+    got = {(rid, int(u)): int(p) for rid, u, p in zip(d.df["rid16"], d.df["uma"], d.df["pop"])}
+    assert got == want and d.df.groupby("place", observed=True)["pop"].count().to_dict() == {"新潟": len(rows_n) - sum(
+        h["state"] not in ("run", "止") for r in niigata for h in r["horses"]), "東京": len(rows_t) - sum(
+        h["state"] not in ("run", "止") for r in tokyo for h in r["horses"])}
+    assert not any("人気 の列がありません" in n for n in d.info["notes"])
+    # 「単勝人気」だけのファイル
+    write_csv(tmp_path / "b" / "csv_files" / "全場_タイムM.csv", head_n, rows_t + rows_n)
+    d2 = bias.load(csv_dir=tmp_path / "b" / "csv_files", marks_dir=tmp_path / "x", ext_dir=tmp_path / "x",
+                   matrix_path=tmp_path / "x.csv", master_dir=tmp_path / "b" / "master_csv")
+    assert {(rid, int(u)): int(p) for rid, u, p in zip(d2.df["rid16"], d2.df["uma"], d2.df["pop"])} == want
+    # 別名の列を行ごとに: 最初の列が空・NaN の行だけ次の列
+    df = pd.DataFrame({"a": ["1", "", None, " "], "b": ["x", "2", "3", "4"]})
+    assert bias._col(df, "a", "b").tolist() == ["1", "2", "3", "4"] and bias._col(df, "c", "b").tolist() == ["x", "2", "3", "4"]
+    assert bias._col(df, "c").tolist() == ["", "", "", ""]
+
+
+def test_finish_zero_is_not_a_top3_hit(tmp_path):
+    '''着順「0」（取消などを 0 で書いた行）は、3着以内でもバイアス好走でもない（fin と p3 をそろえる）。'''
+    hs = [horse(1, 1, c4=1, pop=1), horse(2, 2, c4=2, pop=2), horse(3, 3, c4=3, pop=3), horse(4, 0, c4=4, pop=4)]
+    hs += [horse(u, u - 1, c4=u, pop=u) for u in range(5, 13)]
+    d = write_world(tmp_path, [race("20260301", heads=12, horses=hs)]).load()
+    row = d.df[d.df["uma"] == 4].iloc[0]
+    assert pd.isna(row["fin"]) and row["p3"] == 0
+    assert d.y["top3"].tolist()[:4] == [1, 1, 1, 0] and int(d.y["top3"].sum()) == 3
+    r7 = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0, hit_mode="top3")).result["rule7"][0]
+    assert r7["n"] == 3

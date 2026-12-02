@@ -170,10 +170,20 @@ def _hdr(name) -> str:
 
 
 def _col(df: pd.DataFrame, *names: str) -> pd.Series:
+    """別名のある列（人気／単勝人気 など）を行ごとに: names の順に、その行で最初に値のある列の値。
+    地域別の基本CSVを縦につなぐと、ファイルごとに見出しの違う列が両方でき、片方の列は別のファイルの行で空になるため。"""
+    out = None
     for n in names:
-        if n in df.columns:
-            return df[n]
-    return pd.Series("", index=df.index, dtype=object)
+        if n not in df.columns:
+            continue
+        col = df[n]
+        if out is None:
+            out = col
+            continue
+        empty = out.isna() | (out.astype(str).str.strip() == "")
+        if empty.any():
+            out = out.where(~empty, col)
+    return out if out is not None else pd.Series("", index=df.index, dtype=object)
 
 
 def class_kind(cls) -> str:
@@ -624,7 +634,7 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
     out["R"] = pd.to_numeric(rid18[use].str.slice(14, 16), errors="coerce")
     out["dist"] = d
     out["n"] = out.groupby("rid16")["rid16"].transform("size")            # 出走頭数（取消・除外を除いて数える）
-    out["p3"] = fin["place"][use].astype(int)
+    out["p3"] = (fin["place"] & (fin["finish_num"] >= 1))[use].astype(int)      # 着順 0 などは3着内にしない（fin と同じ）
     # 確定着順（1以上）。取消・除外・失格・中止・読めない値は NaN（parse_finish は失格・中止を頭数に置き換えるので、ここで外す）
     dnf = norm_series(_col(raw, "着順")).str.contains(DNF_PATTERN, regex=True, na=False)
     fin_num = fin["finish_num"]
