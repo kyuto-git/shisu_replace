@@ -158,9 +158,10 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python -m pytest
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python ingest.py --sources omega,kichiuma,kayochin
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python ingest.py --sources keibaai --keibaai-start 18952 --keibaai-end 18987
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python ingest.py --sources lap,yasui
-docker run --rm -v "$(pwd)":/app csv_processor_shisu python ingest.py --sources past --base entries_in/shisu_YYYYMMDD_1.csv --baba-turf 良 --baba-dirt 稍・重
-# 過去SP・ST の想定馬場状態を指定して出馬表を計算（省くと /ingest で選んだ値。無ければ auto）
-docker run --rm -v "$(pwd)":/app csv_processor_shisu python calc_entry_hensachi.py --merge-only --clean --baba-turf 良 --baba-dirt 稍・重
+docker run --rm -v "$(pwd)":/app csv_processor_shisu python ingest.py --sources past --base entries_in/shisu_YYYYMMDD_1.csv --baba-turf 良 --baba-dirt 重
+# 過去SP・ST の想定馬場状態を指定して出馬表を計算（省くと /ingest で選んだ値。無ければ auto。値は 良／稍／重／不（稍重・不良 も可）。
+# 4区分のまま記録に残るので、ダ=重 なら引数なしの build_db が今走の基準値を 重不良 で引く）
+docker run --rm -v "$(pwd)":/app csv_processor_shisu python calc_entry_hensachi.py --merge-only --clean --baba-turf 良 --baba-dirt 重
 # 馬体重発表後のマイニング確定値（タイムM・対戦M だけの差分更新）
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python calc_entry_hensachi.py --mining-only
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entries-only --mining-only
@@ -169,6 +170,9 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python -m shisu.baselines
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python -m shisu.baselines --update --decay 0.65
 # 出馬表の「今走の基準値」を引く馬場の想定を指定（省くと calc が使った想定 → /ingest で選んだ値。無ければ出馬表の 馬場状態 の列・良）
 docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entries-only --baba-turf 良 --baba-dirt 重
+# 照合（xjoin）の一括照合: 成績表の写し（当たる行だけ）を置く一時フォルダをホスト側に（既定は コンテナの /var/tmp・/tmp）。Mac はスリープ防止に caffeinate -di を前に付ける
+caffeinate -di docker run --rm -e SQLITE_TMPDIR=/app/tmp -v "$(pwd)":/app csv_processor_shisu python build_db.py --entries-only --prune
+# 馬場バイアス調査は app の画面 http://localhost:8000/bias（DB を使わない。初回は1頭1行の表を作るので数分）
 ```
 
 ### 1.5 再実行ルール
@@ -190,6 +194,9 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entrie
 | 条件のみの family（tail=NONE）を足した・やめた | family を入れ替えたときと同じ（aggregate --clean → build_db --fresh）。`--resume` でも設定のハッシュが変わるので全部作り直す。やめたときの `agg_master_*_条件のみ.csv.gz` は aggregate が消す |
 | 3着内基準値（`shisu/data/index_baseline_*.csv` を作り直した・手で替えた・`--baseline-decay` を変えた） | replace（基準値を master_csv/ に写し、master の基準比の4列を引き直す）→ aggregate → build_db --mode both。`python -m shisu.baselines --update` だけでは master・出馬表には効かない（出馬表側は master_csv/ の写しを読む） |
 | 出馬表の今走の馬場の想定（`--baba-turf`／`--baba-dirt`・/ingest のプルダウン） | calc_entry_hensachi --merge-only --clean（想定を付ける・/ingest で選ぶ）→ build_db --entries-only（引数なしなら calc が使った想定で `過去SP今走基準比`・`過去ST今走基準比` を引く）。基準値の馬場区分だけ変えるなら build_db --entries-only --baba-turf … だけでもよい |
+| build_db・app の版を 2026-12-02（一括照合・区分の列）に上げた | build_db --entries-only を1回（前の形の照合結果は区分の列が無いので全部作り直す。それまでも画面は前の経路で全部見える）。成績表・master は作り直さない |
+| 想定の馬場状態の保存の形（2026-12-02 に 良／稍／重／不 の4区分） | 何も要らない（前の `稍・重` もそのまま読める）。ダートの 重 を基準値の 重不良 に効かせるには、/ingest で 重 を選び直すか calc に `--baba-dirt 重` → build_db --entries-only |
+| /bias の元（基本CSV・race_marks/ のレース印と気象3種・ext_indices/ の StridePlus・安井・騎手マトリクス） | 何も要らない（次に /bias を開いたとき・`?refresh=1` で `master_csv/__bias_cache__.csv.gz` を作り直す。印の確認は60秒に1回） |
 | 区分の閾値・規則（`shisu/classify.py`。2026-11-23 の絶対軸②・希少条件の緩和廃止・odds10u の消しもこれ） | コンパクト化（既定）しているなら aggregate（`--resume` で、閾値が変わった成績表を作り直す。閾値は設定のハッシュに入る）→ build_db --fresh → app の再起動。`--no-compact` なら app の再起動だけ |
 
 - `build_db --mode foragg` だけ回すと xjoin（照合結果）が古いまま残るので、警告が出る。続けて `--mode entries` を回す（回すまで、条件ヒット馬・WEDGE 一覧の画面に「照合結果が今の成績表より前のもの」の注意書きが出る。§3.5）。
@@ -1219,7 +1226,13 @@ aggregate が master を過去レースの**確定単勝オッズ**で絞って�
   - `tests/test_ingest.py`: 画面の説明（必要なファイルと置き場所・算出ロジック・優先順位の文が出ていること）、`week_places`（ベースCSVの場所コード・出馬表の 場所 の列・3日以内の開催日・JRA でない場・古い週・読めないファイル・書き換えたら読み直す）と `form_baba_place`
   - `tests/test_pipeline.py`: `test_weekly_routine_with_raw_csv_and_by_place_going`（replace → aggregate のあと、先週分を raw_csv/ に置く → calc `--baba-place` → build_db: 統合・履歴・記録・DB の出馬表の 過去SP・ST と基準比が「全体に同じ想定」の計算と同じで、想定なしとは違う・master は作り直されない）
   - 検証のあとに足した分: `tests/test_past_perf.py`（場所の列が空・無いベースCSV／出馬表でも レースID(新) の場所コードから場所別の想定を当てること（`target_places`・取得元 past・calc）、`--baba-place` の1組ずつの確認（同じ芝・ダを別の書き方で2回・前の組の誤り・空の値・大文字のキー）と同じ場所の2通りの書き方、取得元 past の `csv_dir`／`raw_dir`／`auto_merge=False`、calc の `--csv-dir`／`--raw-dir` が本物の raw_csv/・csv_files/ に触らないこと、`test_partial_recalc_does_not_merge_pending_raw_csv`（一部の指数だけの差し替えは統合しない・8指数ともなら統合する）、`test_calc_keeps_the_history_when_there_is_no_merged_base_csv`（地域別の基本CSVだけの場所で履歴が縮まない））、`tests/test_baselines.py`（場所が空の行の基準値の馬場・場所が空の出馬表で calc と build_db が同じ想定になること）、`tests/test_raw_merge.py`（`auto_blocker` の止める／止めない場合（履歴だけが残っている場所も）・名前を UTF-8 で書けないファイルがあってもほかのファイルを統合すること・覚えを書けなくても結果を返すこと・統合の間に置かれたファイルを覚えないこと・覚えの 大きさ／更新時刻／2本の統合先・ロックを待ったあとの見直し・Ctrl-C を握りつぶさないこと・失敗の文言）、`tests/test_ingest.py`（今週の開催場の境目（ちょうど3日・16桁だけの ID・場所コードへのフォールバック）・★5タブの見出しの BOM なし UTF-8・大文字の .CSV・ID の前後の空白・大きすぎるファイル・200本を超えても読み直さないこと、受け付けなかった POST のあとの画面が選んだ値を出すこと、説明の文の訂正）
-- 件数: 719件（pandas 2.3.3・pandas 3.0.5・Docker（Python 3.11.18）で全件パス。2026-12-01）
+- 2026-12-02 の分:
+  - `tests/test_xjoin_sql.py`（新規）: 一括照合が、候補1つずつの従来の照合（`matching.query_hit_rows`）と行・行の順まで同じこと（複勝率・連対率の同点が50行目の境目にまたがるキー・値なし（NULL）・51行以上のキー・同じ集計表の行が2つ・成績表の行を書き換えて全区分を出した DB で）、区分の列が画面の `hit_category`・`low_tail_category` と同じこと、索引3本、まとまりの大きさ（1件〜）・写しを作る経路と直接引く経路で同じ照合結果、写しの計画（`COVERING INDEX idx_unified_match`）・空きが無いとき・自動の行数の境目・`SHISU_XJOIN_EXTRACT=0`、出馬表に同じ馬が2行あるとき・一部の作り直し・前の形の照合結果、区分の規則が変わったとき（定数・判定のコードだけ）の一部の作り直しの停止、条件ヒット馬のページが区分のある行だけを読む経路と全行を読む経路でバイト単位に同じこと・読んだ行が `classify_hits`・`special_hits`・`axis_cross` の使う行と同じでその場照合とも同じこと、WEDGE 一覧のページと CSV が SQL の経路と全行を読む経路でバイト単位に同じこと（並べ替え7種 × 向き × オッズ帯・指数・パターン・馬番の絞り込み・表示の上限を小さくした場合・CSV の逐次の返し方）、「馬 × 指数」の SQL 版と Python 版の一致（行を混ぜても同じ）、全行を読む経路に戻る場合（規則が古い・前の形・照合結果なし・値が多すぎる絞り込み・レースなし）、SQL の計画と関数
+  - `tests/test_bias.py`（新規）: 気象3種の読み方（風向きのカラーコード 05/0E/03/00/08・小文字・カラーコードの無い値・`"0810.0"`・負の気温・値なし・ZIP とサブフォルダ・後のファイル優先）、条件の境目（気温 ±1・片方だけ・風速 ±0.5 と 2.5 の特則で風向きを無視・降水量6区分の境目・開催日目 ±1・クッション値・含水率 芝 ±2.5／ダ ±2.0・仮柵・馬場の複数選択・値の無いレースは不一致）、条件緩和候補（開催日目 ±2・クッション ±1.0・含水率 ±4.0（芝もダも）・気温 ±2.0・風速 ±1.0・降水量の隣の区分・ズレの説明・完全一致が3日あれば出さない）、類似度と並び、採用日と重み・「一致レースのみ／全レース」、O/E（別に書いた計算と、単一軸・7割ルール・4角位置帯・枠・StridePlus・安井・騎手・血統・掛け合わせ2軸・3軸で一致・最低母数ガード・データありレースの数）、騎手マトリクスが無い・列が違うとき、キャッシュ（作り直し・読み直し・壊れたファイル）、`/bias` の画面（準備中・検索・再集計・不正な引数）と `/bias.md`・Markdown の中身
+  - `tests/test_mining_only.py`: 照合の候補（`entry_candidates`）と一括照合（`match_chunk`）を数える形に（まとまりの大きさを小さくすると1頭の途中でも区切ること・写しの経路・INSERT のまとまり）
+  - `tests/test_past_perf.py`・`tests/test_baselines.py`: 想定の馬場状態の4区分（稍重 → 稍・不良 → 不・前の形の 稍・重 を読む・`choice3`・`baba_record3`・設定ファイルと記録・/ingest のプルダウンの5つの選択肢と前の設定の選択肢・場所別）、`test_heavy_going_chosen_at_calc_reaches_the_dirt_baseline_of_build_db`（calc に 重 → 記録は 重 → 引数なしの build_db がダートの基準値を 重不良 で引く・稍重 は 良稍・過去SP・ST の値は同じ・前の形の記録と設定は 良稍・一部の指数だけの差し替えは3区分で比べる。基準値の写しを書き換えて、良稍 と 重不良 でラベルが必ず分かれるようにして確かめる）
+  - `tests/test_pipeline.py`・`tests/test_condition_only.py`・`tests/synth.py`: 画面のその場照合を偽物に替えるテストは全行を読む経路で（`XJOIN_SQL = False`）、照合結果の成績の値を直接書き換えたテストは区分の列も付け直す（`synth.recat_xjoin`）
+- 件数: 773件（pandas 2.3.3・pandas 3.0.5・Docker（Python 3.11.18）で全件パス。2026-12-02）
 
 ---
 
@@ -1327,6 +1340,24 @@ aggregate が master を過去レースの**確定単勝オッズ**で絞って�
 ---
 
 ## 11. 変更履歴
+
+### 2026-12-02 想定馬場の4区分保存・照合（xjoin）の一括照合と区分の列・/entries/hits と /entries/wedge の SQL 化・馬場バイアス調査 /bias・Readme
+- 背景: ダートが重の日に calc・/ingest で「重」を選んでも、保存が3区分（稍・重）だったため、build_db がダートの今走の基準値を 良稍 の側で引いていた。build_db --entries-only が実データ（成績表 111GB・1.82億行・690 family）で約3時間、照合結果が1レース約86万行で、条件ヒット馬・WEDGE 一覧の表示に1〜2分かかっていた。当日の馬場の偏り（脚質・枠・指数・騎手・血統）を、似た過去の開催日から調べる画面が無かった（ユーザーの依頼。既存の unified_all・agg_csv・master_csv を作り直さない範囲で）
+- 改修1（4区分）: shisu/past_perf_indices.py（`BABA_VALUES` = 良／稍／重／不・`BABA_LEGACY` = 稍・重・`norm_baba_choice` は4区分で保存の形に・`choice3`（計算の直前に3区分）・`baba_record3`）、calc_entry_hensachi.py（一部の指数だけの差し替えの比べ方を3区分に）、shisu/ingest（プルダウン 自動／良／稍重／重／不良・前の設定の `稍・重` は選ばれているときだけ選択肢に残す `_with_legacy`・説明文）。baselines・build_db は前から4区分を受けていたので変えていない
+- 改修2（Readme.txt）: 出馬表の出力の ★4タブ → ★1タブ（6か所。CLAUDE.md も1か所）、STEP 3 の `caffeinate -di`（Mac のスリープで止まらないように）と一括照合の一時フォルダ（`SQLITE_TMPDIR`）、4区分の値、STEP 5 と 8章（/bias の使い方・置くファイル・定義）
+- 改修3（/bias）: shisu/bias.py・shisu/bias_web.py（新規。§3.17・§4.12）、shisu/config.py（`jockey_matrix_path()`・`bias_cache_dir()`）、app.py（Blueprint・ナビの「馬場バイアス」）。作成は別の作業役（worktree）に任せ、こちらで取り込んで、テストと文書を合わせた
+- 改修4（照合と画面）: shisu/matching.py（`entry_candidates`・`XJOIN_COLUMNS`・`hit_record`・`hit_cats`・`hit_cats_many`・`rules_digest`・`horse_values`）、build_db.py（`insert_hits` の一括照合・`match_chunk`・`build_extract`・`use_extract`・`_create_xjoin_indexes`・記録の `rules`・`partial_blocker`・`refresh_xjoin` の列の確かめ）、app.py（`xjoin_state`・`collect_hits(cats_only=)`・`_wedge_where`・`_wedge_order`・`wedge_matrix_sql`・`_wedge_data(limit=)`・CSV の逐次の返し方・`wedge_matrix` の平均を `math.fsum` に）。§3.4・§3.5
+- 影響: 成績表・master・agg_csv の作り直しは要らない。版を上げた最初の `build_db --entries-only`（`--mining-only` も）は、前の形（区分の列なし）の照合結果を全部作り直す。それまでも画面は前の経路で全部の行を見せる。照合結果の行数は、同じ (馬, 指数, family, キー, 集計表) を1行にしたぶん減ることがある（画面に出る行は同じ）
+- 実測（合成のストレス DB・全部メモリに載る大きさ）: 照合 73〜75秒 → 44〜50秒（直接）・62〜68秒（写しを作る経路）、照合結果は行の順まで同じ。実データ（111GB）での時間は未確認（§9 の83）
+- 検証:
+  - 第5弾までと同じく、5領域（4区分・一括照合・画面の SQL・/bias のデータ・/bias の検索と集計）を指摘役 → 反証役で確かめる検証ワークフローを組んだが、2回とも利用上限（5時間の上限、続いて週の上限）で指摘役が全部止まり、結果は得られなかった（2回目は途中で止めた）
+  - 代わりに、こちらで差分を直接レビューした（依頼文の原文と突き合わせ）:
+    - 4区分: 保存・3区分への丸め・記録の比べ方・前の形の値・画面のプルダウンを確認。指摘なし
+    - 一括照合と画面: 候補の順・同点の並び（rowid）・写しの uid ＝ 元の rowid・1頭の途中での区切り・重複の同一性・区分の判定の関数・`filter_wedge_hits`／`sort_wedge_hits`／`wedge_matrix` と SQL の対応（空欄は最後・数でない値は NULL・平均は表示指数だけ・総件数）・条件ヒット馬のページが区分のある行しか使わないこと を確認。指摘1件: 区分の規則のハッシュ（`rules_digest`）が classify の定数だけを見ていて、定数を変えずに判定の式だけを変えると、照合結果の古い区分の列が「今の規則」と見なされ、条件ヒット馬の速い経路が区分の付く行を読み落としうる → 判定のコード（`shisu/classify.py` 全体と `hit_record`・`hit_cats` のソース）もハッシュに含めた（違えば全行を読む経路・全部の照合に戻る）
+    - /bias: 風向きのカラーコード（05/0E 向風・03/00 追風・08 横風等。カラーコードを除く前に判定）・気温 `"0810.0"`・負の値・降水量6区分の境目・気温 ±1・風速 ±0.5 と 2.5 の特則（風向きを無視）・開催日目（レースID(新) の13〜14桁目）±1・値の無いレースは不一致・O/E（E = Σ w×min(3,頭数)/頭数・O = Σ w×3着内・データのある馬だけ・ガード）・4角の前の頭数別の番手・枠（12頭以上）を確認。指摘1件: 条件緩和候補の含水率の幅が一律 +1.5 で、ダートは ±2.0 → ±3.5 にしかならなかった（依頼は ±4.0）→ 芝 +1.5／ダ +2.0（`RELAX_MOIST`。既定の幅ならどちらも ±4.0）。「新馬戦を含める」が クラス層「下級」には効かないのは、画面に明記した設計で依頼の「下級 ＝ 未勝利・1勝」とも合うので変えていない
+  - 前の作業で落ちていたテスト2件（4区分にした想定を、テストの側の別計算が3区分の文字として比べていた・合成データでダートの 良稍 と 重不良 のラベルがたまたま同じだった）を直した
+  - 確かめていないもの: 実データ（111GB の成績表・気象3種・騎手マトリクス・基本CSVの コース区分／4角／父タイプ名）での動きと時間。第三者の目（指摘役・反証役）による検証は今回は無い
+- テスト: test_xjoin_sql.py・test_bias.py を追加、test_mining_only・test_past_perf・test_baselines・test_pipeline・test_condition_only・synth を更新。773件
 
 ### 2026-11-30 想定の馬場状態の場所別指定・raw_csv/ の自動統合・/ingest と Readme の説明
 - 背景: 東京は良・京都は重 のように開催場ごとに馬場が違う週末に、想定の馬場を全体（芝・ダ）でしか指定できなかった。先週分の基本CSVを過去走の履歴に入れるには、毎週 raw_csv/ に置いたうえで統合ボタンか replace が要った。画面と Readme だけでは、どこに何を置くか・過去SP・ST がどう計算されるかが分かりにくかった（ユーザーの依頼。既存の DB・master の作り直しが要らない範囲で）
