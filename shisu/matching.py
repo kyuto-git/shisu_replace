@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import sqlite3
 from typing import Iterable, Iterator, Mapping
@@ -16,6 +17,7 @@ from .csvio import norm_text
 from .families import entry_key_candidates
 from .indicators import CONDITION_ONLY
 from .classify import FIELD_COLUMNS as CLASSIFY_COLUMNS
+from . import classify as _classify_module
 from .classify import classify, low_tail_axis_category, rule_settings
 from .classify import record as classify_record
 from .wedge import WEDGE_COLUMNS
@@ -152,10 +154,21 @@ def hit_cats_many(keys, rows, columns) -> list[tuple[str, str]]:
     return out
 
 
+def _rules_source() -> str:
+    """区分の判定のコード（shisu/classify.py の全体と、hit_record・hit_cats）。定数を変えずに式だけを変えたときも見分けるため。
+    ソースが読めない環境（.pyc だけ など）では ""（定数だけで見分ける）。"""
+    try:
+        return "\n".join(inspect.getsource(o) for o in (_classify_module, hit_record, hit_cats))
+    except (OSError, TypeError):
+        return ""
+
+
 def rules_digest() -> str:
-    """区分の判定規則（classify.rule_settings）のハッシュ。照合結果に書いた hit_cat・low_tail_cat が、今のコードの規則で
-    計算したものかを見分ける（build_db が照合結果の記録に残し、画面が比べる）。"""
-    return hashlib.sha256(json.dumps(rule_settings(), ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    """区分の判定規則のハッシュ: 閾値などの値（classify.rule_settings）と判定のコード（_rules_source）。照合結果に書いた
+    hit_cat・low_tail_cat が、今のコードの規則で計算したものかを見分ける（build_db が照合結果の記録に残し、画面が比べる。
+    違えば、画面は照合結果の全行を読み直して判定し、--mining-only は全部の照合に切り替わる）。"""
+    body = json.dumps(rule_settings(), ensure_ascii=False, sort_keys=True) + "\n" + _rules_source()
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 # 照合結果のキャッシュの上限（件数と、持っている行数の両方）。family が数千・指数が数十だと1頭で数十万回の照合になるので、

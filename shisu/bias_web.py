@@ -239,7 +239,7 @@ BODY = STYLE + """
 {% for n in an.res.notes %}<div class="card warn">{{ n }}</div>{% endfor %}
 <div class="card"><h1>該当した過去開催日一覧（完全一致 {{ an.res.exact_days|length }} 日{% if an.res.relax_tried %}・条件緩和候補 {{ an.res.relaxed_days|length }} 日{% endif %}）</h1>
 {% if an.res.relax_tried %}<div class="muted">完全一致の開催日が {{ relax_max }} 日以下なので、任意の数値条件を1段階ゆるめた候補（グレーの行。既定は未チェック）も出しています:
-開催日目の幅 +1・クッション値の幅 +0.5・含水率の幅 +1.5・気温の上下 +1.0・風速の上下 +0.5・降水量は隣の区分も</div>{% endif %}
+開催日目の幅 +1・クッション値の幅 +0.5・含水率の幅 芝 +1.5／ダ +2.0（既定ならどちらも ±4.0）・気温の上下 +1.0・風速の上下 +0.5・降水量は隣の区分も</div>{% endif %}
 {% if an.res.days %}
 <form method="get" action="{{ url_for('bias.index') }}">
 {% for k, v in hidden %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}

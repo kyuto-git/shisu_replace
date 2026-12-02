@@ -103,7 +103,9 @@ WIND_MARGIN = 0.5
 CALM_WIND = 2.5                # 風速の最高がこれ以下なら「この風速以下のレース全部」（風向きは見ない）
 PRECIP_EDGES = (1.0, 5.5, 10.0, 20.0, 30.0)
 PRECIP_BINS = ("0〜1", "1.5〜5.5", "6〜10", "10.5〜20", "20.5〜30", "30.5以上")
-RELAX = {"day": 1, "cushion": 0.5, "moist": 1.5, "temp": 1.0, "wind": 0.5}
+RELAX = {"day": 1, "cushion": 0.5, "temp": 1.0, "wind": 0.5}
+# 含水率の幅の足し分は芝・ダで違う（既定の幅 芝 ±2.5／ダ ±2.0 が、どちらも依頼の「含水率±4.0」になるように）
+RELAX_MOIST = {"芝": 1.5, "ダ": 2.0}
 RELAX_MAX_DAYS = 2             # 完全一致の開催日がこの日数以下なら、条件を1段階ゆるめた候補を出す
 MIN_N = 10
 MIN_E = 2.0
@@ -965,11 +967,11 @@ def _pair(lo, hi):
 
 
 def relaxed(q: Query) -> Query:
-    """任意の数値条件を1段階ゆるめた検索: 開催日目の幅 +1・クッション値の幅 +0.5・含水率の幅 +1.5・気温の上下 +1.0・
-    風速の上下 +0.5・降水量は選んだ区分の隣の区分も。"""
+    """任意の数値条件を1段階ゆるめた検索: 開催日目の幅 +1・クッション値の幅 +0.5・含水率の幅 芝 +1.5／ダ +2.0（既定の幅なら
+    どちらも ±4.0）・気温の上下 +1.0・風速の上下 +0.5・降水量は選んだ区分の隣の区分も。"""
     near = sorted({j for i in q.precip for j in (i - 1, i, i + 1) if 0 <= j < len(PRECIP_BINS)})
     return dataclasses.replace(q, day_tol=q.day_tol + RELAX["day"], cushion_tol=q.cushion_tol + RELAX["cushion"],
-                               moist_tol=q.moist_width + RELAX["moist"], temp_margin=q.temp_margin + RELAX["temp"],
+                               moist_tol=q.moist_width + RELAX_MOIST.get(q.surface, RELAX_MOIST["芝"]), temp_margin=q.temp_margin + RELAX["temp"],
                                wind_margin=q.wind_margin + RELAX["wind"], precip=tuple(near))
 
 

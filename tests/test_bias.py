@@ -634,9 +634,13 @@ def test_relaxed_candidates_appear_only_when_few_exact_days(tmp_path):
     same(an.result["pos"]["rows"][0], n_oe(truth, weights, lambda t: t["race"]["date"] in weights and t_pos3(t) == "前"))
     md = bias.to_markdown(an)
     assert "緩和: 開催日目 6（4±1 から +1）" in md and "| 0.5 |" in md and "## 採用した開催日（3日）" in md
-    # 緩和した検索の中身（幅 +1・+0.5・+1.5・気温 ±2.0・風速 ±1.0・降水量は隣の区分も）
+    # 緩和した検索の中身（幅 +1・+0.5・含水率 芝 +1.5・気温 ±2.0・風速 ±1.0・降水量は隣の区分も）
     rq = bias.relaxed(q)
     assert (rq.day_tol, rq.cushion_tol, rq.moist_tol, rq.temp_margin, rq.wind_margin, rq.precip) == (2, 1.0, 4.0, 2.0, 1.0, (0, 1))
+    # 含水率の緩和は、既定の幅なら芝もダも ±4.0（依頼の「含水率±4.0」。ダは既定 ±2.0 に +2.0）。幅を変えていれば、その幅から
+    assert bias.relaxed(bias.Query(place="東京", surface="ダ", goings=("良",), moist=6)).moist_tol == 4.0
+    assert bias.relaxed(bias.Query(place="東京", surface="ダ", goings=("良",), moist=6, moist_tol=1.0)).moist_tol == 3.0
+    assert bias.relaxed(bias.Query(place="東京", surface="芝", goings=("良",), moist=12, moist_tol=1.0)).moist_tol == 2.5
     assert bias.relaxed(bias.Query(precip=(2, 5))).precip == (1, 2, 3, 4, 5)
     # 完全一致が3日あれば、緩和候補は出さない
     d3 = day_of(tmp_path / "b", RELAX_SPECS + [RELAX_SPECS[0]]).load()
@@ -654,6 +658,17 @@ def test_relaxed_candidates_appear_only_when_few_exact_days(tmp_path):
     # 風速の特則の緩和（2.5 以下 → 3.0 以下）
     res = bias.search(d, bias.Query(**Q, wind_hi=2.0))
     assert res.exact_days == [] and len(res.relaxed_days) == 9 and "風速 3.0（2.5以下 から +0.5）" in res.relaxed_days[0].gaps
+
+
+def test_relaxed_moisture_on_dirt_reaches_four_points(tmp_path):
+    """ダートの含水率: 完全一致は 6±2.0、緩和候補は 6±4.0（9.9 は候補（前の +1.5 ＝ ±3.5 では外れていた）・10.1 は候補にもならない）。"""
+    specs = [dict(surface="ダ", moist_d=v, moist_t=12.0) for v in (7.5, 8.5, 9.9, 10.1)]
+    d = day_of(tmp_path, specs).load()
+    res = bias.search(d, bias.Query(place="東京", surface="ダ", goings=("良",), moist=6, min_n=0))
+    assert [x.date[-2:] for x in res.exact_days] == ["01"]
+    assert res.relax_tried and sorted(x.date[-2:] for x in res.relaxed_days) == ["02", "03"]
+    gaps = {x.date[-2:]: x.gaps for x in res.relaxed_days}
+    assert gaps["02"] == ["含水率 8.5（6±2 から +0.5）"] and gaps["03"] == ["含水率 9.9（6±2 から +1.9）"]
 
 
 def test_similarity_and_sort_order(tmp_path):

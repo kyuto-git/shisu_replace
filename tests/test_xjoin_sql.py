@@ -387,6 +387,35 @@ def test_partial_refresh_is_blocked_when_the_rules_changed(xdb, tmp_path, monkey
             assert h["hit_cat"] == (am.hit_category(h) or "") and h["hit_cat"] != "axis"
 
 
+def test_rules_digest_follows_the_classify_code_not_only_its_constants(xdb, tmp_path, monkeypatch, capsys):
+    """定数を変えずに判定の式（shisu/classify.py・hit_record・hit_cats）だけを変えたときも、照合結果の区分の列は「古い」と
+    見なす: 画面は区分の列で絞らず全行を読み、--indicators は全部の照合に切り替わる（区分の付く行を読み落とさない）。"""
+    import build_db
+    from shisu import matching as M
+    src = M._rules_source()
+    assert "def classify(" in src and "def hit_cats(" in src and "def hit_record(" in src
+    before = M.rules_digest()
+    monkeypatch.setattr(M, "_rules_source", lambda: src + "\n# 式だけを変えた")
+    assert M.rules_digest() != before
+    monkeypatch.setattr(M, "_rules_source", lambda: "")          # ソースが読めない環境でも、定数のハッシュは使える
+    assert M.rules_digest() != before and M.rules_digest() == M.rules_digest()
+    monkeypatch.setattr(M, "_rules_source", lambda: src + "\n# 式だけを変えた")
+    db = _copy(xdb, tmp_path)
+    import app as am
+    monkeypatch.setattr(am, "DB_PATH", str(db))
+    with sqlite3.connect(db) as con:
+        con.row_factory = sqlite3.Row
+        st = am.xjoin_state(con, TABLE)
+        assert st["fast"] and not st["cats_ok"]
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--indicators", "SAV", "--db-path", str(db)]) == 0
+    log = capsys.readouterr().out
+    assert "区分の判定規則" in log and "全部の指数を照合し直します" in log
+    with sqlite3.connect(db) as con:
+        con.row_factory = sqlite3.Row
+        assert am.xjoin_state(con, TABLE)["cats_ok"]
+
+
 # ---------------------------------------------------------------- 画面（app）
 def _client(monkeypatch, db: Path):
     import app as am
