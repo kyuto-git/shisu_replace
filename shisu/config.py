@@ -95,3 +95,14 @@ def baseline_dir() -> Path:
     既定はパッケージの shisu/data/（リポジトリに入れてあるマスタ。replace・python -m shisu.baselines --update が書き換える）。"""
     env = os.environ.get("SHISU_BASELINE_DIR")
     return Path(env) if env else Path(__file__).resolve().parent / "data"
+
+
+def jockey_matrix_path() -> Path:
+    """騎手マトリクス（象限・縦軸3値）。馬場バイアス調査（/bias。shisu/bias.py）が読む。無ければ「未配置」として動く。"""
+    env = os.environ.get("SHISU_JOCKEY_MATRIX")
+    return Path(env) if env else Path(__file__).resolve().parent / "data" / "jockey_matrix_v2_0_20261021.csv"
+
+
+def bias_cache_dir() -> Path:
+    """馬場バイアス調査の1頭1行の表（__bias_cache__.csv.gz・__bias_cache__.json）の置き場所。master_csv/ の下。"""
+    return master_dir()

@@ -1,0 +1,402 @@
+"""/bias 画面（app.py に登録する Blueprint）。データ・検索・集計は shisu/bias.py。
+
+  GET /bias      馬場バイアス調査（検索条件 → 似た開催日の一覧 → 採用日・重みを選んで再集計 → O/E の表と Markdown）
+  GET /bias.md   同じ引数の集計結果の Markdown（ダウンロード）
+状態（検索条件・採用日・重み・集計対象）は全部 GET の引数に持つ（サーバには覚えない）。?refresh=1 でデータを読み直す。
+表が用意できるまで（最初の構築は外部指数の読み込みで数分かかることがある）は「準備中」を出して自動で再読込する。
+"""
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+
+from flask import Blueprint, Response, redirect, request, url_for
+
+from . import bias
+from .past_perf_indices import JRA_PLACES
+
+MAX_KEYS = 5000                 # 採用日・重みとして読む引数の数の上限
+SORTS = ("sim", "date")
+_GOING_ARG = {"良": "良", "稍": "稍", "稍重": "稍", "重": "重", "不": "不", "不良": "不"}
+_SURFACE_ARG = {"芝": "芝", "ダ": "ダ", "ダート": "ダ"}
+# (引数, 表示, 下限, 上限)
+LIMITS = {"day": ("開催日目", 1, 20), "day_tol": ("開催日目の幅", 0, 10), "cushion": ("クッション値", 0, 30),
+          "cushion_tol": ("クッション値の幅", 0, 10), "moist": ("含水率", 0, 100), "moist_tol": ("含水率の幅", 0, 50),
+          "temp_lo": ("気温の最低", -40, 60), "temp_hi": ("気温の最高", -40, 60), "wind_lo": ("風速の最低", 0, 60),
+          "wind_hi": ("風速の最高", 0, 60), "min_n": ("最低母数（対象頭数）", 0, 100000),
+          "min_e": ("最低母数（期待3着内数）", 0, 10000), "top_n": ("掛け合わせの表示件数", 1, 50)}
+
+
+ARG_NAMES = frozenset({"place", "sd", "going", "fence", "precip", "wind_dir", "band", "tier", "shinba", "sort", "mode", "picked",
+                       "d"} | set(LIMITS))
+
+
+def kept_pairs(args) -> list[tuple[str, str]]:
+    """今の引数のうち、この画面のものだけ（リンクに引き継ぐ。url_for の予約引数 _anchor・_scheme などを通さない）。"""
+    out: list[tuple[str, str]] = []
+    for k in args.keys():
+        if k in ARG_NAMES or re.fullmatch(r"w_\d{8}", k):
+            out += [(k, str(v)[:40]) for v in args.getlist(k)[:MAX_KEYS]]
+        if len(out) >= MAX_KEYS * 3:
+            break
+    return out
+
+
+def _text(v) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", "" if v is None else str(v)))
+
+
+def read_number(args, name: str, warnings: list[str], integer: bool = False):
+    """引数の数（全角・カンマ区切りも受ける）。空は None。読めない値は無視して警告。範囲の外は端に寄せて警告。"""
+    label, lo, hi = LIMITS[name]
+    raw = args.get(name, "")
+    t = _text(raw).replace(",", "").replace("−", "-").replace("ー", "-")
+    if t == "":
+        return None
+    try:
+        v = float(t)
+    except ValueError:
+        v = math.nan
+    if not math.isfinite(v):
+        warnings.append(f"{label} を数として読めません（無視しました）: {str(raw)[:20]}")
+        return None
+    if integer:
+        v = float(round(v))
+    if v < lo or v > hi:
+        warnings.append(f"{label} は {lo}〜{hi} の範囲です（{bias.fmt_g(min(max(v, lo), hi))} として扱いました）")
+        v = float(min(max(v, lo), hi))
+    return int(v) if integer else v
+
+
+def parse_query(args) -> tuple[bias.Query, list[str]]:
+    """GET の引数 → (検索条件, 警告)。読めない値は無視する。"""
+    w: list[str] = []
+    place = _text(args.get("place"))
+    if place and place not in JRA_PLACES:
+        w.append("場所は JRA の10場から選んでください")
+        place = ""
+    surface = _SURFACE_ARG.get(_text(args.get("sd")), "")
+    goings = {_GOING_ARG.get(_text(v)) for v in args.getlist("going")[:20]}
+    fences = {_text(v).upper() for v in args.getlist("fence")[:20]}
+    precip = set()
+    for v in args.getlist("precip")[:20]:
+        t = _text(v)
+        if re.fullmatch(r"\d", t) and int(t) < len(bias.PRECIP_BINS):
+            precip.add(int(t))
+    dirs = {_text(v) for v in args.getlist("wind_dir")[:20]}
+    band, tier = _text(args.get("band")), _text(args.get("tier"))
+    num = {k: read_number(args, k, w, integer=k in ("day", "day_tol", "top_n")) for k in LIMITS}
+    q = bias.Query(
+        place=place, surface=surface, goings=tuple(g for g in bias.GOINGS if g in goings),
+        fences=tuple(f for f in bias.FENCES if f in fences), day=num["day"],
+        day_tol=bias.DAY_TOL if num["day_tol"] is None else num["day_tol"], cushion=num["cushion"],
+        cushion_tol=bias.CUSHION_TOL if num["cushion_tol"] is None else num["cushion_tol"], moist=num["moist"],
+        moist_tol=num["moist_tol"], precip=tuple(sorted(precip)), temp_lo=num["temp_lo"], temp_hi=num["temp_hi"],
+        wind_lo=num["wind_lo"], wind_hi=num["wind_hi"], wind_dirs=tuple(d for d in bias.WIND_DIRS if d in dirs),
+        band=band if band in bias.BANDS else "", tier=tier if tier in bias.TIERS else "",
+        shinba="1" in args.getlist("shinba")[:5], min_n=bias.MIN_N if num["min_n"] is None else num["min_n"],
+        min_e=bias.MIN_E if num["min_e"] is None else num["min_e"], top_n=bias.TOP_N if num["top_n"] is None else num["top_n"])
+    return q, w
+
+
+def parse_state(args) -> tuple[set[str] | None, dict[str, float], str, str]:
+    """採用日・重み・集計対象・並び。採用日は picked=1 のときだけ引数から（無ければ None = 既定）。"""
+    picked = None
+    if args.get("picked") == "1":
+        picked = {d for d in args.getlist("d")[:MAX_KEYS] if re.fullmatch(r"\d{8}", d)}
+    weights: dict[str, float] = {}
+    for i, key in enumerate(args.keys()):
+        if i >= MAX_KEYS * 2:
+            break
+        if re.fullmatch(r"w_\d{8}", key):
+            try:
+                v = float(_text(args.get(key)))
+            except ValueError:
+                continue
+            if v in bias.WEIGHTS:
+                weights[key[2:]] = v
+    mode = args.get("mode") if args.get("mode") in bias.MODES else "match"
+    sort = args.get("sort") if args.get("sort") in SORTS else "sim"
+    return picked, weights, mode, sort
+
+
+def query_pairs(q: bias.Query, sort: str = "sim") -> list[tuple[str, str]]:
+    """検索条件を引数の (名前, 値) に戻す（再集計のフォームの hidden・Markdown のリンク用）。"""
+    g = bias.fmt_g
+    out = [("place", q.place), ("sd", q.surface)]
+    out += [("going", v) for v in q.goings] + [("fence", v) for v in q.fences]
+    for name, v in (("day", q.day), ("day_tol", q.day_tol), ("cushion", q.cushion), ("cushion_tol", q.cushion_tol),
+                    ("moist", q.moist), ("moist_tol", q.moist_tol), ("temp_lo", q.temp_lo), ("temp_hi", q.temp_hi),
+                    ("wind_lo", q.wind_lo), ("wind_hi", q.wind_hi), ("min_n", q.min_n), ("min_e", q.min_e), ("top_n", q.top_n)):
+        if v is not None:
+            out.append((name, g(v)))
+    out += [("precip", str(i)) for i in q.precip] + [("wind_dir", v) for v in q.wind_dirs]
+    out += [("band", q.band), ("tier", q.tier)] + ([("shinba", "1")] if q.shinba else []) + [("sort", sort)]
+    return [(k, v) for k, v in out if v != ""]
+
+
+def state_pairs(an: bias.Analysis) -> list[tuple[str, str]]:
+    """今の採用日・重み・集計対象を引数の (名前, 値) に。"""
+    out = [("picked", "1"), ("mode", an.mode)]
+    out += [("d", d.date) for d in an.res.days if d.checked]
+    out += [(f"w_{d.date}", bias.fmt_g(d.weight) if d.weight != 1 else "1.0") for d in an.res.days]
+    return out
+
+
+def _url(endpoint: str, pairs: list[tuple[str, str]]) -> str:
+    args: dict[str, list[str]] = {}
+    for k, v in pairs:
+        args.setdefault(k, []).append(v)
+    return url_for(endpoint, **args)
+
+
+def run(data: bias.Prepared, q: bias.Query, picked, weights, mode: str, sort: str) -> bias.Analysis:
+    return bias.analyze(data, q, picked=picked, weights=weights, mode=mode, sort=sort)
+
+
+def vclass(v: str) -> str:
+    return {"有利": "v-good", "前有利": "v-good", "不利": "v-bad", "差し有利": "v-bad", "母数不足": "v-none",
+            "データなし": "v-none"}.get(v, "")
+
+
+STYLE = """
+<style>
+.v-good{color:#047857;font-weight:700} .v-bad{color:#b91c1c;font-weight:700} .v-none{color:#94a3b8}
+tr.relaxed td{color:#6b7280;background:#f3f4f6}
+.bias-in{width:5.5em} .bias-sec{margin-top:10px}
+.bias-two{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px}
+</style>
+"""
+
+WAIT_BODY = STYLE + """
+<meta http-equiv="refresh" content="2">
+<div class="card"><h1>馬場バイアス調査：準備中（自動で再読込）</h1>
+<div>過去レース・レース印・外部指数を読んで表を作っています。最初の1回は数分かかることがあります（2回目からは
+<code>master_csv/__bias_cache__.csv.gz</code> を読むだけです）。このページは2秒ごとに再読込します。</div></div>
+"""
+
+EMPTY_BODY = STYLE + """
+<div class="card"><h1>馬場バイアス調査</h1>
+<div class="warn">{{ message }}</div>
+{% if hint %}<div class="muted" style="margin-top:6px">{{ hint }}</div>{% endif %}
+<div style="margin-top:8px"><a href="{{ refresh_url }}">データを読み直す</a></div></div>
+"""
+
+BODY = STYLE + """
+{% macro oe_head(first) %}<thead><tr><th>{{ first }}</th><th class="num">対象頭数</th><th class="num">3着内</th><th class="num">期待値</th><th class="num">O/E</th><th>判定</th></tr></thead>{% endmacro %}
+{% macro oe_cells(r) %}<td class="num">{{ r.n }}</td><td class="num">{{ fmt(r.o) }}</td><td class="num">{{ fmt(r.e, 2) }}</td><td class="num">{{ fmt(r.oe, 2) }}</td><td class="{{ vclass(r.verdict) }}">{{ r.verdict }}</td>{% endmacro %}
+<div class="card"><h1>データ</h1>
+<div class="muted">基本CSV {{ info.bases|join('・') }}：{{ info.rows }} 頭・{{ info.races }} レース（{{ info.dates[0] }}〜{{ info.dates[1] }}。取消・除外・障害を除く）
+／クッション値 {{ info.marks.cushion }}R・含水率 {{ info.marks.moist }}R・風速 {{ info.weather.wind }}R・気温 {{ info.weather.temp }}R・降水量 {{ info.weather.precip }}R</div>
+<div class="muted">外部指数（順位のあるレース数）: {% for i in indicators %}{{ i }} {% if i in info.indicators %}{{ info.indicators[i] }}R{% else %}<span class="v-none">データなし</span>{% endif %}{{ '／' if not loop.last else '' }}{% endfor %}</div>
+<div class="muted">騎手マトリクス: {% if info.matrix.placed %}{{ info.matrix.path }}（照合できた馬 {{ info.matrix.matched }} 頭）{% else %}<span class="warn">{{ info.matrix.note or '騎手マトリクス未配置' }}</span>{% endif %}
+{% if info.matrix.placed and info.matrix.note %}<span class="warn">{{ info.matrix.note }}</span>{% endif %}</div>
+{% if info.missing %}<div class="muted">未配置（無くても動きます。その条件・その軸が「データなし」になります）: <span class="warn">{{ info.missing|join('／') }}</span></div>{% endif %}
+{% for n in info.notes %}<div class="warn">{{ n }}</div>{% endfor %}
+{% if store_error %}<div class="warn">データの読み直しに失敗しました（前の表で表示しています）: {{ store_error }}</div>{% endif %}
+{% if store_busy %}<div class="warn">元のファイルを確認・読み直し中です（終わるまで前の表で表示しています。少し待ってから再読込してください）</div>{% endif %}
+<div style="margin-top:6px"><a href="{{ refresh_url }}">データを読み直す</a><span class="muted">（元のファイルの確認は {{ check_interval }} 秒に1回。置き換えた直後はこのリンクで読み直せます）</span></div></div>
+
+<div class="card"><h1>検索条件（今日の馬場に似た過去の開催日を探す）</h1>
+<form method="get" action="{{ url_for('bias.index') }}">
+<div class="grid">
+  <div><label>場所（必須）</label><select name="place"><option value="">（選ぶ）</option>{% for p in places %}<option value="{{ p }}" {{ 'selected' if p == q.place else '' }}>{{ p }}</option>{% endfor %}</select></div>
+  <div><label>芝・ダ（必須）</label><select name="sd"><option value="">（選ぶ）</option>{% for s in surfaces %}<option value="{{ s }}" {{ 'selected' if s == q.surface else '' }}>{{ s }}</option>{% endfor %}</select></div>
+  <div><label>距離帯（集計の範囲）</label><select name="band"><option value="">全体</option>{% for b in bands %}<option value="{{ b }}" {{ 'selected' if b == q.band else '' }}>{{ b }}</option>{% endfor %}</select></div>
+  <div><label>クラス層（集計の範囲）</label><select name="tier"><option value="">全体</option>{% for t in tiers %}<option value="{{ t }}" {{ 'selected' if t == q.tier else '' }}>{{ t }}{{ '（未勝利・1勝）' if t == '下級' else '（2勝以上）' }}</option>{% endfor %}</select></div>
+</div>
+<div class="bias-sec"><label>馬場状態（必須・複数可）</label><div class="cbs">
+  {% for g in goings %}<label class="cb"><input type="checkbox" name="going" value="{{ g }}" {{ 'checked' if g in q.goings else '' }}>{{ going_labels[g] }}</label>{% endfor %}
+  <label class="cb"><input type="checkbox" name="shinba" value="1" {{ 'checked' if q.shinba else '' }}>新馬戦を含める（「全体」にだけ入る）</label></div></div>
+<div class="bias-sec"><label>仮柵（芝だけ・複数可）</label><div class="cbs">
+  {% for f in fences %}<label class="cb"><input type="checkbox" name="fence" value="{{ f }}" {{ 'checked' if f in q.fences else '' }}>{{ f }}</label>{% endfor %}
+  {% if not has_fence %}<span class="muted">基本CSVに コース区分（仮柵）の列が無いので、仮柵の条件は使えません</span>{% endif %}</div></div>
+<div class="grid bias-sec">
+  <div><label>開催◯日目 ／ 前後幅（既定 ±{{ defaults.day_tol }}）</label><br><input class="bias-in" name="day" value="{{ g(q.day) }}" inputmode="numeric" placeholder="例 4"> ± <input class="bias-in" name="day_tol" value="{{ g(q.day_tol) }}" inputmode="numeric"></div>
+  <div><label>クッション値 ／ 許容幅（芝だけ。既定 ±{{ defaults.cushion_tol }}）</label><br><input class="bias-in" name="cushion" value="{{ g(q.cushion) }}" inputmode="decimal" placeholder="例 9.5"> ± <input class="bias-in" name="cushion_tol" value="{{ g(q.cushion_tol) }}" inputmode="decimal"></div>
+  <div><label>ゴール前含水率 ／ 許容幅（既定 芝 ±{{ defaults.moist_turf }}／ダ ±{{ defaults.moist_dirt }}）</label><br><input class="bias-in" name="moist" value="{{ g(q.moist) }}" inputmode="decimal" placeholder="例 12.0"> ± <input class="bias-in" name="moist_tol" value="{{ g(q.moist_tol) }}" inputmode="decimal" placeholder="既定"></div>
+  <div><label>気温 最低 〜 最高（℃。上下 ±{{ defaults.temp }} を含める）</label><br><input class="bias-in" name="temp_lo" value="{{ g(q.temp_lo) }}" inputmode="decimal"> 〜 <input class="bias-in" name="temp_hi" value="{{ g(q.temp_hi) }}" inputmode="decimal"></div>
+  <div><label>風速 最低 〜 最高（m/s。上下 ±{{ defaults.wind }}。最高 {{ defaults.calm }} 以下なら {{ defaults.calm }} 以下の全部）</label><br><input class="bias-in" name="wind_lo" value="{{ g(q.wind_lo) }}" inputmode="decimal"> 〜 <input class="bias-in" name="wind_hi" value="{{ g(q.wind_hi) }}" inputmode="decimal"></div>
+</div>
+<div class="bias-sec"><label>24H降水量（mm・複数可）</label><div class="cbs">
+  {% for b in precip_bins %}<label class="cb"><input type="checkbox" name="precip" value="{{ loop.index0 }}" {{ 'checked' if loop.index0 in q.precip else '' }}>{{ b }}</label>{% endfor %}</div></div>
+<div class="bias-sec"><label>風向き（複数可。風速の最高が {{ defaults.calm }} 以下のときは見ない）</label><div class="cbs">
+  {% for d in wind_dirs %}<label class="cb"><input type="checkbox" name="wind_dir" value="{{ d }}" {{ 'checked' if d in q.wind_dirs else '' }}>{{ d }}</label>{% endfor %}</div></div>
+<div class="grid bias-sec">
+  <div><label>最低母数: 対象頭数</label><br><input class="bias-in" name="min_n" value="{{ g(q.min_n) }}" inputmode="numeric"></div>
+  <div><label>最低母数: 期待3着内数</label><br><input class="bias-in" name="min_e" value="{{ g(q.min_e) }}" inputmode="decimal"></div>
+  <div><label>掛け合わせ（2軸）の上位・下位の件数</label><br><input class="bias-in" name="top_n" value="{{ g(q.top_n) }}" inputmode="numeric"></div>
+</div>
+<input type="hidden" name="sort" value="{{ sort }}">
+{% for w in warnings %}<div class="warn" style="margin-top:6px">{{ w }}</div>{% endfor %}
+{% if submitted and not q.ready %}<div class="warn" style="margin-top:6px">場所・芝ダ・馬場状態（1つ以上）を選んでください</div>{% endif %}
+<div style="margin-top:12px"><button type="submit">検索</button>
+<span class="muted">一致はレース単位。指定した条件の値がそのレースに無ければ不一致。距離帯・クラス層・新馬は集計の範囲、それ以外が「似ているか」の条件です</span></div>
+</form></div>
+
+{% if an %}
+{% for n in an.res.notes %}<div class="card warn">{{ n }}</div>{% endfor %}
+<div class="card"><h1>該当した過去開催日一覧（完全一致 {{ an.res.exact_days|length }} 日{% if an.res.relax_tried %}・条件緩和候補 {{ an.res.relaxed_days|length }} 日{% endif %}）</h1>
+{% if an.res.relax_tried %}<div class="muted">完全一致の開催日が {{ relax_max }} 日以下なので、任意の数値条件を1段階ゆるめた候補（グレーの行。既定は未チェック）も出しています:
+開催日目の幅 +1・クッション値の幅 +0.5・含水率の幅 +1.5・気温の上下 +1.0・風速の上下 +0.5・降水量は隣の区分も</div>{% endif %}
+{% if an.res.days %}
+<form method="get" action="{{ url_for('bias.index') }}">
+{% for k, v in hidden %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+<input type="hidden" name="picked" value="1">
+<div class="scroll"><table><thead><tr><th>採用</th><th>重み</th><th>日付</th><th>開催</th><th class="num">日目</th><th>仮柵</th><th>馬場</th><th class="num">該当R/全R</th><th class="num">クッション値</th><th class="num">含水率</th><th class="num">降水量</th><th>気温</th><th>風速</th><th>主風向</th><th class="num">類似度</th><th>条件緩和のズレ</th></tr></thead><tbody>
+{% for d in an.res.days %}<tr{% if d.relaxed %} class="relaxed"{% endif %}>
+<td><input type="checkbox" name="d" value="{{ d.date }}" {{ 'checked' if d.checked else '' }}></td>
+<td><select name="w_{{ d.date }}" style="width:auto"><option value="1.0" {{ 'selected' if d.weight == 1.0 else '' }}>1.0（前日/重視）</option><option value="0.5" {{ 'selected' if d.weight == 0.5 else '' }}>0.5（似た日）</option></select></td>
+<td>{{ d.date_text }}</td><td>{{ d.kaisai }}</td><td class="num">{{ d.day if d.day is not none else '' }}</td><td>{{ d.fence }}</td><td>{{ d.going }}</td>
+<td class="num">{{ d.n_match }}/{{ d.n_all }}</td><td class="num">{{ fmt(d.cushion) }}</td><td class="num">{{ fmt(d.moist) }}</td><td class="num">{{ fmt(d.precip) }}</td>
+<td>{{ rng(d.temp_lo, d.temp_hi) }}</td><td>{{ rng(d.wind_lo, d.wind_hi) }}</td><td>{{ d.wind_dir }}</td><td class="num">{{ fmt(d.sim) }}</td>
+<td>{% if d.relaxed %}条件緩和候補{% if d.gaps %}: {{ d.gaps|join('、') }}{% endif %}{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+<div class="bias-sec"><label>集計対象</label><div class="cbs">
+<label class="cb"><input type="radio" name="mode" value="match" {{ 'checked' if an.mode == 'match' else '' }}>条件一致レースのみ集計</label>
+<label class="cb"><input type="radio" name="mode" value="all" {{ 'checked' if an.mode == 'all' else '' }}>採用日の全レース集計</label>
+<label class="cb">一覧の並び <select name="sort" style="width:auto"><option value="sim" {{ 'selected' if sort == 'sim' else '' }}>類似度の高い順</option><option value="date" {{ 'selected' if sort == 'date' else '' }}>日付の新しい順</option></select></label></div></div>
+<div style="margin-top:10px"><button type="submit">再集計</button>
+<span class="muted">類似度 = 100 × 該当R数/全R数 − Σ（指定した数値条件ごとに）5 × min(1, |その日の該当レースの平均 − 指定の中央| / 許容幅)。全R = その日・その場所・その芝ダの、集計の範囲に入るレース</span></div>
+</form>
+{% else %}<div class="warn">条件に合う開催日がありません。条件をゆるめてください。</div>{% endif %}
+</div>
+
+{% if an.result %}{% set r = an.result %}
+<div class="card"><h1>集計結果（{{ r.n_days }} 日・{{ r.n_races }} R・{{ r.n_horses }} 頭／{{ '採用日の全レース' if an.mode == 'all' else '条件一致レースのみ' }}）</h1>
+<div><button type="button" id="mdcopy">Markdownをコピー</button> <a href="{{ md_url }}">.md ダウンロード</a>
+<span class="muted">E = Σ(重み × min(3, 頭数) / 頭数)、O = Σ(重み × 3着以内)、O/E = O ÷ E。{{ oe_high }} 以上 = 有利・{{ oe_low }} 以下 = 不利。対象頭数 {{ g(q.min_n) }} 未満・期待3着内数（重みなし）{{ g(q.min_e) }} 未満は 母数不足</span></div>
+<textarea id="mdtext" class="ids" readonly style="margin-top:8px">{{ md }}</textarea>
+<script>
+document.getElementById('mdcopy').addEventListener('click', function () {
+  var t = document.getElementById('mdtext'), b = this;
+  function done() { b.textContent = 'コピーしました'; }
+  if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t.value).then(done, function () { t.select(); }); }
+  else { t.select(); try { document.execCommand('copy'); done(); } catch (e) {} }
+});
+</script></div>
+
+<div class="card"><h1>1. 脚質・枠</h1>
+<div class="muted">4角の位置「前」= 15〜18頭は5番手まで・10〜14頭は4番手まで・9頭は3番手まで・6〜8頭は2番手まで（それ以外の頭数・4角不明は対象外）。
+7割ルール = 3着内の馬（4角の分かる馬・重みつき）のうち「前」の割合が 70% 以上なら前有利・30% 以下なら差し有利・その間はフラット</div>
+<table style="margin-top:6px"><thead><tr><th>7割ルール</th><th>判定</th><th class="num">前の割合</th><th class="num">3着内（4角あり）</th><th class="num">うち前</th></tr></thead><tbody>
+{% for x in r.rule7 %}<tr><td>{{ x.label }}</td><td class="{{ vclass(x.verdict) }}">{{ x.verdict }}</td><td class="num">{% if x.ratio is not none %}{{ fmt(x.ratio * 100) }}%{% endif %}</td><td class="num">{{ x.n }}</td><td class="num">{{ x.n_front }}</td></tr>{% endfor %}</tbody></table>
+<div class="bias-two">
+<div><h2>4角位置帯（データあり {{ r.pos.cover[0] }} R / 全 {{ r.pos.cover[1] }} R）</h2>
+<table>{{ oe_head('4角') }}<tbody>{% for x in r.pos.rows %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% endfor %}</tbody></table>
+<div class="muted">後 = 後ろから ⌊頭数/3⌋ 頭ぶんの位置・中 = その間</div></div>
+<div><h2>枠（12頭立て以上 {{ r.waku.cover[0] }} R / 全 {{ r.waku.cover[1] }} R）</h2>
+<table>{{ oe_head('枠') }}<tbody>{% for x in r.waku.rows %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% endfor %}</tbody></table></div>
+</div></div>
+
+{% for title, key in (('2. StridePlus（各指数の順位1〜3位の馬）', 'stride'), ('3. 安井式（各指数の順位1〜3位の馬）', 'yasui')) %}
+<div class="card"><h1>{{ title }}</h1>
+<table><thead><tr><th>指数</th><th class="num">対象頭数</th><th class="num">3着内</th><th class="num">期待値</th><th class="num">O/E</th><th>判定</th><th>データ</th></tr></thead><tbody>
+{% for x in r[key] %}<tr><td>{{ x.label }}{% if not x.main %}<span class="tag">参考</span>{% endif %}</td>
+{% if x.nodata %}<td colspan="5" class="v-none">データなし</td>{% else %}{{ oe_cells(x) }}{% endif %}
+<td class="muted">データあり {{ x.cover[0] }} R / 全 {{ x.cover[1] }} R</td></tr>{% endfor %}</tbody></table></div>
+{% endfor %}
+
+<div class="card"><h1>4. 騎手（象限・縦軸3値）</h1>
+{% if r.jockey.note %}<div class="warn">{{ r.jockey.note }}</div>{% endif %}
+{% if r.jockey.cover[0] %}<div class="muted">データあり {{ r.jockey.cover[0] }} R / 全 {{ r.jockey.cover[1] }} R</div>
+<div class="bias-two">
+<div><table>{{ oe_head('象限') }}<tbody>{% for x in r.jockey.quad %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% endfor %}</tbody></table></div>
+<div><table>{{ oe_head('縦軸3値') }}<tbody>{% for x in r.jockey.vert %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% else %}<tr><td colspan="6" class="v-none">データなし</td></tr>{% endfor %}</tbody></table></div>
+</div>{% elif not r.jockey.note %}<div class="v-none">データなし（騎手マトリクスと照合できた騎手がいません）</div>{% endif %}</div>
+
+<div class="card"><h1>5. 血統（最低母数を満たす系統・O/E の高い順）</h1>
+<div class="bias-two">
+{% for title, key in (('父タイプ名', 'sire'), ('母父タイプ名', 'bms')) %}
+<div><h2>{{ title }}</h2><div class="scroll"><table>{{ oe_head('系統') }}<tbody>{% for x in r[key] %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% else %}<tr><td colspan="6" class="v-none">データなし</td></tr>{% endfor %}</tbody></table></div></div>
+{% endfor %}</div></div>
+
+<div class="card"><h1>6. 掛け合わせ</h1>
+<div class="muted">枠を使う軸は12頭立て以上・脚質（前/後。後 = 前でない馬）を使う軸は4角の前/後が決まる馬だけ。指数は主5項目の順位1〜3位。最低母数を満たす組だけ</div>
+{% for title, key in (('2軸', 'cross2'), ('3軸（枠×脚質×指数1〜3位）', 'cross3')) %}{% set c = r[key] %}
+<h2>{{ title }}：最低母数を満たす {{ c.n_ok }} 組 / {{ c.n_tried }} 組{% if c.bottom %}（O/E の上位 {{ c.top|length }}・下位 {{ c.bottom|length }}）{% endif %}</h2>
+<div class="bias-two">
+<div><table>{{ oe_head('組み合わせ（O/E 上位）' if c.bottom else '組み合わせ') }}<tbody>{% for x in c.top %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% else %}<tr><td colspan="6" class="v-none">データなし</td></tr>{% endfor %}</tbody></table></div>
+{% if c.bottom %}<div><table>{{ oe_head('組み合わせ（O/E 下位）') }}<tbody>{% for x in c.bottom %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% endfor %}</tbody></table></div>{% endif %}
+</div>{% endfor %}</div>
+{% elif an.res.days %}<div class="card warn">採用した開催日がありません。一覧でチェックを入れて「再集計」を押してください。</div>{% endif %}
+{% elif not submitted %}<div class="card muted">場所・芝ダ・馬場状態を選んで「検索」を押してください。</div>{% endif %}
+"""
+
+
+def make_blueprint(render) -> Blueprint:
+    bp = Blueprint("bias", __name__)
+
+    def rng(lo, hi) -> str:
+        if lo is None:
+            return ""
+        return bias.fmt(lo) if abs(hi - lo) < 0.05 else f"{bias.fmt(lo)}〜{bias.fmt(hi)}"
+
+    def refresh_url() -> str:
+        return _url("bias.index", kept_pairs(request.args) + [("refresh", "1")])
+
+    def blank(message: str, hint: str = "", status: int = 200):
+        return render("馬場バイアス調査", EMPTY_BODY, message=message, hint=hint, refresh_url=refresh_url()), status
+
+    @bp.route("/bias", methods=["GET"])
+    def index():
+        if request.args.get("refresh") == "1":           # 読み直しを始めてから、refresh の無い同じ URL へ戻す
+            bias.STORE.snapshot(refresh=True)
+            return redirect(_url("bias.index", kept_pairs(request.args)), code=302)
+        snap = bias.STORE.snapshot()
+        if snap.state == "preparing":
+            return render("馬場バイアス調査", WAIT_BODY)
+        if snap.state == "nobase":
+            return blank("基本CSV（csv_files/全場_タイムM.csv）がありません",
+                         "TARGET ★6タブの基本CSVを raw_csv/ に置いて統合する（/ingest の「統合する」・replace）か、"
+                         "csv_files/全場_タイムM.csv を置いてから「データを読み直す」を押してください。")
+        if snap.state != "ready":
+            return blank(f"馬場バイアスの表を用意できませんでした: {snap.error}")
+        data = snap.data
+        q, warnings = parse_query(request.args)
+        picked, weights, mode, sort = parse_state(request.args)
+        submitted = bool(request.args.get("place") or request.args.get("sd") or request.args.getlist("going"))
+        an, md, md_url, hidden = None, "", "", []
+        if q.ready:
+            try:
+                an = run(data, q, picked, weights, mode, sort)
+                md = bias.to_markdown(an)
+                md_url = _url("bias.markdown", query_pairs(q, sort) + state_pairs(an))
+                hidden = [(k, v) for k, v in query_pairs(q, sort) if k != "sort"]
+            except Exception as e:                       # 集計の失敗で 500 にしない
+                an = None
+                warnings.append(f"集計に失敗しました（{type(e).__name__}: {e}）")
+        return render("馬場バイアス調査", BODY, info=data.info, indicators=bias.INDICATORS, q=q, an=an, md=md, md_url=md_url,
+                      hidden=hidden, warnings=warnings, submitted=submitted, sort=sort, places=JRA_PLACES,
+                      surfaces=bias.SURFACES, bands=bias.BANDS, tiers=bias.TIERS, goings=bias.GOINGS,
+                      going_labels=bias.GOING_LABELS, fences=bias.FENCES, precip_bins=bias.PRECIP_BINS,
+                      wind_dirs=bias.WIND_DIRS, has_fence=data.has_fence, fmt=bias.fmt, g=bias.fmt_g, rng=rng, vclass=vclass,
+                      refresh_url=refresh_url(), check_interval=int(bias.CHECK_INTERVAL), store_error=snap.error, store_busy=snap.busy,
+                      relax_max=bias.RELAX_MAX_DAYS, oe_high=bias.OE_HIGH, oe_low=bias.OE_LOW,
+                      defaults={"day_tol": bias.DAY_TOL, "cushion_tol": bias.CUSHION_TOL, "moist_turf": bias.MOIST_TOL["芝"],
+                                "moist_dirt": bias.MOIST_TOL["ダ"], "temp": bias.TEMP_MARGIN, "wind": bias.WIND_MARGIN,
+                                "calm": bias.CALM_WIND})
+
+    @bp.route("/bias.md", methods=["GET"])
+    def markdown():
+        def plain(msg: str, status: int):
+            return Response(msg + "\n", status=status, mimetype="text/plain")
+        snap = bias.STORE.snapshot()
+        if snap.state == "preparing":
+            return plain("準備中です。少し待ってからやり直してください", 503)
+        if snap.state != "ready":
+            return plain("基本CSV（csv_files/全場_タイムM.csv）がありません" if snap.state == "nobase"
+                         else f"馬場バイアスの表を用意できませんでした: {snap.error}", 404)
+        q, _warnings = parse_query(request.args)
+        if not q.ready:
+            return plain("場所・芝ダ・馬場状態（1つ以上）を指定してください", 400)
+        picked, weights, mode, sort = parse_state(request.args)
+        try:
+            md = bias.to_markdown(run(snap.data, q, picked, weights, mode, sort))
+        except Exception as e:
+            return plain(f"集計に失敗しました（{type(e).__name__}: {e}）", 500)
+        name = f"bias_{JRA_PLACES.index(q.place) + 1:02d}_{'turf' if q.surface == '芝' else 'dirt'}.md"
+        return Response(md, mimetype="text/markdown", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    return bp

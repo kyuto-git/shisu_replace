@@ -44,6 +44,7 @@ from shisu.classify import (CATEGORIES, CATEGORY_LABELS, KEY_SEP, classify, desc
 from shisu.indicators import INDICATOR_ORDER, TRADEOFF_GROUPS, tradeoff_opponents
 from shisu.ingest.web import make_blueprint as make_ingest_blueprint
 from shisu.ingest.web import allowed_host, same_origin
+from shisu.bias_web import make_blueprint as make_bias_blueprint
 from shisu import families as fam_registry
 from shisu.matching import (HIT_COLUMNS, UNIFIED, XJOIN_COLUMNS, HitCache, hit_record, indicator_bases, match_bases,
                             match_entry_row, rules_digest, unified_status)
@@ -330,7 +331,7 @@ td.chips{white-space:normal;min-width:22em}
 tr.good td{background:#f0fdf4} tr.good.win td{font-weight:700} tr.bad td{background:#fef2f2} tr.out td{color:#94a3b8}
 button.sub{background:#64748b} button.del{background:#b91c1c}
 </style></head><body><header>{{ title }}</header><div class="container">
-<div class="nav"><a href="{{ url_for('index') }}">横断検索</a><a href="{{ url_for('entries_index') }}">出馬表</a><a href="{{ url_for('ingest.index') }}">指数の取得</a></div>
+<div class="nav"><a href="{{ url_for('index') }}">横断検索</a><a href="{{ url_for('entries_index') }}">出馬表</a><a href="{{ url_for('ingest.index') }}">指数の取得</a><a href="{{ url_for('bias.index') }}">馬場バイアス</a></div>
 {% if db_warning %}<div class="card warn">{{ db_warning }}</div>{% endif %}
 {% if odds_note %}<div class="card warn">{{ odds_note }}</div>{% endif %}
 {% if xjoin_note %}<div class="card warn">{{ xjoin_note }}</div>{% endif %}
@@ -349,6 +350,7 @@ def render(title: str, body: str, **ctx):
 
 app.config["MAX_CONTENT_LENGTH"] = 300 * 1024 * 1024     # /ingest のアップロード上限
 app.register_blueprint(make_ingest_blueprint(render))
+app.register_blueprint(make_bias_blueprint(render))
 
 
 # ========================= 横断検索（/） =========================
