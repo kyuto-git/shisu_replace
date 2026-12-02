@@ -1981,3 +1981,109 @@ def test_finish_zero_is_not_a_top3_hit(tmp_path):
     assert d.y["top3"].tolist()[:4] == [1, 1, 1, 0] and int(d.y["top3"].sum()) == 3
     r7 = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0, hit_mode="top3")).result["rule7"][0]
     assert r7["n"] == 3
+
+
+class _Tables:
+    """画面の表を (セルの文字, colspan) の行に分ける（列の数・並びの確認用）。"""
+
+    def __init__(self, text):
+        from html.parser import HTMLParser
+        tables, stack = [], []
+
+        class P(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                if tag == "table":
+                    stack.append([])
+                    tables.append(stack[-1])
+                elif tag == "tr" and stack:
+                    stack[-1].append([])
+                elif tag in ("td", "th") and stack and stack[-1]:
+                    stack[-1][-1].append([tag, int(dict(attrs).get("colspan") or 1), ""])
+
+            def handle_endtag(self, tag):
+                if tag == "table" and stack:
+                    stack.pop()
+
+            def handle_data(self, data):
+                if stack and stack[-1] and stack[-1][-1]:
+                    stack[-1][-1][-1][2] += data
+
+        P().feed(text)
+        self.tables = [[[(t, c, x.strip()) for t, c, x in row] for row in tb if row] for tb in tables]
+
+
+def test_page_tables_have_the_columns_in_order_and_every_row_fits(client, site):
+    """O/E の表は どれも 区分 / 対象頭数 / 好走数（3着以内なら 3着内）/ 期待値 / 普段の率 / 今回率 / O/E / 判定 の順。
+    「データなし」の行も含めて、どの行も見出しと同じ列の数（colspan 込み）。Markdown の表も同じ並び。"""
+    w = big_world(site)
+    write_ext(w)
+    ready(client)
+    data = bias.STORE.snapshot().data
+    for hit, word in (("bias", "好走数"), ("top3", "3着内")):
+        for min_n in (0, 100000):
+            text = page(client, SEARCH + f"&hit={hit}&min_n={min_n}")
+            tabs = _Tables(text).tables
+            oe_tabs = [tb for tb in tabs if any(x == "対象頭数" for _t, _c, x in tb[0])]
+            assert len(oe_tabs) >= 9
+            for tb in tabs:
+                width = sum(c for _t, c, _x in tb[0])
+                assert all(sum(c for _t, c, _x in row) == width for row in tb), [r for r in tb if sum(c for _t, c, _x in r) != width][:1]
+            for tb in oe_tabs:
+                assert [x for _t, _c, x in tb[0][1:8]] == ["対象頭数", word, "期待値", "普段の率", "今回率", "O/E", "判定"]
+            an = bias.analyze(data, bias.Query(place="東京", surface="芝", goings=bias.GOINGS, min_n=min_n, hit_mode=hit))
+            x = an.result["pos"]["rows"][0]
+            pos = next(tb for tb in oe_tabs if tb[0][0][2] == "4角")
+            row = next(r for r in pos[1:] if r[0][2] == "前")
+            assert [c for _t, _c, c in row[1:]] == [str(x["n"]), bias.fmt(x["o"]), bias.fmt(x["e"], 2), bias.pct(x["base_rate"]),
+                                                    bias.pct(x["actual_rate"]), bias.fmt(x["oe"], 2), x["verdict"]]
+            md = bias.to_markdown(an)
+            assert f"| 区分 | 対象頭数 | {word} | 期待値 | 普段の率 | 今回率 | O/E | 判定 |" in md
+            assert (f"| 4角 前 | {x['n']} | {bias.fmt(x['o'])} | {bias.fmt(x['e'], 2)} | {bias.pct(x['base_rate'])} | "
+                    f"{bias.pct(x['actual_rate'])} | {bias.fmt(x['oe'], 2)} | {x['verdict']} |") in md
+            assert f"| 指数 | 対象頭数 | {word} | 期待値 | 普段の率 | 今回率 | O/E | 判定 | データ |" in md
+    # 「データを読み直す」のリダイレクトも 好走の定義 を残す
+    loc = client.get(SEARCH + "&hit=top3&refresh=1").headers["Location"]
+    assert "hit=top3" in loc and "refresh" not in loc
+    assert bias.STORE.snapshot(wait=True).state == "ready"
+    # ガイドの中身（依頼の文面のとおり）
+    text = page(client, SEARCH)
+    for line in ("<b>O/E（好走数 ÷ 期待値）</b>: <code>1.00</code> がその条件の普段どおり。<b>1.15 以上 = 有利</b>（普段以上に好走。高いほど強い）、"
+                 "<b>0.85 以下 = 不利</b>（普段より不振。低いほど消し寄り）。",
+                 "過去全期間（同じ芝ダ・頭数帯。枠・4角は同じ場所）で、その条件の馬が普段どれくらい好走するかの実績から出します",
+                 "ランダムの基準（3/頭数）ではないので、もともと好走しやすい強い指数どうしでも、馬場との相性の差だけが出ます。",
+                 "1番人気は2着内、2番人気は3着内、3〜4番人気は人気以内の着順、5番人気以下は5着内。",
+                 "ただし3番人気以下で4角10番手以下から3〜5着に入った馬は、同じレースで4角10番手以下から5着内に入った馬がその1頭だけのとき"
+                 "「着狙いの紛れ」として好走に数えません（2頭以上なら数えます）。",
+                 "全期間でも 100 頭に満たない条件は、広い条件（芝ダだけ など）の実績で代わりにします。",
+                 "サンプルが少ないことによる偶然のブレを防ぐ足切り。高くするほど信頼度が上がり、表示される組は減ります。",
+                 "距離帯を「全体」にするか条件を緩めて 15〜30R 以上集めるのが目安です。",
+                 "最低母数を満たした組が多いとき、O/E の上位 N 件・下位 N 件だけを抜き出す表示の上限です（集計そのものには影響しません）。"):
+        assert line in text, line
+
+
+def test_page_warns_when_the_base_csv_has_no_popularity(client, site):
+    """基本CSVに 人気 の列が無いと、データの欄は 人気の分かる馬 0 頭・フォームに注意（バイアス好走のとき）・結果にも注意。"""
+    w = big_world(site)
+    head, rows = base_rows(w.races)
+    i = head.index("人気")
+    write_csv(site / "csv_files" / "全場_タイムM.csv", head[:i] + head[i + 1:], [r[:i] + r[i + 1:] for r in rows])
+    ready(client)
+    assert bias.STORE.snapshot().data.info["pop"] == 0
+    warn = "基本CSVに人気の分かる馬がいないので、バイアス好走では集計できません（「3着以内」を選んでください）"
+    text = page(client, SEARCH)
+    assert "人気の分かる馬 0 頭）" in text and "built-in method" not in text and warn in text
+    assert "バイアス好走の対象（人気の分かる馬）: 0 頭" in text and "人気の分かる馬がいないので集計できません" in text
+    assert "人気 の列がありません" in text
+    text = page(client, SEARCH + "&hit=top3")
+    assert warn not in text and "バイアス好走の対象" not in text
+
+
+def test_page_shows_the_count_of_horses_with_popularity(client, site):
+    big_world(site)
+    ready(client)
+    d = bias.STORE.snapshot().data
+    n = d.info["pop"]
+    assert n > 0 and n == int(d.df["pop"].notna().sum()) and n < len(d.df)       # 合成データの3%は人気なし
+    text = page(client, SEARCH)
+    assert f"人気の分かる馬 {n} 頭）" in text and "built-in method" not in text
+    assert "基本CSVに人気の分かる馬がいないので" not in text

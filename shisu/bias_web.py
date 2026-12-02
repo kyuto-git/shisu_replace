@@ -192,7 +192,7 @@ BODY = STYLE + """
 {% macro oe_head(first, extra='') %}<thead><tr><th>{{ first }}</th><th class="num">対象頭数</th><th class="num">{{ hit_word }}</th><th class="num">期待値</th><th class="num">普段の率</th><th class="num">今回率</th><th class="num">O/E</th><th>判定</th>{% if extra %}<th>{{ extra }}</th>{% endif %}</tr></thead>{% endmacro %}
 {% macro oe_cells(r) %}<td class="num">{{ r.n }}</td><td class="num">{{ fmt(r.o) }}</td><td class="num">{{ fmt(r.e, 2) }}</td><td class="num muted">{{ pct(r.base_rate) }}</td><td class="num">{{ pct(r.actual_rate) }}</td><td class="num">{{ fmt(r.oe, 2) }}</td><td class="{{ vclass(r.verdict) }}">{{ r.verdict }}</td>{% endmacro %}
 <div class="card"><h1>データ</h1>
-<div class="muted">基本CSV {{ info.bases|join('・') }}：{{ info.rows }} 頭・{{ info.races }} レース（{{ info.dates[0] }}〜{{ info.dates[1] }}。取消・除外・障害を除く。人気の分かる馬 {{ info.pop if info.pop is defined else 0 }} 頭）
+<div class="muted">基本CSV {{ info.bases|join('・') }}：{{ info.rows }} 頭・{{ info.races }} レース（{{ info.dates[0] }}〜{{ info.dates[1] }}。取消・除外・障害を除く。人気の分かる馬 {{ info.get('pop', 0) }} 頭）
 ／クッション値 {{ info.marks.cushion }}R・含水率 {{ info.marks.moist }}R・風速 {{ info.weather.wind }}R・気温 {{ info.weather.temp }}R・降水量 {{ info.weather.precip }}R</div>
 <div class="muted">外部指数（順位のあるレース数）: {% for i in indicators %}{{ i }} {% if i in info.indicators %}{{ info.indicators[i] }}R{% else %}<span class="v-none">データなし</span>{% endif %}{{ '／' if not loop.last else '' }}{% endfor %}</div>
 <div class="muted">騎手マトリクス: {% if info.matrix.placed %}{{ info.matrix.path }}（照合できた馬 {{ info.matrix.matched }} 頭）{% else %}<span class="warn">{{ info.matrix.note or '騎手マトリクス未配置' }}</span>{% endif %}
@@ -207,7 +207,7 @@ BODY = STYLE + """
 <form method="get" action="{{ url_for('bias.index') }}">
 <div class="bias-sec" style="margin-top:0"><label>好走の定義</label><br><select name="hit" style="width:auto">
 {% for h in hit_modes %}<option value="{{ h }}" {{ 'selected' if h == q.mode_hit else '' }}>{{ hit_descriptions[h] }}</option>{% endfor %}</select>
-{% if q.mode_hit == 'bias' and not info.pop %}<span class="warn">基本CSVに人気の分かる馬がいないので、バイアス好走では集計できません（「3着以内」を選んでください）</span>{% endif %}</div>
+{% if q.mode_hit == 'bias' and not info.get('pop', 0) %}<span class="warn">基本CSVに人気の分かる馬がいないので、バイアス好走では集計できません（「3着以内」を選んでください）</span>{% endif %}</div>
 <div class="grid">
   <div><label>場所（必須）</label><select name="place"><option value="">（選ぶ）</option>{% for p in places %}<option value="{{ p }}" {{ 'selected' if p == q.place else '' }}>{{ p }}</option>{% endfor %}</select></div>
   <div><label>芝・ダ（必須）</label><select name="sd"><option value="">（選ぶ）</option>{% for s in surfaces %}<option value="{{ s }}" {{ 'selected' if s == q.surface else '' }}>{{ s }}</option>{% endfor %}</select></div>
