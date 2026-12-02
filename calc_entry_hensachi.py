@@ -250,7 +250,7 @@ def past_perf_lookups(raws: dict, baba_turf: str = "auto", baba_dirt: str = "aut
     履歴は master_csv/__horse_perf_history__.csv.gz（replace が書く。元の基本CSV・結果指数が変わっていれば作り直す）。
     raw_dir を渡すと、履歴を読む前に、そこ（raw_csv/）の未統合の基本CSVを csv_dir（csv_files/）に統合する
     （raw_merge.auto_merge。無ければ何もしない。統合できなくても [WARN] を出して続ける）。
-    今走の馬場状態は、場所別の指定（baba_by_place）→ 全体の指定（良 / 稍・重 / 不）→ auto なら出馬表の 馬場状態 の列（無ければ指定なし）。
+    今走の馬場状態は、場所別の指定（baba_by_place）→ 全体の指定（良 / 稍 / 重 / 不）→ auto なら出馬表の 馬場状態 の列（無ければ指定なし）。
     only を渡すと、その指数だけ（1つも無ければ何も読まない）。"""
     from shisu import past_perf_indices as PP
     names = [n for n in PP.INDICATORS if only is None or n in set(only)]
@@ -517,14 +517,16 @@ def main(argv=None) -> int:
     ap.add_argument("--clean", action="store_true", help="出力先 entries_out の CSV を消してから実行（古い出馬表を DB に入れないため）")
     ap.add_argument("--ext-dir", default=str(config.ext_dir()), help="外部指数CSV群のフォルダ（既定 ext_indices）")
     ap.add_argument("--no-ext", action="store_true", help="ext_indices の外部指数を結び付けない")
-    ap.add_argument("--baba-turf", default=None, metavar="{auto,良,稍・重,不}",
+    ap.add_argument("--baba-turf", default=None, metavar="{auto,良,稍,重,不}",
                     help="過去SP・ST指数の想定の馬場状態（芝）。auto = 出馬表の 馬場状態 の列（無ければ指定なし）。"
+                         "稍重 → 稍・不良 → 不 も可。過去SP・ST の計算は 稍 と 重 を同じ区分（稍・重）として扱い、"
+                         "build_db.py の基準値は ダ の 稍（良稍）と 重（重不良）を分ける。"
                          "省くと /ingest の画面で保存した値（past_perf_settings.json。無ければ auto）")
-    ap.add_argument("--baba-dirt", default=None, metavar="{auto,良,稍・重,不}", help="同（ダ）")
+    ap.add_argument("--baba-dirt", default=None, metavar="{auto,良,稍,重,不}", help="同（ダ）")
     ap.add_argument("--baba-place", action="append", default=None, metavar="場所:芝=値,ダ=値",
                     help="場所別の想定の馬場状態（何回でも書ける。例 --baba-place 東京:芝=良,ダ=稍重 --baba-place 京都:芝=重,ダ=不。"
                          "片方だけ 東京:芝=良 でもよい）。その場所のその芝・ダは、--baba-turf / --baba-dirt より先に使う。"
-                         "値は 良 / 稍・重 / 不 / 自動（稍重・重・稍 は 稍・重、不良 は 不）。自動 = 全体の指定に従う。"
+                         "値は 良 / 稍 / 重 / 不 / 自動（稍重 は 稍、不良 は 不。前の形の 稍・重 も可）。自動 = 全体の指定に従う。"
                          "書かなかった場所は /ingest の画面で保存した値（無ければ全体の指定に従う）。"
                          "使った想定は entries_out/past_perf_baba.json に残り、build_db.py が同じ想定で基準値を引く")
     ap.add_argument("--raw-dir", default=None,
@@ -617,7 +619,9 @@ def main(argv=None) -> int:
             if computed:                               # 過去SP・ST を計算し直した: 使った想定を残す（build_db が読む）
                 now = {"baba_turf": PP.norm_baba_choice(baba_turf), "baba_dirt": PP.norm_baba_choice(baba_dirt),
                        "by_place": PP.norm_baba_by_place(baba_place)}       # 全体も場所別も同じ想定か
-                if used_before is None or used_before == now or set(PP.INDICATORS) <= set(targets):
+                # 比べるのは 過去SP・ST の値に効く形（3区分）: 稍 と 重 の違い（基準値の馬場区分だけに効く）では混ざらない
+                if (used_before is None or PP.baba_record3(used_before) == PP.baba_record3(now)
+                        or set(PP.INDICATORS) <= set(targets)):
                     PP.save_used_baba(out_dir, baba_turf, baba_dirt, baba_place)
                 else:                                  # 8指数の一部だけを、前と違う想定で計算し直した: 記録は前のまま
                     before = PP.baba_text(used_before["baba_turf"], used_before["baba_dirt"], used_before["by_place"])

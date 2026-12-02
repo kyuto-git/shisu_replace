@@ -256,18 +256,18 @@ def test_build_db_mining_only_rematches_only_those_indicators(mo, tmp_path, monk
         before_other = con.execute(f'SELECT rowid, * FROM "{XJOIN}" {others} ORDER BY rowid').fetchall()
         before_mining = _xjoin_rows(d["db"], "WHERE base IN ('タイムM', '対戦M')")
     seen: list[tuple] = []
-    real = build_db.iter_hit_rows
+    real = build_db.entry_candidates          # 照合の候補を作る関数（馬ごとに呼ばれる。bases = 照合する指数）
 
-    def spy(con, row, bases, *a, **k):
+    def spy(row, bases, *a, **k):
         seen.append(tuple(bases))
-        return real(con, row, bases, *a, **k)
-    monkeypatch.setattr(build_db, "iter_hit_rows", spy)
+        return real(row, bases, *a, **k)
+    monkeypatch.setattr(build_db, "entry_candidates", spy)
     capsys.readouterr()
     assert build_db.main(["--entries-only", "--mining-only", "--entries-dir", str(d["out"]), "--db-path", str(d["db"])]) == 0
     log = capsys.readouterr().out
     assert "タイムM・対戦M の行だけ作り直しました" in log and "mode=entries" in log
     assert seen and set(seen) == {("タイムM", "対戦M")}                    # 照合したのは2指数だけ
-    monkeypatch.setattr(build_db, "iter_hit_rows", real)
+    monkeypatch.setattr(build_db, "entry_candidates", real)
     assert build_db.main(["--entries-only", "--entries-dir", str(f["out"]), "--db-path", str(f["db"])]) == 0
     assert _xjoin_rows(d["db"]) == _xjoin_rows(f["db"]) and _xjoin_rows(d["db"])
     with sqlite3.connect(d["db"]) as con, sqlite3.connect(f["db"]) as con2:
@@ -297,18 +297,18 @@ def test_build_db_mining_only_rematches_everything_when_other_things_changed(mo,
         assert _calc(d, "--mining-only") == 0
         pd.testing.assert_frame_equal(read_csv_any(d["out"] / MERGED), read_csv_any(f["out"] / MERGED))
         seen: list[tuple] = []
-        real = build_db.iter_hit_rows
+        real = build_db.entry_candidates
 
-        def spy(con, row, bases, *a, _seen=seen, _real=real, **k):
+        def spy(row, bases, *a, _seen=seen, _real=real, **k):
             _seen.append(tuple(bases))
-            return _real(con, row, bases, *a, **k)
-        monkeypatch.setattr(build_db, "iter_hit_rows", spy)
+            return _real(row, bases, *a, **k)
+        monkeypatch.setattr(build_db, "entry_candidates", spy)
         capsys.readouterr()
         assert build_db.main(["--entries-only", "--mining-only", "--entries-dir", str(d["out"]), "--db-path", str(d["db"])]) == 0
         log = capsys.readouterr().out
         assert "全部の指数を照合し直します" in log and "行だけ作り直しました" not in log, name
         assert seen and all(set(b) == set(INDICATORS) for b in seen), name       # 全部の指数を照合した
-        monkeypatch.setattr(build_db, "iter_hit_rows", real)
+        monkeypatch.setattr(build_db, "entry_candidates", real)
         assert build_db.main(["--entries-only", "--entries-dir", str(f["out"]), "--db-path", str(f["db"])]) == 0
         assert _xjoin_rows(d["db"]) == _xjoin_rows(f["db"]) and _xjoin_rows(d["db"]), name
     # 乗り替わった馬の行は、ほかの指数でも新しい騎手になっている
@@ -381,15 +381,15 @@ def test_build_db_mining_only_after_interrupted_runs(mo, tmp_path, monkeypatch, 
     assert _calc(d, "--mining-only") == 0
     args = ["--entries-only", "--mining-only", "--entries-dir", str(d["out"]), "--db-path", str(d["db"])]
     before = _xjoin_rows(d["db"])
-    real, calls = build_db.iter_hit_rows, []
+    real, calls = build_db.entry_candidates, []
 
-    def dies(con, row, bases, *a, **k):
+    def dies(row, bases, *a, **k):
         calls.append(1)
         if len(calls) == 20:
             raise KeyboardInterrupt
-        return real(con, row, bases, *a, **k)
+        return real(row, bases, *a, **k)
     # 1回目: 乗り替わりを見つけて全部の照合を始め、20頭目で止まる
-    monkeypatch.setattr(build_db, "iter_hit_rows", dies)
+    monkeypatch.setattr(build_db, "entry_candidates", dies)
     with pytest.raises(KeyboardInterrupt):
         build_db.main(args)
     import gc
@@ -399,7 +399,7 @@ def test_build_db_mining_only_after_interrupted_runs(mo, tmp_path, monkeypatch, 
         assert build_db.load_xjoin_record(con, XJOIN) != build_db.xjoin_record(con, "entries_merged_hensachi")
         assert con.execute("SELECT 1 FROM sqlite_master WHERE name = ?", ("idx_" + XJOIN + "_race",)).fetchone()
     # 2回目（同じコマンド）: 出馬表のテーブルはもう新しいが、照合結果の記録が前の出馬表のものなので、全部の指数を照合し直す
-    monkeypatch.setattr(build_db, "iter_hit_rows", real)
+    monkeypatch.setattr(build_db, "entry_candidates", real)
     capsys.readouterr()
     assert build_db.main(args) == 0
     log = capsys.readouterr().out
@@ -548,81 +548,91 @@ def test_iter_hit_rows_equals_match_entry_row_and_cache_stays_bounded(mo):
     F.reset()
 
 
-def test_xjoin_is_streamed_in_batches_with_a_bounded_cache(mo, tmp_path, monkeypatch, capsys):
-    """build_db の xjoin: ヒット行を XJOIN_BATCH 行ごとに INSERT し（1頭ぶんをまとめて持たない）、キャッシュは照合1回ごとに
-    上限を見る。上限・まとまりを極端に小さくしても、結果は行の順まで同じ。出馬表を読んだあと・照合の前に gc.collect() を呼ぶ。"""
+def test_xjoin_is_matched_in_chunks_and_inserted_in_batches(mo, tmp_path, monkeypatch, capsys):
+    """build_db の xjoin: 候補をまとまり（XJOIN_CHUNK）ごとに一時テーブルへ入れて一括照合し、XJOIN_BATCH 行ごとに INSERT する
+    （1頭ぶん・全部をためない）。まとまりを極端に小さくしても、成績表の写しを作ってから照合しても（SHISU_XJOIN_EXTRACT=1）、
+    結果は行の順まで同じ。出馬表を読んだあと・照合の前に gc.collect() を呼ぶ。一時テーブルは残さない。"""
     import build_db
     from shisu import matching as M
     d = _work(mo, tmp_path / "a")
     f = _work(mo, tmp_path / "b")
+    e = _work(mo, tmp_path / "c")
     args = ["--entries-only", "--entries-dir"]
-    assert build_db.main([*args, str(f["out"]), "--db-path", str(f["db"])]) == 0          # 既定の大きさ
+    monkeypatch.delenv("SHISU_XJOIN_EXTRACT", raising=False)
+    monkeypatch.delenv("SHISU_XJOIN_CHUNK", raising=False)
+    assert build_db.main([*args, str(f["out"]), "--db-path", str(f["db"])]) == 0          # 既定の大きさ（1回の照合で済む）
     monkeypatch.setattr(build_db, "XJOIN_BATCH", 7)
-    monkeypatch.setattr(build_db, "XJOIN_CACHE_LIMIT", 3)
-    monkeypatch.setattr(build_db, "XJOIN_CACHE_ROWS", 5)
+    monkeypatch.setattr(build_db, "XJOIN_CHUNK", 40)
     events: list[str] = []
     sizes: list[int] = []
-    real_gc, real_iter, real_put = build_db.gc.collect, build_db.iter_hit_rows, M.HitCache.put
+    real_gc, real_cand, real_match = build_db.gc.collect, build_db.entry_candidates, build_db.match_chunk
     real_load = build_db.load_entries_tables
 
-    def put(self, key, hits):
-        real_put(self, key, hits)
-        sizes.append(len(self))
-        assert len(self) <= 3
-
-    def it(con, row, bases, table, families, cache):
+    def cand(row, bases, families):
         events.append("match")
-        assert isinstance(cache, M.HitCache) and (cache.max_keys, cache.max_rows) == (3, 5)
-        return real_iter(con, row, bases, table, families, cache)
+        return real_cand(row, bases, families)
+
+    def match(con, cands, *a, **k):
+        assert cands == sorted(set(cands))                               # 重複なし・並べ替え済みで渡す
+        sizes.append(len(cands))
+        return real_match(con, cands, *a, **k)
 
     monkeypatch.setattr(build_db.gc, "collect", lambda *a: (events.append("gc"), real_gc(*a))[1])
     monkeypatch.setattr(build_db, "load_entries_tables", lambda *a, **k: (events.append("load"), real_load(*a, **k))[1])
-    monkeypatch.setattr(build_db, "iter_hit_rows", it)
-    monkeypatch.setattr(M.HitCache, "put", put)
+    monkeypatch.setattr(build_db, "entry_candidates", cand)
+    monkeypatch.setattr(build_db, "match_chunk", match)
     assert build_db.main([*args, str(d["out"]), "--db-path", str(d["db"])]) == 0
     # 出馬表を読む → gc.collect() → 最初の照合、の順（読む前の gc では、正規化に使った DataFrame を手放せない）
     first = events.index("match")
-    last_load = max(i for i, e in enumerate(events[:first]) if e == "load")
-    assert "gc" in events[last_load + 1:first] and sizes and max(sizes) <= 3
+    last_load = max(i for i, x in enumerate(events[:first]) if x == "load")
+    assert "gc" in events[last_load + 1:first]
+    # まとまりは「重複の無い候補が XJOIN_CHUNK 件になったら照合する」（1頭の途中でも）: 何回にも分かれ、1回ぶんは上限まで
+    with sqlite3.connect(d["db"]) as c0:
+        cur = c0.execute("SELECT * FROM entries_merged_hensachi")
+        names = [x[0] for x in cur.description]
+        rows = [dict(zip(names, r)) for r in cur.fetchall()]
+        from shisu import families as F
+        F.set_active(F.load_from_db(c0), "db")
+        bases = M.match_bases(names, F.active_names())
+        per_horse = [len(set(real_cand(r, bases, F.active_names()))) for r in rows]
+    assert len(sizes) > len(rows) and max(sizes) == 40 < max(per_horse) and sizes.count(40) >= len(sizes) - 1
     q = f'SELECT * FROM "{XJOIN}" ORDER BY rowid'
     with sqlite3.connect(d["db"]) as c1, sqlite3.connect(f["db"]) as c2:
         a, b = c1.execute(q).fetchall(), c2.execute(q).fetchall()
         assert a == b and len(a) > 1000                                    # 行の順まで同じ
-        assert c1.execute("SELECT 1 FROM sqlite_master WHERE name = ?", ("idx_" + XJOIN + "_race",)).fetchone()
-    # insert_hits が1回に INSERT する行数は XJOIN_BATCH まで（偽の接続で数える）
-    monkeypatch.setattr(M.HitCache, "put", real_put)
-    monkeypatch.setattr(build_db, "iter_hit_rows", real_iter)
+        for suffix in ("_race", "_cat", "_wedge"):
+            assert c1.execute("SELECT 1 FROM sqlite_master WHERE name = ?", ("idx_" + XJOIN + suffix,)).fetchone(), suffix
+        assert [r[1] for r in c1.execute(f'PRAGMA table_info("{XJOIN}")')] == list(M.XJOIN_COLUMNS)
+    # 成績表の写し（temp.xj_ext）を作ってから照合しても同じ（大きい成績表のときの経路。ここでは環境変数で強制する）
+    monkeypatch.setenv("SHISU_XJOIN_EXTRACT", "1")
+    capsys.readouterr()
+    assert build_db.main([*args, str(e["out"]), "--db-path", str(e["db"])]) == 0
+    assert "成績表の行" in capsys.readouterr().out
+    with sqlite3.connect(e["db"]) as c3:
+        assert c3.execute(q).fetchall() == b
+    monkeypatch.delenv("SHISU_XJOIN_EXTRACT")
+    # insert_hits が1回に INSERT する行数は XJOIN_BATCH まで（偽の接続で数える）。一時テーブルは残さない
+    monkeypatch.setattr(build_db, "entry_candidates", real_cand)
+    monkeypatch.setattr(build_db, "match_chunk", real_match)
     con = sqlite3.connect(d["db"])
-    cur = con.execute("SELECT * FROM entries_merged_hensachi")
-    names = [x[0] for x in cur.description]
-    rows = [dict(zip(names, r)) for r in cur.fetchall()]
     batches: list[int] = []
-    flow = {"yielded": 0, "inserted": 0, "pending": 0}
 
     class Counting:
-        def execute(self, *a):
-            return con.execute(*a)
+        def execute(self, *x):
+            return con.execute(*x)
 
         def executemany(self, sql, batch):
-            batches.append(len(batch))
-            flow["inserted"] += len(batch)
-            assert sql.startswith("INSERT INTO")
+            if sql.startswith(f'INSERT INTO "{XJOIN}"'):
+                batch = list(batch)
+                assert all(len(t) == len(M.XJOIN_COLUMNS) for t in batch)
+                batches.append(len(batch))
+                return None
+            return con.executemany(sql, batch)
 
-    def counted(*a, **k):
-        # 受け取ったのにまだ INSERT していない行は、いつも XJOIN_BATCH 行まで（1頭ぶん・全部をためてから切り分けて入れても通らない）
-        for t in real_iter(*a, **k):
-            flow["yielded"] += 1
-            flow["pending"] = max(flow["pending"], flow["yielded"] - flow["inserted"])
-            assert flow["yielded"] - flow["inserted"] <= 7
-            yield t
-
-    monkeypatch.setattr(build_db, "iter_hit_rows", counted)
-    from shisu import families as F
-    F.set_active(F.load_from_db(con), "db")
     n = build_db.insert_hits(Counting(), XJOIN, rows, M.indicator_bases(names), "entries_merged_hensachi", F.active_names())
     assert n == sum(batches) == len(a) and max(batches) == 7 and batches.count(7) == len(a) // 7
-    assert flow["yielded"] == flow["inserted"] == len(a) and flow["pending"] == 7
     assert build_db.insert_hits(Counting(), XJOIN, rows, [], "entries_merged_hensachi", F.active_names()) == 0   # 指数なし
+    assert not con.execute("SELECT name FROM sqlite_temp_master WHERE name LIKE 'xj_%'").fetchall()
     con.close()
     F.reset()
 

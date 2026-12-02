@@ -1,0 +1,1413 @@
+"""馬場バイアス調査（shisu/bias.py・shisu/bias_web.py。/bias・/bias.md）。
+
+合成データ（基本CSV・race_marks/ の印と気象・ext_indices/・騎手マトリクス）を一時フォルダに作って確かめる:
+気象の読み方、検索の境目、条件緩和候補、重み、O/E（別に書いた素朴な計算と突き合わせ）、外部指数の順位（過去側の関数と同じ）、
+キャッシュ、画面。"""
+import gzip
+import html
+import itertools
+import json
+import random
+import re
+import sys
+import zipfile
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from shisu import bias, ext_indices, race_marks  # noqa: E402
+from shisu import baselines  # noqa: E402
+
+PLACE_CODE = {"東京": "05", "京都": "08", "新潟": "04"}
+JOCKEYS = ["ルメール", "川田将雅", "武豊", "戸崎圭太", "横山武史", "坂井瑠星", "無名太郎", "Ｍ．デム"]
+SIRES = ["サンデー系", "キングマンボ系", "ノーザンダンサー系", "<script>alert(1)</script>系"]
+BMS = ["ロベルト系", "ミスプロ系", "その他"]
+BASE_HEAD = ["日付S", "開催", "馬名", "場所", "Ｒ", "クラス名", "騎手", "頭数", "枠番", "馬番", "着順", "距離", "馬場状態", "4角",
+             "コース区分", "父タイプ名", "母父タイプ名", "レースID(新)", "トラックコード(JV)", "指数", "指数順位", "単勝オッズ"]
+MATRIX_TEXT = ("照合キー（TARGET 4文字）,騎手名,象限,縦軸3値（⑫）\n"
+               "ルメール,Ｃ．ルメール,技術,高\n川田将雅,川田将雅,支配,高\n武豊,武豊,技術,中\n戸崎圭太,戸崎圭太,悠々自適,中\n"
+               "横山武史,横山武史,脳筋,低\n,坂井瑠星,支配,<i>低</i>\nM.デム,Ｍ．デムーロ,脳筋,中\n")
+MATRIX = {"ルメール": ("技術", "高"), "川田将雅": ("支配", "高"), "武豊": ("技術", "中"), "戸崎圭太": ("悠々自適", "中"),
+          "横山武史": ("脳筋", "低"), "坂井瑠星": ("支配", "<i>低</i>"), "Ｍ．デム": ("脳筋", "中")}
+
+
+# ---------------------------------------------------------------------------
+# 合成データ
+# ---------------------------------------------------------------------------
+def race(date, place="東京", kai=1, day=1, R=1, surface="芝", dist=1600, cls="1勝クラス", going="良", heads=12, fence="A",
+         wind=None, wcode="08", temp=None, precip=None, cushion=None, moist_t=None, moist_d=None, track="11", kaisai=None,
+         horses=None, seed=None):
+    """1レースの定義。horses を省くと seed（無ければ レースID）から作る。"""
+    rid16 = f"{date}{PLACE_CODE[place]}{kai:02d}{day:02d}{R:02d}"
+    r = dict(date=date, place=place, kai=kai, day=day, R=R, surface=surface, dist=dist, cls=cls, going=going, heads=heads,
+             fence=fence, wind=wind, wcode=wcode, temp=temp, precip=precip, cushion=cushion, moist_t=moist_t, moist_d=moist_d,
+             track=track, kaisai=kaisai if kaisai is not None else f"{kai}{place[0]}{day}", rid16=rid16)
+    r["horses"] = horses if horses is not None else make_horses(r, random.Random(seed if seed is not None else int(rid16[2:])))
+    return r
+
+
+def make_horses(r, rng, cancel=0.04, dnf=0.02, no_c4=0.05):
+    n = r["heads"]
+    out = []
+    for uma in range(1, n + 1):
+        x = rng.random()
+        state = "消" if x < cancel / 2 else "外" if x < cancel else "止" if x < cancel + dnf else "run"
+        out.append({"uma": uma, "state": state, "jockey": rng.choice(JOCKEYS), "sire": rng.choice(SIRES), "bms": rng.choice(BMS)})
+    runners = [h for h in out if h["state"] == "run"]
+    for pos, h in enumerate(rng.sample(runners, len(runners)), 1):
+        h["finish"] = str(pos)
+    started = [h for h in out if h["state"] in ("run", "止")]
+    for pos, h in enumerate(rng.sample(started, len(started)), 1):
+        h["c4"] = "" if rng.random() < no_c4 else str(pos)
+    for h in out:
+        if h["state"] != "run":
+            h["finish"] = h["state"]
+        h.setdefault("c4", "")
+        h["waku"] = min(8, (h["uma"] - 1) * 8 // n + 1)
+    return out
+
+
+def horse(uma, finish, c4="", waku=None, jockey="無名太郎", sire="サンデー系", bms="その他"):
+    return {"uma": uma, "finish": str(finish), "c4": str(c4), "waku": waku if waku is not None else min(8, uma),
+            "jockey": jockey, "sire": sire, "bms": bms,
+            "state": "run" if str(finish).isdigit() else str(finish)}
+
+
+class World:
+    def __init__(self, root, races):
+        self.root = Path(root)
+        self.races = races
+        self.by_id = {r["rid16"]: r for r in races}
+
+    @property
+    def paths(self):
+        return dict(csv_dir=self.root / "csv_files", marks_dir=self.root / "race_marks", ext_dir=self.root / "ext_indices",
+                    matrix_path=self.root / "matrix.csv", master_dir=self.root / "master_csv")
+
+    def load(self, **kw):
+        return bias.load(**self.paths, **kw)
+
+    def started(self, r):
+        return [h for h in r["horses"] if h["state"] not in ("消", "外")]
+
+
+def base_rows(races, fence_col=True, c4_name="4角"):
+    head = [c for c in BASE_HEAD if fence_col or c != "コース区分"]
+    head = [c4_name if c == "4角" else c for c in head]
+    rows = []
+    for r in races:
+        for h in r["horses"]:
+            rec = {"日付S": r["date"], "開催": r["kaisai"], "馬名": f"馬{r['rid16'][-6:]}{h['uma']:02d}", "場所": r["place"],
+                   "Ｒ": str(r["R"]), "クラス名": r["cls"], "騎手": h["jockey"], "頭数": str(r["heads"]), "枠番": str(h["waku"]),
+                   "馬番": str(h["uma"]), "着順": h["finish"], "距離": f"{r['surface']}{r['dist']}", "馬場状態": r["going"],
+                   c4_name: h["c4"], "コース区分": r["fence"] if r["surface"] == "芝" else "", "父タイプ名": h["sire"],
+                   "母父タイプ名": h["bms"], "レースID(新)": f"{r['rid16']}{h['uma']:02d}", "トラックコード(JV)": r["track"],
+                   "指数": str(50 + h["uma"]), "指数順位": str(h["uma"]), "単勝オッズ": "5.0"}
+            rows.append([rec[c] for c in head])
+    return head, rows
+
+
+def write_csv(path, head, rows, encoding="cp932"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [",".join(head)] if head else []
+    lines += [",".join(f'"{c}"' if "," in str(c) else str(c) for c in row) for row in rows]
+    path.write_bytes(("\r\n".join(lines) + "\r\n").encode(encoding))
+
+
+def mark_line(r, value):
+    rx = race_marks.rx_of(r["rid16"])
+    return [f"{r['date'][:4]}年{r['kai']}回{r['place']}{r['day']}日目{r['R']:02d}R", rx, value]
+
+
+def write_world(root, races, fence_col=True, c4_name="4角", matrix=True, base_name="全場_タイムM.csv"):
+    root = Path(root)
+    head, rows = base_rows(races, fence_col, c4_name)
+    write_csv(root / "csv_files" / base_name, head, rows)
+    marks = {"cushion.csv": [], "moistureG.csv": [], "avg_wind_speed.csv": [], "temperature.csv": [], "precipitation.csv": []}
+    for r in races:
+        if r["cushion"] is not None:
+            marks["cushion.csv"].append(mark_line(r, f"00 {r['cushion']:.1f}"))
+        if r["moist_t"] is not None or r["moist_d"] is not None:
+            marks["moistureG.csv"].append(mark_line(r, "00----" if r["moist_t"] is None else f"00{r['moist_t']:.1f}"))
+            marks["moistureG.csv"].append(mark_line(r, "0D----" if r["moist_d"] is None else f"0D {r['moist_d']:.1f}"))
+        if r["wind"] is not None:
+            marks["avg_wind_speed.csv"].append(mark_line(r, f"{r['wcode']} {r['wind']:.1f}"))
+        if r["temp"] is not None:
+            marks["temperature.csv"].append(mark_line(r, f"08{r['temp']:.1f}"))
+        if r["precip"] is not None:
+            marks["precipitation.csv"].append(mark_line(r, f"00 {r['precip']:.1f}"))
+    for name, lines in marks.items():
+        if lines:
+            write_csv(root / "race_marks" / name, None, lines)
+    if matrix:
+        (root / "matrix.csv").write_text(MATRIX_TEXT, encoding="utf-8-sig")
+    return World(root, races)
+
+
+def day_of(tmp_path, specs, **kw):
+    """1日1レースの小さな世界（境目の確認用）。specs = race() の引数の dict のリスト。日付は 2026-03-01 から1日ずつ。
+    レース印は「年・場所・回・日・R」で引くので、R を1つずつ変えて別のレースにする。"""
+    races = []
+    for i, s in enumerate(specs):
+        s = dict(s)
+        s.setdefault("date", f"202603{i + 1:02d}")
+        s.setdefault("day", 1)
+        s.setdefault("R", i + 1)
+        races.append(race(**s))
+    return write_world(tmp_path, races, **kw)
+
+
+def matched_days(data, q, **kw):
+    return sorted(d.date for d in bias.search(data, q, **kw).exact_days)
+
+
+Q = dict(place="東京", surface="芝", goings=("良",))
+
+
+def big_world(root, seed=7, days=10, fence_col=True, matrix=True):
+    """2場 × days 日 × 8R。気象・印・馬は乱数（一部のレースは値なし）。"""
+    rng = random.Random(seed)
+    races = []
+    classes = ["新馬", "未勝利", "1勝クラス", "500万下", "2勝クラス", "3勝クラス", "オープン", "Ｇ３", "Ｇ１", "OP(L)"]
+    for place in ("東京", "京都"):
+        for d in range(days):
+            date = f"2026{4 + d // 8:02d}{1 + d % 8 * 3:02d}"
+            kai, day = 1 + d // 6, 1 + d % 6
+            going_t, going_d = rng.choice(["良", "良", "稍", "重", "不"]), rng.choice(["良", "稍重", "重", "不良"])
+            cushion = rng.choice([None, 8.6, 9.0, 9.4, 9.5, 10.0, 10.4])
+            mt, md = rng.choice([None, 8.0, 10.5, 12.0, 14.5, 16.0]), rng.choice([None, 2.0, 4.0, 6.0, 9.0, 12.0])
+            precip = rng.choice([None, 0.0, 1.0, 1.5, 5.5, 6.0, 12.0, 25.0, 40.0])
+            t0, w0 = rng.uniform(2, 25), rng.uniform(0, 6)
+            for R in range(1, 9):
+                surface = "芝" if (R + d) % 2 else "ダ"
+                races.append(race(
+                    date, place, kai, day, R, surface, rng.choice([1200, 1400, 1600, 1800, 2000, 2400, 2500]),
+                    rng.choice(classes), going_t if surface == "芝" else going_d, rng.choice([5, 7, 8, 9, 10, 12, 14, 15, 16, 18]),
+                    rng.choice("ABC"), None if rng.random() < 0.1 else round(max(0.0, w0 + rng.uniform(-1, 1)), 1),
+                    rng.choice(["05", "0e", "03", "00", "08", "0A"]), None if rng.random() < 0.1 else round(t0 + R * 0.4, 1),
+                    precip, cushion, mt, md, seed=rng.randrange(10 ** 9)))
+    # 障害のレース（入れない）
+    races.append(race("20260401", "東京", 1, 1, 9, "障", 3000, "障害オープン", "良", 10, track="52", seed=1))
+    return write_world(root, races, fence_col=fence_col, matrix=matrix)
+
+
+def write_ext(world, covered=lambda r: True):
+    """外部指数: 先行・瞬発（形式B: 旧ID, 値, 順位）と 安井_スピード・安井_体力（形式A: レースID(新), 値）。
+    戻り値: {指数: {レースID(新)18桁: 順位}}（出走した馬の、正しい順位）。"""
+    rng = random.Random(99)
+    truth = {k: {} for k in ("先行", "瞬発", "安井_スピード", "安井_体力")}
+    files = {k: [] for k in truth}
+    for r in world.races:
+        if r["surface"] == "障" or not covered(r):
+            continue
+        hs = r["horses"]
+        ran = world.started(r)
+        for ind in ("先行", "瞬発"):
+            if ind == "瞬発" and r["R"] % 3 == 0:                # 瞬発は一部のレースにデータなし
+                continue
+            vals = rng.sample(range(20, 99), len(hs))
+            order = sorted(vals, reverse=True)
+            for h, v in zip(hs, vals):
+                rid = f"{r['rid16']}{h['uma']:02d}"
+                files[ind].append([ext_indices.old_id_from_new(rid), str(v), str(order.index(v) + 1)])
+                if h in ran:
+                    truth[ind][rid] = order.index(v) + 1
+        vals = rng.sample(range(10, 90), len(hs))
+        order = sorted((v for h, v in zip(hs, vals) if h in ran), reverse=True)
+        for h, v in zip(hs, vals):
+            rid = f"{r['rid16']}{h['uma']:02d}"
+            files["安井_スピード"].append([rid, str(v)])
+            if h in ran:
+                truth["安井_スピード"][rid] = order.index(v) + 1
+        vals = [rng.randint(1, 5) for _ in hs]
+        order = sorted((v for h, v in zip(hs, vals) if h in ran), reverse=True)
+        for h, v in zip(hs, vals):
+            rid = f"{r['rid16']}{h['uma']:02d}"
+            files["安井_体力"].append([rid, str(v)])
+            if h in ran and len(set(order)) > 1:                    # 全頭同値のレースは順位なし
+                truth["安井_体力"][rid] = order.index(v) + 1
+    ext = world.root / "ext_indices"
+    write_csv(ext / "StridePlus" / "senko_2026.csv", None, files["先行"])
+    write_csv(ext / "StridePlus" / "shunpatsu_2026.csv", None, files["瞬発"])
+    write_csv(ext / "yasui" / "yasui_speed" / "20260401_yasui_speed.csv", ["レースID(新)", "ワーク1"], files["安井_スピード"])
+    write_csv(ext / "yasui" / "yasui_tairyoku" / "20260401_yasui_tairyoku.csv", ["レースID(新)", "ワーク1"], files["安井_体力"])
+    return truth
+
+
+# ---------------------------------------------------------------------------
+# 別に書いた素朴な計算（1頭ずつのループ）
+# ---------------------------------------------------------------------------
+N_GOING = {"良": "良", "稍": "稍", "稍重": "稍", "重": "重", "不": "不", "不良": "不"}
+N_TIER = {"新馬": "", "未勝利": "下級", "1勝クラス": "下級", "500万下": "下級", "2勝クラス": "上級", "3勝クラス": "上級",
+          "オープン": "上級", "Ｇ３": "上級", "Ｇ１": "上級", "OP(L)": "上級", "障害オープン": ""}
+N_FRONT = {6: 2, 7: 2, 8: 2, 9: 3, 10: 4, 11: 4, 12: 4, 13: 4, 14: 4, 15: 5, 16: 5, 17: 5, 18: 5}
+N_EDGES = {"芝": [(1400, "短距離"), (1800, "マイル"), (2400, "中距離")], "ダ": [(1300, "短距離"), (1600, "マイル"), (2000, "中距離")]}
+N_WIND = {"05": "向風", "0E": "向風", "03": "追風", "00": "追風", "08": "横風等"}
+
+
+def n_band(r):
+    return next((name for hi, name in N_EDGES[r["surface"]] if r["dist"] <= hi), "長距離")
+
+
+def n_scope(r, q):
+    if r["surface"] == "障" or r["place"] != q.place or r["surface"] != q.surface:
+        return False
+    if q.band and n_band(r) != q.band:
+        return False
+    if q.tier:
+        return N_TIER[r["cls"]] == q.tier
+    return q.shinba or r["cls"] != "新馬"
+
+
+def n_precip_bin(v):
+    return 0 if v <= 1.0 else 1 if v <= 5.5 else 2 if v <= 10.0 else 3 if v <= 20.0 else 4 if v <= 30.0 else 5
+
+
+def n_match(r, q, has_fence=True):
+    e = 1e-9
+    if N_GOING[r["going"]] not in q.goings:
+        return False
+    turf = r["surface"] == "芝"
+    if q.fences and turf and has_fence and r["fence"] not in q.fences:
+        return False
+    if q.day is not None and abs(r["day"] - q.day) > q.day_tol:
+        return False
+    if q.cushion is not None and turf and (r["cushion"] is None or abs(r["cushion"] - q.cushion) > q.cushion_tol + e):
+        return False
+    if q.moist is not None:
+        m = r["moist_t"] if turf else r["moist_d"]
+        tol = q.moist_tol if q.moist_tol is not None else (2.5 if turf else 2.0)
+        if m is None or abs(m - q.moist) > tol + e:
+            return False
+    if q.precip and (r["precip"] is None or n_precip_bin(r["precip"]) not in q.precip):
+        return False
+    if q.temp_lo is not None or q.temp_hi is not None:
+        lo = q.temp_lo if q.temp_lo is not None else q.temp_hi
+        hi = q.temp_hi if q.temp_hi is not None else q.temp_lo
+        if r["temp"] is None or not (min(lo, hi) - 1.0 - e <= r["temp"] <= max(lo, hi) + 1.0 + e):
+            return False
+    calm = False
+    if q.wind_lo is not None or q.wind_hi is not None:
+        lo = q.wind_lo if q.wind_lo is not None else q.wind_hi
+        hi = q.wind_hi if q.wind_hi is not None else q.wind_lo
+        lo, hi = min(lo, hi), max(lo, hi)
+        if r["wind"] is None:
+            return False
+        calm = hi <= 2.5
+        if calm:
+            if r["wind"] > 2.5 + e:
+                return False
+        elif not (max(0.0, lo - 0.5) - e <= r["wind"] <= hi + 0.5 + e):
+            return False
+    if q.wind_dirs and not calm:
+        if r["wind"] is None or N_WIND.get(r["wcode"].upper(), "") not in q.wind_dirs:
+            return False
+    return True
+
+
+def truth_horses(world, ranks=None):
+    """出走した馬（取消・除外・障害を除く）の、素朴な計算に使う値。"""
+    out = []
+    for r in world.races:
+        if r["surface"] == "障":
+            continue
+        st = world.started(r)
+        for h in st:
+            rid = f"{r['rid16']}{h['uma']:02d}"
+            quad, vert = MATRIX.get(h["jockey"], ("", ""))
+            out.append({"race": r, "rid": rid, "n": len(st), "p3": h["finish"].isdigit() and int(h["finish"]) <= 3,
+                        "c4": int(h["c4"]) if h["c4"] not in ("", "0") else None, "waku": h["waku"], "quad": quad, "vert": vert,
+                        "sire": h["sire"], "bms": h["bms"], "tier": N_TIER[r["cls"]],
+                        "ranks": {k: v.get(rid) for k, v in (ranks or {}).items()}})
+    return out
+
+
+def t_pos2(t):
+    if t["c4"] is None or t["n"] not in N_FRONT:
+        return None
+    return "前" if t["c4"] <= N_FRONT[t["n"]] else "後"
+
+
+def t_pos3(t):
+    p = t_pos2(t)
+    if p != "後":
+        return p
+    return "後" if t["c4"] > t["n"] - t["n"] // 3 else "中"
+
+
+def t_waku(t):
+    if t["n"] < 12:
+        return None
+    return "内" if t["waku"] <= 3 else "中" if t["waku"] <= 6 else "外"
+
+
+def t_top(t, ind):
+    return t["ranks"].get(ind) is not None and t["ranks"][ind] <= 3
+
+
+def n_oe(horses, weights, pred):
+    """(対象頭数, O, E, 重みなしの E)。"""
+    cnt, o, e, e_raw = 0, 0.0, 0.0, 0.0
+    for t in horses:
+        if pred(t):
+            w = weights[t["race"]["date"]]
+            cnt += 1
+            o += w * (1 if t["p3"] else 0)
+            e += w * min(3, t["n"]) / t["n"]
+            e_raw += min(3, t["n"]) / t["n"]
+    return cnt, o, e, e_raw
+
+
+def same(row, expected):
+    cnt, o, e, _raw = expected
+    assert row["n"] == cnt, (row, expected)
+    assert row["o"] == pytest.approx(o) and row["e"] == pytest.approx(e), (row, expected)
+    if e > 0:
+        assert row["oe"] == pytest.approx(o / e), row
+    else:
+        assert row["oe"] is None, row
+
+
+# ---------------------------------------------------------------------------
+# 気象の印
+# ---------------------------------------------------------------------------
+def test_wind_direction_comes_from_the_color_code_and_values_are_parsed():
+    pv = bias.parse_weather_value
+    assert pv("wind", "05 3.2") == (3.2, "向風") and pv("wind", "0E 3.2") == (3.2, "向風")
+    assert pv("wind", "03 1.0") == (1.0, "追風") and pv("wind", "00 0.0") == (0.0, "追風")
+    assert pv("wind", "08 2.5") == (2.5, "横風等")
+    assert pv("wind", "0e4.1") == (4.1, "向風")                                   # 小文字・空白なし
+    assert pv("wind", "0A 4.1") == (4.1, "") and pv("wind", "FF 4.1") == (4.1, "")   # 知らないコードは風向き不明
+    assert pv("wind", "05 ----") == (None, "向風") and pv("wind", "05 － ") == (None, "向風") and pv("wind", "") == (None, "")
+    assert pv("wind", "05 -1.0")[0] is None                                       # 風速の負の値は値なし
+    assert pv("wind", "05 ３．２")[0] == 3.2                                        # 全角
+    # 気温: カラーコードの直後に空白なし・負の値・カラーコードなしの負の値
+    assert pv("temp", "0810.0") == (10.0, "") and pv("temp", "08-0.7") == (-0.7, "") and pv("temp", "-0.7") == (-0.7, "")
+    assert pv("temp", "08 25.3")[0] == 25.3 and pv("temp", "25.3")[0] == 25.3     # 小数点の前の2桁はカラーコードにしない
+    assert pv("temp", "0D 0.0")[0] == 0.0 and pv("temp", "08----")[0] is None and pv("temp", "08")[0] is None
+    assert pv("temp", "08 abc")[0] is None and pv("temp", None)[0] is None
+    # 降水量
+    assert pv("precip", "00 0.0") == (0.0, "") and pv("precip", "0312.5")[0] == 12.5 and pv("precip", "05 105.5")[0] == 105.5
+    assert pv("precip", "00 ----")[0] is None and pv("precip", "00 -3")[0] is None
+    assert bias.split_color("0810.0") == ("08", "10.0") and bias.split_color("25.3") == ("", "25.3")
+    assert bias.split_color("0e 1") == ("0E", " 1") and bias.split_color("-0.7") == ("", "-0.7")
+    # 名前（大文字小文字は問わない）
+    k = bias.weather_kind_of
+    assert k("avg_wind_speed_2026.csv") == "wind" and k("AVG_WIND_SPEED.CSV") == "wind" and k("Temperature01.csv") == "temp"
+    assert k("precipitation24h.csv") == "precip" and k("wind.csv") is None and k("temperature.txt") is None
+    assert k("cushion.csv") is None and race_marks.kind_of("avg_wind_speed.csv") is None      # 既存の5種とは別
+
+
+def test_weather_files_in_subfolders_and_zips_and_later_files_win(tmp_path):
+    root = tmp_path / "race_marks"
+    (root / "2025").mkdir(parents=True)
+    rx1, rx2, rx3 = "RX05261101", "RX05261102", "RX05261103"
+    (root / "2025" / "temperature_a.csv").write_text(
+        f'"開催名","レースID","値"\n"2026年1回東京1日目01R",{rx1},"0810.0"\n"x",{rx2},"0811.0"\n"x",BADID0001,"0812.0"\n',
+        encoding="cp932")
+    (root / "temperature_b.csv").write_bytes(
+        f'"x",{rx1},"08-0.7"\n"x",{rx2},"08----"\n"x","{rx3.lower()}","08 5.5"\n'.encode("utf-8-sig"))
+    with zipfile.ZipFile(root / "weather.zip", "w") as z:
+        z.writestr("in/AVG_WIND_SPEED_1.csv", f'"x",{rx1},"05 3.0"\n"x",{rx2},"03 1.0"\n')
+        z.writestr("in/avg_wind_speed_2.csv", f'"x",{rx1},"0A 4.0"\n"x",{rx2},"08 ----"\n')
+        z.writestr("__MACOSX/precipitation.csv", f'"x",{rx1},"00 99.0"\n')
+        z.writestr("precipitation.csv", f'"x",{rx1},"00 12.5"\n')
+        z.writestr("readme.txt", "x")
+    (root / "broken.zip").write_bytes(b"not a zip")
+    (root / ".hidden").mkdir()
+    (root / ".hidden" / "temperature.csv").write_text(f'"x",{rx1},"0899.0"\n', encoding="utf-8")
+    logs = []
+    files = bias.find_weather_files(root, logs.append)
+    assert [(f.kind, f.label) for f in files] == [
+        ("temp", "temperature_a.csv"), ("temp", "temperature_b.csv"), ("wind", "weather.zip:in/AVG_WIND_SPEED_1.csv"),
+        ("wind", "weather.zip:in/avg_wind_speed_2.csv"), ("precip", "weather.zip:precipitation.csv")]
+    assert any("broken.zip" in m for m in logs)
+    logs.clear()
+    w = bias.load_weather(root, logs.append)
+    # 後のファイル（相対パスの名前順）が勝つ。値なしでは上書きしない。風向きは値と一緒に入れ替わる
+    assert w[rx1] == {"temp": -0.7, "wind": 4.0, "wind_dir": "", "precip": 12.5}
+    assert w[rx2] == {"temp": 11.0, "wind": 1.0, "wind_dir": "追風"}
+    assert w[rx3] == {"temp": 5.5}
+    assert any("読めない行 1 件" in m and "temperature_a.csv" in m for m in logs)          # 見出しは数えない
+    assert bias.load_weather(tmp_path / "none") == {} and bias.find_weather_files(tmp_path / "none") == []
+
+
+def test_small_helpers_agree_with_the_existing_rules():
+    for cls in ("新馬", "未勝利", "1勝クラス", "500万下", "500万", "2勝クラス", "1000万下", "3勝クラス", "1600万下", "オープン", "OP",
+                "OP(L)", "L", "ｵｰﾌﾟﾝ", "Ｇ１", "GI", "G2", "ＧⅢ", "GII", "重賞", "障害オープン", "J・G1", "", "なにか", "11勝"):
+        tok = baselines.class_token(cls)
+        assert bias.class_kind(cls) == {"OP": "オープン"}.get(tok, tok), cls
+    assert [bias.class_tier(k) for k in bias.CLASS_KINDS] == ["", "下級", "下級", "上級", "上級", "上級", "上級", "上級"]
+    for sd in ("芝", "ダ", "障", ""):
+        for d in (0, 1000, 1300, 1301, 1400, 1401, 1600, 1601, 1800, 1801, 2000, 2001, 2400, 2401, 3600, "x", None):
+            want = baselines.dist_band(sd, d)
+            assert bias.dist_band(sd, d) == (want[1:] if want else ""), (sd, d)
+    assert [bias.front_limit(n) for n in range(4, 21)] == [None, None, 2, 2, 2, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, None, None]
+    assert [bias.precip_bin(v) for v in (0, 1.0, 1.01, 1.5, 5.5, 5.6, 10.0, 10.5, 20.0, 20.5, 30.0, 30.5, 99)] == \
+        [0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+    assert bias.precip_bin(None) is None and bias.precip_bin("x") is None and bias.precip_bin(float("nan")) is None
+    assert bias.measure("9.5") == 9.5 and bias.measure("0") is None and bias.measure("-1") is None and bias.measure("") is None
+    assert [bias.verdict(v) for v in (1.15, 1.1499, 0.85, 0.8501, 1.0, 0.0, None)] == \
+        ["有利", "平常", "不利", "平常", "平常", "不利", "母数不足"]
+
+
+# ---------------------------------------------------------------------------
+# 検索の境目
+# ---------------------------------------------------------------------------
+def test_temperature_range_is_widened_by_one_degree(tmp_path):
+    w = day_of(tmp_path, [dict(temp=t) for t in (8.9, 9.0, 10.5, 13.0, 13.1, None, -0.7)])
+    d = w.load()
+    days = lambda **kw: [x[-1] for x in matched_days(d, bias.Query(**Q, **kw))]          # noqa: E731
+    assert days() == list("1234567")
+    assert days(temp_lo=10, temp_hi=12) == ["2", "3", "4"]                 # [9.0, 13.0]。境目ちょうどは入る・値なしは不一致
+    assert days(temp_lo=12, temp_hi=10) == ["2", "3", "4"]                 # 逆でも同じ
+    assert days(temp_lo=10) == ["2", "3"] and days(temp_hi=12) == ["4"]    # 片方だけ = その値 ±1
+    assert days(temp_lo=-1.7, temp_hi=-1.7) == ["7"] and days(temp_hi=0.4) == []
+    assert bias.Query(temp_lo=3).temp_range == (3, 3) and bias.Query().temp_range is None
+
+
+def test_wind_range_floor_calm_rule_and_direction(tmp_path):
+    winds = [(0.0, "05"), (0.4, "03"), (0.5, "08"), (2.5, "0E"), (2.6, "05"), (3.0, "03"), (3.6, "05"), (None, "05"), (3.0, "0A")]
+    w = day_of(tmp_path, [dict(wind=v, wcode=c) for v, c in winds])
+    d = w.load()
+
+    def days(**kw):
+        res = bias.search(d, bias.Query(**Q, **kw))
+        return "".join(x.date[-1] for x in sorted(res.exact_days, key=lambda x: x.date)), res.notes
+    assert days(wind_lo=1.0, wind_hi=3.0)[0] == "34569"                    # [0.5, 3.5]
+    assert days(wind_lo=0.2, wind_hi=3.0)[0] == "1234569"                  # 下限は 0 で止まる
+    assert days(wind_lo=3.0)[0] == "4569" and days(wind_hi=2.6)[0] == "4569"       # 片方だけ = 最低・最高の両方（2.6 は通常の幅）
+    # 特則: 最高が 2.5 以下 → 風速 2.5 以下のレース全部（最低は見ない・風向きも見ない）
+    assert days(wind_lo=1.0, wind_hi=2.5)[0] == "1234" and days(wind_hi=2.5)[0] == "1234" and days(wind_hi=0.1)[0] == "1234"
+    got, notes = days(wind_lo=2.0, wind_hi=2.5, wind_dirs=("向風",))
+    assert got == "1234" and any("風向きの条件は無視" in n for n in notes)
+    assert bias.Query(wind_hi=2.5).calm and not bias.Query(wind_hi=2.6).calm and not bias.Query().calm
+    # 通常: 風向き（カラーコード 05・0E = 向風／03・00 = 追風／08 = 横風等。知らないコードは不明 = 不一致）
+    got, notes = days(wind_lo=1.0, wind_hi=3.5, wind_dirs=("向風",))
+    assert got == "457" and notes == []
+    assert days(wind_lo=0.5, wind_hi=3.5, wind_dirs=("追風", "横風等"))[0] == "236"
+    assert days(wind_dirs=("向風",))[0] == "1457" and days(wind_dirs=("追風",))[0] == "26"       # 風向きだけの指定
+    assert d.races.sort_values("date")["wind_dir"].tolist() == ["向風", "追風", "横風等", "向風", "向風", "追風", "向風", "", ""]
+
+
+def test_precipitation_bins(tmp_path):
+    vals = [0.0, 1.0, 1.1, 5.5, 5.6, 10.0, 10.1, 20.0, 20.1, 30.0, 30.1, None]
+    w = day_of(tmp_path, [dict(precip=v) for v in vals])
+    d = w.load()
+    days = lambda *b: [int(x[-2:]) for x in matched_days(d, bias.Query(**Q, precip=b))]       # noqa: E731
+    assert [days(i) for i in range(6)] == [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10], [11]]
+    assert days(0, 5) == [1, 2, 11] and days() == list(range(1, 13))
+    assert bias.PRECIP_BINS == ("0〜1", "1.5〜5.5", "6〜10", "10.5〜20", "20.5〜30", "30.5以上")
+
+
+def test_day_cushion_moisture_fence_and_missing_values(tmp_path):
+    specs = [dict(day=i, cushion=c, moist_t=m, fence=f) for i, c, m, f in (
+        (1, 8.9, 9.4, "A"), (2, 9.0, 9.5, "B"), (3, 9.5, 12.0, "C"), (4, 10.0, 14.5, "A"), (5, 10.1, 14.6, "D"),
+        (6, None, None, ""), (7, 9.5, 12.0, "A"), (8, 9.5, 12.0, "A"))]
+    specs += [dict(surface="ダ", day=i, moist_d=m, moist_t=20.0, cushion=9.5) for i, m in
+              ((1, 3.9), (2, 4.0), (3, 6.0), (4, 8.0), (5, 8.1), (6, None))]
+    w = day_of(tmp_path / "a", specs)
+    d = w.load()
+    turf = lambda **kw: [int(x[-2:]) for x in matched_days(d, bias.Query(**Q, **kw))]          # noqa: E731
+    dirt = lambda **kw: [int(x[-2:]) - 8 for x in matched_days(d, bias.Query(place="東京", surface="ダ", goings=("良",), **kw))]  # noqa: E731
+    # 開催◯日目（既定 ±1。幅を変えられる）
+    assert turf(day=4) == [3, 4, 5] and turf(day=4, day_tol=0) == [4] and turf(day=4, day_tol=2) == [2, 3, 4, 5, 6]
+    assert turf(day=9) == [8] and turf(day=12) == []
+    # クッション値（既定 ±0.5。境目は入る・値なしは不一致）
+    assert turf(cushion=9.5) == [2, 3, 4, 7, 8] and turf(cushion=9.5, cushion_tol=0.2) == [3, 7, 8]
+    assert turf(cushion=9.5, cushion_tol=0.6) == [1, 2, 3, 4, 5, 7, 8] and turf(cushion=8.4) == [1]
+    # 含水率（既定: 芝 ±2.5／ダ ±2.0）
+    assert turf(moist=12) == [2, 3, 4, 7, 8] and turf(moist=12, moist_tol=2.6) == [1, 2, 3, 4, 5, 7, 8]
+    assert dirt(moist=6) == [2, 3, 4] and dirt(moist=6, moist_tol=2.5) == [1, 2, 3, 4, 5] and dirt(moist=20) == []
+    assert bias.Query(surface="芝").moist_width == 2.5 and bias.Query(surface="ダ").moist_width == 2.0
+    # 仮柵（芝だけ）
+    assert turf(fences=("A",)) == [1, 4, 7, 8] and turf(fences=("B", "D")) == [2, 5] and d.has_fence
+    res = bias.search(d, bias.Query(place="東京", surface="ダ", goings=("良",), fences=("A",), cushion=9.5))
+    assert len(res.exact_days) == 6 and any("仮柵は芝だけ" in n for n in res.notes) and any("クッション値は芝だけ" in n for n in res.notes)
+    # 条件の組み合わせは AND
+    assert turf(day=3, cushion=9.5, moist=12, fences=("A", "C")) == [3, 4]
+    # 仮柵の列が無い基本CSV → 仮柵の条件は使えない（無視して知らせる）
+    w2 = day_of(tmp_path / "b", specs[:5], fence_col=False)
+    d2 = w2.load()
+    res = bias.search(d2, bias.Query(**Q, fences=("A",)))
+    assert not d2.has_fence and len(res.exact_days) == 5 and any("コース区分（仮柵）の列が無い" in n for n in res.notes)
+    assert any("コース区分" in n for n in d2.info["notes"]) and (d2.df["fence"] == "").all()
+
+
+def test_scope_place_surface_going_band_tier_and_shinba(tmp_path):
+    specs = [dict(dist=1400, cls="未勝利"), dict(dist=1401, cls="1勝クラス", going="稍重"), dict(dist=1800, cls="2勝クラス", going="重"),
+             dict(dist=1801, cls="Ｇ１", going="不良"), dict(dist=2401, cls="新馬"), dict(dist=2400, cls="オープン", going="稍"),
+             dict(place="京都", dist=1600), dict(surface="ダ", dist=1300), dict(surface="ダ", dist=1301, cls="3勝クラス"),
+             dict(surface="障", dist=3000, cls="障害オープン", track="52"), dict(dist=1600, cls="なぞ")]
+    d = day_of(tmp_path, specs).load()
+    assert len(d.races) == 10 and "障" not in set(d.df["surface"])                       # 障害は入れない
+    days = lambda **kw: [int(x[-2:]) for x in matched_days(d, bias.Query(**{**Q, **kw}))]   # noqa: E731
+    assert days() == [1, 11] and days(goings=("良", "稍", "重", "不")) == [1, 2, 3, 4, 6, 11]      # 新馬は既定で除外
+    every = dict(goings=("良", "稍", "重", "不"))
+    assert days(**every, shinba=True) == [1, 2, 3, 4, 5, 6, 11] and days(goings=("稍",)) == [2, 6]
+    assert days(**every, band="短距離") == [1] and days(**every, band="マイル") == [2, 3, 11]
+    assert days(**every, band="中距離") == [4, 6] and days(**every, band="長距離", shinba=True) == [5]
+    assert days(**every, tier="下級") == [1, 2] and days(**every, tier="上級") == [3, 4, 6]
+    assert days(**every, tier="下級", shinba=True) == [1, 2]                              # 新馬は 下級・上級 のどちらにも入れない
+    assert days(place="京都") == [7] and days(surface="ダ") == [8, 9] and days(surface="ダ", band="マイル") == [9]
+    assert d.races.sort_values("date")["cls"].tolist() == ["未勝利", "1勝", "2勝", "G1", "新馬", "オープン", "1勝", "1勝", "3勝", ""]
+    assert d.races.sort_values("date")["going"].tolist() == ["良", "稍", "重", "不", "良", "稍", "良", "良", "良", "良"]
+    assert not bias.Query(place="東京", surface="芝").ready and not bias.Query(place="大井", surface="芝", goings=("良",)).ready
+    assert bias.Query(**Q).ready
+
+
+def test_cancelled_horses_are_not_counted_and_column_name_variants(tmp_path):
+    hs = [horse(u, u, c4=u) for u in range(1, 11)] + [horse(11, "消"), horse(12, "外"), horse(13, "止", c4=13),
+                                                      horse(14, "取消"), horse(15, "3(降)", c4=0)]
+    w = write_world(tmp_path / "a", [race("20260301", heads=15, horses=hs, cushion=9.5, moist_t=12.0, temp=10.0, wind=3.0,
+                                          precip=0.0, going="稍重", fence="B")])
+    d = w.load()
+    # 取消・除外は出走していない（母数に入れない）。失格・中止は出走（3着内でない）。n は数えた出走頭数（頭数の列ではない）
+    assert d.df["uma"].tolist() == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 15] and (d.df["n"] == 12).all()
+    assert d.df["p3"].tolist() == [1, 1, 1] + [0] * 8 + [1] and d.df["c4"].isna().tolist() == [False] * 11 + [True]   # 4角の 0 は不明
+    r = d.races.iloc[0]
+    assert (r["kaisai"], r["kai"], r["day"], r["R"], r["going"], r["fence"], r["band"], r["tier"]) == ("1東1", 1, 1, 1, "稍", "B", "マイル", "下級")
+    assert (r["cushion"], r["moist"], r["temp"], r["wind"], r["precip"], r["wind_dir"]) == (9.5, 12.0, 10.0, 3.0, 0.0, "横風等")
+    an = bias.analyze(d, bias.Query(place="東京", surface="芝", goings=("稍",), min_n=0, min_e=0))
+    assert an.result["n_horses"] == 12 and sum(x["e"] for x in an.result["pos"]["rows"]) == pytest.approx(11 * 3 / 12)
+    assert sum(x["e"] for x in an.result["waku"]["rows"]) == pytest.approx(3.0)            # 期待値の合計 = 3（12頭）
+    # 列名のゆれ: ４角・仮柵・芝・ダ の列が別・馬場状態 の表記・レース単位（16桁）のレースID・開催 の列なし
+    head, rows = base_rows(w.races)
+    df = pd.DataFrame(rows, columns=head).rename(columns={"4角": "４角", "コース区分": "仮柵"}).drop(columns=["開催"])
+    df["芝・ダ"], df["距離"] = df["距離"].str[0], df["距離"].str[1:]
+    df["レースID(新)"] = df["レースID(新)"].str[:16]
+    b = tmp_path / "b"
+    write_csv(b / "csv_files" / "全場_対戦M.csv", list(df.columns), df.values.tolist(), encoding="utf-8-sig")
+    d2 = bias.load(csv_dir=b / "csv_files", marks_dir=w.paths["marks_dir"], ext_dir=b / "x", matrix_path=b / "m.csv",
+                   master_dir=b / "master_csv")
+    pd.testing.assert_frame_equal(d2.df.drop(columns=["quad", "vert"]), d.df.drop(columns=["quad", "vert"]))
+    assert d2.info["bases"] == ["全場_対戦M.csv"] and not d2.info["matrix"]["placed"]
+    # 4角 の別名
+    for name in ("4角通過", "通過4"):
+        c = tmp_path / name
+        w3 = write_world(c, w.races, c4_name=name)
+        assert w3.load().df["c4"].tolist()[:3] == [1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# 条件緩和候補・重み・集計対象
+# ---------------------------------------------------------------------------
+RELAX_SPECS = [dict(day=4, cushion=9.5, temp=10.0, wind=3.0, precip=0.5, moist_t=12.0),     # 1: 完全一致
+               dict(day=5, cushion=9.9, temp=11.0, wind=3.4, precip=1.0, moist_t=13.0),     # 2: 完全一致
+               dict(day=6, cushion=9.5, temp=10.0, wind=3.0, precip=0.5, moist_t=12.0),     # 3: 開催日目 +1
+               dict(day=4, cushion=10.3, temp=10.0, wind=3.0, precip=0.5, moist_t=12.0),    # 4: クッション値 +0.3
+               dict(day=7, cushion=9.5, temp=10.0, wind=3.0, precip=0.5, moist_t=12.0),     # 5: 緩和しても外（4±2）
+               dict(day=4, cushion=None, temp=10.0, wind=3.0, precip=0.5, moist_t=12.0),    # 6: 値なし
+               dict(day=4, cushion=9.5, temp=13.8, wind=3.0, precip=0.5, moist_t=12.0),     # 7: 気温 +0.8
+               dict(day=4, cushion=9.5, temp=10.0, wind=4.4, precip=0.5, moist_t=12.0),     # 8: 風速 +0.4
+               dict(day=4, cushion=9.5, temp=10.0, wind=3.0, precip=3.0, moist_t=12.0),     # 9: 降水量 隣の区分
+               dict(day=4, cushion=9.5, temp=10.0, wind=3.0, precip=0.5, moist_t=16.0),     # 10: 含水率 +1.5
+               dict(day=4, cushion=9.5, temp=10.0, wind=3.0, precip=8.0, moist_t=12.0)]     # 11: 降水量 2つ隣（外）
+RELAX_Q = dict(day=4, cushion=9.5, temp_lo=10, temp_hi=12, wind_lo=3.0, wind_hi=3.5, precip=(0,), moist=12)
+
+
+def test_relaxed_candidates_appear_only_when_few_exact_days(tmp_path):
+    d = day_of(tmp_path / "a", RELAX_SPECS).load()
+    q = bias.Query(**Q, **RELAX_Q, min_n=0, min_e=0)
+    res = bias.search(d, q)
+    assert res.relax_tried and [x.date[-2:] for x in res.exact_days] == ["01", "02"]
+    assert sorted(x.date[-2:] for x in res.relaxed_days) == ["03", "04", "07", "08", "09", "10"]
+    gaps = {x.date[-2:]: x.gaps for x in res.relaxed_days}
+    assert gaps["03"] == ["開催日目 6（4±1 から +1）"] and gaps["04"] == ["クッション値 10.3（9.5±0.5 から +0.3）"]
+    assert gaps["07"] == ["気温 13.8（10〜12±1 から +0.8）"] and gaps["08"] == ["風速 4.4（3〜3.5±0.5 から +0.4）"]
+    assert gaps["09"] == ["降水量 3.0（区分 0〜1 の隣の区分 1.5〜5.5）"] and gaps["10"] == ["含水率 16.0（12±2.5 から +1.5）"]
+    # 既定: 完全一致はチェックあり・重み 1.0、緩和候補は未チェック・重み 0.5。一覧は完全一致が先
+    assert [(x.checked, x.weight) for x in res.exact_days] == [(True, 1.0)] * 2
+    assert [(x.checked, x.weight) for x in res.relaxed_days] == [(False, 0.5)] * 6
+    assert [x.relaxed for x in res.days] == [False] * 2 + [True] * 6
+    an = bias.analyze(d, q)
+    assert an.result["n_days"] == 2 and an.result["n_races"] == 2
+    # チェックすれば集計に入る（その日の集計対象は、緩和した条件での一致レース）
+    an = bias.analyze(d, q, picked=["20260301", "20260303", "20260304"])
+    assert an.result["n_days"] == 3 and sorted(x.date[-2:] for x in an.res.days if x.checked) == ["01", "03", "04"]
+    assert {x.date: x.weight for x in an.res.days if x.checked} == {"20260301": 1.0, "20260303": 0.5, "20260304": 0.5}
+    truth = truth_horses(World(tmp_path, [race(**{**s, "date": f"202603{i + 1:02d}", "R": i + 1}) for i, s in enumerate(RELAX_SPECS)]))
+    weights = {"20260301": 1.0, "20260303": 0.5, "20260304": 0.5}
+    same(an.result["pos"]["rows"][0], n_oe(truth, weights, lambda t: t["race"]["date"] in weights and t_pos3(t) == "前"))
+    md = bias.to_markdown(an)
+    assert "緩和: 開催日目 6（4±1 から +1）" in md and "| 0.5 |" in md and "## 採用した開催日（3日）" in md
+    # 緩和した検索の中身（幅 +1・+0.5・含水率 芝 +1.5・気温 ±2.0・風速 ±1.0・降水量は隣の区分も）
+    rq = bias.relaxed(q)
+    assert (rq.day_tol, rq.cushion_tol, rq.moist_tol, rq.temp_margin, rq.wind_margin, rq.precip) == (2, 1.0, 4.0, 2.0, 1.0, (0, 1))
+    # 含水率の緩和は、既定の幅なら芝もダも ±4.0（依頼の「含水率±4.0」。ダは既定 ±2.0 に +2.0）。幅を変えていれば、その幅から
+    assert bias.relaxed(bias.Query(place="東京", surface="ダ", goings=("良",), moist=6)).moist_tol == 4.0
+    assert bias.relaxed(bias.Query(place="東京", surface="ダ", goings=("良",), moist=6, moist_tol=1.0)).moist_tol == 3.0
+    assert bias.relaxed(bias.Query(place="東京", surface="芝", goings=("良",), moist=12, moist_tol=1.0)).moist_tol == 2.5
+    assert bias.relaxed(bias.Query(precip=(2, 5))).precip == (1, 2, 3, 4, 5)
+    # 完全一致が3日あれば、緩和候補は出さない
+    d3 = day_of(tmp_path / "b", RELAX_SPECS + [RELAX_SPECS[0]]).load()
+    res = bias.search(d3, q)
+    assert not res.relax_tried and len(res.exact_days) == 3 and res.relaxed_days == []
+    # 完全一致が0日でも候補を出す。条件が無ければ、緩和しても候補は増えない
+    res = bias.search(d, bias.Query(**Q, day=6, cushion=8.9, min_n=0))
+    gaps = {x.date[-2:]: x.gaps for x in res.relaxed_days}
+    assert res.relax_tried and res.exact_days == [] and sorted(gaps) == ["01", "02", "03", "05", "07", "08", "09", "10", "11"]
+    assert gaps["03"] == ["クッション値 9.5（8.9±0.5 から +0.1）"]
+    assert gaps["01"] == ["開催日目 4（6±1 から -1）", "クッション値 9.5（8.9±0.5 から +0.1）"]
+    assert gaps["02"] == ["クッション値 9.9（8.9±0.5 から +0.5）"]
+    res = bias.search(day_of(tmp_path / "c", RELAX_SPECS[:2]).load(), bias.Query(**Q))
+    assert res.relax_tried and len(res.exact_days) == 2 and res.relaxed_days == []
+    # 風速の特則の緩和（2.5 以下 → 3.0 以下）
+    res = bias.search(d, bias.Query(**Q, wind_hi=2.0))
+    assert res.exact_days == [] and len(res.relaxed_days) == 9 and "風速 3.0（2.5以下 から +0.5）" in res.relaxed_days[0].gaps
+
+
+def test_relaxed_moisture_on_dirt_reaches_four_points(tmp_path):
+    """ダートの含水率: 完全一致は 6±2.0、緩和候補は 6±4.0（9.9 は候補（前の +1.5 ＝ ±3.5 では外れていた）・10.1 は候補にもならない）。"""
+    specs = [dict(surface="ダ", moist_d=v, moist_t=12.0) for v in (7.5, 8.5, 9.9, 10.1)]
+    d = day_of(tmp_path, specs).load()
+    res = bias.search(d, bias.Query(place="東京", surface="ダ", goings=("良",), moist=6, min_n=0))
+    assert [x.date[-2:] for x in res.exact_days] == ["01"]
+    assert res.relax_tried and sorted(x.date[-2:] for x in res.relaxed_days) == ["02", "03"]
+    gaps = {x.date[-2:]: x.gaps for x in res.relaxed_days}
+    assert gaps["02"] == ["含水率 8.5（6±2 から +0.5）"] and gaps["03"] == ["含水率 9.9（6±2 から +1.9）"]
+
+
+def test_similarity_and_sort_order(tmp_path):
+    specs = [dict(date="20260301", R=1, cushion=9.5), dict(date="20260301", R=2, cushion=9.5), dict(date="20260301", R=3, cushion=None),
+             dict(date="20260308", R=4, cushion=9.9, day=2), dict(date="20260315", R=5, cushion=9.5, day=3),
+             dict(date="20260322", R=6, cushion=9.0, day=4)]
+    d = day_of(tmp_path, specs).load()
+    res = bias.search(d, bias.Query(**Q, cushion=9.5))
+    got = {x.date[-2:]: (x.n_match, x.n_all, round(x.sim, 2)) for x in res.days}
+    # 類似度 = 100 × 該当R/全R − 5 × min(1, |平均 − 中央| / 幅)
+    assert got == {"01": (2, 3, round(200 / 3, 2)), "08": (1, 1, 96.0), "15": (1, 1, 100.0), "22": (1, 1, 95.0)}
+    assert [x.date[-2:] for x in res.days] == ["15", "08", "22", "01"]                   # 類似度の高い順
+    assert [x.date[-2:] for x in bias.search(d, bias.Query(**Q, cushion=9.5), sort="date").days] == ["22", "15", "08", "01"]
+    assert bias.search(d, bias.Query(**Q)).days[0].sim == 100.0
+    row = next(x for x in res.days if x.date == "20260301")
+    assert (row.kaisai, row.day, row.fence, row.going, row.cushion, row.date_text) == ("1東1", 1, "A", "良", 9.5, "2026-03-01")
+
+
+@pytest.fixture(scope="module")
+def big(tmp_path_factory):
+    root = tmp_path_factory.mktemp("bias_big")
+    w = big_world(root)
+    ranks = write_ext(w)
+    return w, w.load(), truth_horses(w, ranks)
+
+
+PARITY_QUERIES = [
+    dict(place="東京", surface="芝", goings=("良", "稍", "重", "不")),
+    dict(place="京都", surface="ダ", goings=("良", "稍", "重", "不"), shinba=True),
+    dict(place="東京", surface="ダ", goings=("良", "稍"), band="マイル"),
+    dict(place="京都", surface="芝", goings=("良", "稍", "重", "不"), tier="上級", fences=("A", "B")),
+    dict(place="東京", surface="芝", goings=("良", "稍", "重", "不"), temp_lo=8, temp_hi=20, wind_lo=1, wind_hi=4),
+    dict(place="京都", surface="芝", goings=("良", "稍", "重", "不"), cushion=9.4, moist=12, precip=(0, 1, 2), day=3, day_tol=2),
+    dict(place="東京", surface="ダ", goings=("良", "稍", "重", "不"), wind_hi=2.5, wind_dirs=("向風",), moist=6, tier="下級"),
+]
+
+
+@pytest.mark.parametrize("mode", ["match", "all"])
+@pytest.mark.parametrize("qi", range(len(PARITY_QUERIES)))
+def test_oe_matches_a_naive_calculation(big, qi, mode):
+    w, d, truth = big
+    q = bias.Query(**PARITY_QUERIES[qi], min_n=0, min_e=0, top_n=50)
+    res = bias.search(d, q)
+    # 一致レース・開催日の一覧が、素朴な条件判定と同じ
+    in_scope = [r for r in w.races if n_scope(r, q)]
+    hit = [r for r in in_scope if n_match(r, q)]
+    assert sorted(x.date for x in res.exact_days) == sorted({r["date"] for r in hit})
+    for x in res.exact_days:
+        assert (x.n_match, x.n_all) == (sum(r["date"] == x.date for r in hit), sum(r["date"] == x.date for r in in_scope))
+    if not hit:
+        return
+    dates = sorted({r["date"] for r in hit})
+    weights = {dt: (1.0 if i % 2 == 0 else 0.5) for i, dt in enumerate(dates)}
+    an = bias.analyze(d, q, picked=dates, weights=weights, mode=mode)
+    r = an.result
+    chosen = {x["rid16"] for x in (in_scope if mode == "all" else hit) if x["date"] in weights}
+    sel = [t for t in truth if t["race"]["rid16"] in chosen]
+    assert (r["n_horses"], r["n_races"], r["n_days"]) == (len(sel), len(chosen), len(dates))
+    oe = lambda pred: n_oe(sel, weights, pred)                               # noqa: E731
+    races_of = lambda pred: len({t["race"]["rid16"] for t in sel if pred(t)})   # noqa: E731
+    # 1. 脚質・枠
+    for row in r["pos"]["rows"]:
+        same(row, oe(lambda t, k=row["label"]: t_pos3(t) == k))
+    assert r["pos"]["cover"] == (races_of(lambda t: t_pos2(t) is not None), len(chosen))
+    for row, k in zip(r["waku"]["rows"], "内中外"):
+        assert row["label"].startswith(k)
+        same(row, oe(lambda t, k=k: t_waku(t) == k))
+    assert r["waku"]["cover"] == (races_of(lambda t: t["n"] >= 12), len(chosen))
+    for x, tier in zip(r["rule7"], ("", "下級", "上級")):
+        placed = [t for t in sel if t["p3"] and t_pos2(t) and (not tier or t["tier"] == tier)]
+        total = sum(weights[t["race"]["date"]] for t in placed)
+        front = sum(weights[t["race"]["date"]] for t in placed if t_pos2(t) == "前")
+        assert x["n"] == len(placed) and x["total"] == pytest.approx(total) and x["front"] == pytest.approx(front)
+        if total:
+            assert x["ratio"] == pytest.approx(front / total)
+            assert x["verdict"] == ("前有利" if front / total >= 0.7 else "差し有利" if front / total <= 0.3 else "フラット")
+        else:
+            assert x["ratio"] is None and x["verdict"] == "データなし"
+    # 2・3. 指数の順位1〜3位（データの無いレースは母数に入れない。データあり N R / 全 M R）
+    for row in r["stride"] + r["yasui"]:
+        ind = row["label"]
+        if ind not in ("先行", "瞬発", "安井_スピード", "安井_体力"):
+            assert row["nodata"] and row["cover"] == (0, len(chosen)) and row["verdict"] == "データなし"
+            continue
+        cover = races_of(lambda t: t["ranks"][ind] is not None)
+        assert row["cover"] == (cover, len(chosen)) and row["main"] == (ind != "安井_体力")
+        if cover:
+            same(row, oe(lambda t: t_top(t, ind)))
+    # 4. 騎手
+    for row in r["jockey"]["quad"]:
+        same(row, oe(lambda t, k=row["label"]: t["quad"] == k))
+    assert [x["label"] for x in r["jockey"]["quad"]] == ["技術", "支配", "悠々自適", "脳筋"]
+    assert sorted(x["label"] for x in r["jockey"]["vert"]) == sorted({t["vert"] for t in sel if t["vert"]})
+    for row in r["jockey"]["vert"]:
+        same(row, oe(lambda t, k=row["label"]: t["vert"] == k))
+    assert r["jockey"]["cover"] == (races_of(lambda t: t["quad"] != ""), len(chosen))
+    # 5. 血統
+    for key in ("sire", "bms"):
+        assert sorted(x["label"] for x in r[key]) == sorted({t[key] for t in sel})
+        for row in r[key]:
+            same(row, oe(lambda t, k=row["label"]: t[key] == k))
+        assert [x["oe"] for x in r[key]] == sorted((x["oe"] for x in r[key]), reverse=True)
+    # 6. 掛け合わせ（2軸・3軸）
+    waku = {f"枠:{k}": (lambda t, k=k: t_waku(t) == k) for k in "内中外"}
+    pos = {f"脚質:{k}": (lambda t, k=k: t_pos2(t) == k) for k in "前後"}
+    stride = {f"{k}1〜3位": (lambda t, k=k: t_top(t, k)) for k in ("先行", "瞬発")}
+    yasui = {"安井_スピード1〜3位": lambda t: t_top(t, "安井_スピード")}
+    quad = {f"騎手:{k}": (lambda t, k=k: t["quad"] == k) for k in ("技術", "支配", "悠々自適", "脳筋")}
+    sire = {f"父:{k}": (lambda t, k=k: t["sire"] == k) for k in SIRES}
+
+    def expect(*axes):
+        out = {}
+        for combo in itertools.product(*(a.items() for a in axes)):
+            got = oe(lambda t: all(p(t) for _l, p in combo))
+            if got[0] and got[2] > 0:
+                out[" × ".join(l for l, _p in combo)] = got
+        return out
+    want2 = {}
+    for axes in ((waku, pos), (waku, stride), (pos, stride), (waku, yasui), (pos, yasui), (waku, quad), (pos, quad), (pos, sire),
+                 (waku, sire)):
+        want2.update(expect(*axes))
+    c2 = r["cross2"]
+    rows2 = {x["label"]: x for x in c2["top"] + c2["bottom"]}
+    assert len(rows2) == len(c2["top"]) + len(c2["bottom"]) == c2["n_ok"] and set(rows2) == set(want2)
+    for label, got in want2.items():
+        same(rows2[label], got)
+    want3 = {**expect(waku, pos, stride), **expect(waku, pos, yasui)}
+    c3 = r["cross3"]
+    rows3 = {x["label"]: x for x in c3["top"] + c3["bottom"]}
+    assert set(rows3) == set(want3) and c3["n_ok"] == len(want3) and c3["n_tried"] == 18
+    for label, got in want3.items():
+        same(rows3[label], got)
+    for rows in (c2["top"], c3["top"]):
+        assert [x["oe"] for x in rows] == sorted((x["oe"] for x in rows), reverse=True)
+
+
+def test_table_rows_agree_with_the_source_data(big):
+    """表の1行1行（レースの値・各馬の値・指数の順位・騎手の象限）が、合成データの元の値と同じ。"""
+    w, d, truth = big
+    assert len(d.df) == len(truth) and len(d.races) == sum(r["surface"] != "障" for r in w.races) == d.info["races"]
+    Rec = type("Rec", (dict,), {"__getattr__": dict.__getitem__})
+    rows = {f"{r['rid16']}{int(r['uma']):02d}": Rec(r) for r in d.df.to_dict("records")}
+    assert set(rows) == {t["rid"] for t in truth}
+    nan = lambda v: v is None or v != v                                    # noqa: E731
+    for t in truth:
+        r, race_ = rows[t["rid"]], t["race"]
+        assert (r.n, r.p3, r.waku, r.quad, r.vert, r.sire, r.bms) == (t["n"], int(t["p3"]), t["waku"], t["quad"], t["vert"],
+                                                                      t["sire"], t["bms"])
+        assert (nan(r.c4) and t["c4"] is None) or r.c4 == t["c4"]
+        for ind, want in t["ranks"].items():
+            got = r[bias.rank_col(ind)]
+            assert (nan(got) and want is None) or got == want, (t["rid"], ind, got, want)
+        assert (r.date, r.place, r.surface, r.kai, r.day, r.R, r.dist) == (race_["date"], race_["place"], race_["surface"],
+                                                                         race_["kai"], race_["day"], race_["R"], race_["dist"])
+        assert (r.going, r.tier, r.band, r.kaisai) == (N_GOING[race_["going"]], t["tier"], n_band(race_), race_["kaisai"])
+        assert r.band == bias.dist_band(r.surface, r.dist) and r.tier == bias.class_tier(r.cls) == bias.class_tier(bias.class_kind(race_["cls"]))
+        turf = race_["surface"] == "芝"
+        for got, want in ((r.cushion, race_["cushion"] if turf else None), (r.moist, race_["moist_t"] if turf else race_["moist_d"]),
+                          (r.temp, race_["temp"]), (r.wind, race_["wind"]), (r.precip, race_["precip"])):
+            assert (nan(got) and want is None) or got == want, (t["rid"], got, want)
+        assert r.fence == (race_["fence"] if turf else "")
+        assert r.wind_dir == ("" if race_["wind"] is None else N_WIND.get(race_["wcode"].upper(), ""))
+    assert d.info["indicators"] == {"先行": 160, "瞬発": 120, "安井_スピード": 160, "安井_体力": 160}
+    assert d.info["matrix"]["matched"] == sum(t["quad"] != "" for t in truth) and d.info["has_fence"]
+
+
+def test_markdown_lists_at_most_thirty_days(tmp_path):
+    d = day_of(tmp_path, [dict(date=f"2026{4 + i // 28:02d}{1 + i % 28:02d}") for i in range(35)]).load()
+    an = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0))
+    md = bias.to_markdown(an)
+    assert "## 採用した開催日（35日）" in md and md.count("| 2026-0") == 30 and "…ほか 5 日（該当 5R／全 5R。重み 0.5 の日 0 日）" in md
+    assert "集計対象: 35日・35R・" in md
+    for head in ("## 検索条件", "## 脚質・枠", "## StridePlus", "## 安井式", "## 騎手", "## 血統: 父タイプ", "## 血統: 母父タイプ",
+                 "## 掛け合わせ 2軸", "## 掛け合わせ 3軸"):
+        assert head in md, head
+    assert md.endswith("\n") and "\n\n\n" not in md
+
+
+def test_weights_mode_guard_and_cross_limits(big):
+    w, d, truth = big
+    q = bias.Query(place="東京", surface="芝", goings=("良", "稍", "重", "不"), cushion=9.4, cushion_tol=1.0)
+    res = bias.search(d, q)
+    dates = [x.date for x in res.exact_days]
+    assert len(dates) >= 3
+    one = bias.analyze(d, q, picked=dates, weights={x: 1.0 for x in dates}).result
+    half = bias.analyze(d, q, picked=dates, weights={x: 0.5 for x in dates}).result
+    mixed = bias.analyze(d, q, picked=dates, weights={x: (0.5 if i else 1.0) for i, x in enumerate(dates)}).result
+    for a, b, c in zip(one["pos"]["rows"] + one["waku"]["rows"], half["pos"]["rows"] + half["waku"]["rows"],
+                       mixed["pos"]["rows"] + mixed["waku"]["rows"]):
+        # 全部同じ重みなら O・E は重み倍で、O/E と判定は変わらない（最低母数は重みなしで見る）
+        assert b["o"] == pytest.approx(a["o"] / 2) and b["e"] == pytest.approx(a["e"] / 2) and b["oe"] == pytest.approx(a["oe"])
+        assert (b["n"], b["ok"], b["verdict"]) == (a["n"], a["ok"], a["verdict"]) and c["n"] == a["n"]
+    assert any(abs(c["oe"] - a["oe"]) > 1e-6 for a, c in zip(one["pos"]["rows"], mixed["pos"]["rows"]))    # 重みが違えば変わる
+    # 既定（採用日を指定しない）= 完全一致の日を全部 1.0
+    assert bias.analyze(d, q).result == one
+    # 条件一致レースのみ／採用日の全レース
+    q2 = bias.Query(place="東京", surface="芝", goings=("良", "稍", "重", "不"), temp_lo=10, temp_hi=12, min_n=0, min_e=0)
+    m, a = bias.analyze(d, q2, mode="match"), bias.analyze(d, q2, mode="all")
+    assert sum(x.n_match for x in m.res.exact_days) == m.result["n_races"] < a.result["n_races"] == sum(x.n_all for x in a.res.exact_days)
+    assert bias.analyze(d, q2, mode="なにか").mode == "match"
+    # 採用日なし → 集計なし
+    none = bias.analyze(d, q, picked=[])
+    assert none.result is None and "データなし（採用した開催日がありません）" in bias.to_markdown(none)
+    # 最低母数ガードの境目（対象頭数・重みなしの期待値）
+    sel = bias.select(d, res)
+    base = bias.aggregate(sel, 0, 0)
+    row = base["pos"]["rows"][0]
+    e_raw = sum(min(3, t["n"]) / t["n"] for t in truth
+                if t["race"]["rid16"] in set(sel["rid16"]) and t_pos3(t) == "前")
+    for min_n, min_e, ok in ((row["n"], 0, True), (row["n"] + 1, 0, False), (0, e_raw, True), (0, e_raw + 0.001, False)):
+        got = bias.aggregate(sel, min_n, min_e)["pos"]["rows"][0]
+        assert got["ok"] is ok and (got["verdict"] == "母数不足") is (not ok) and got["n"] == row["n"]
+    sel_half = sel.assign(w=0.5)
+    assert bias.aggregate(sel_half, 0, e_raw * 0.75)["pos"]["rows"][0]["ok"]              # 重みつきの E（半分）ではなく重みなしで見る
+    # 固定の区分の表は母数不足でも行を出し、血統・掛け合わせは出さない
+    strict = bias.aggregate(sel, 10 ** 6, 0)
+    assert [x["verdict"] for x in strict["pos"]["rows"] + strict["waku"]["rows"]] == ["母数不足"] * 6
+    assert strict["sire"] == [] and strict["bms"] == [] and strict["cross2"]["top"] == [] and strict["cross3"]["top"] == []
+    assert strict["cross2"]["n_tried"] == base["cross2"]["n_tried"] > 0
+    # 2軸は上位・下位 各 N 件（重ならない）
+    allrows = bias.aggregate(sel, 0, 0, top_n=1000)["cross2"]["top"]
+    few = bias.aggregate(sel, 0, 0, top_n=3)["cross2"]
+    assert [x["label"] for x in few["top"]] == [x["label"] for x in allrows[:3]]
+    assert [x["label"] for x in few["bottom"]] == [x["label"] for x in allrows[::-1][:3]] and few["n_ok"] == len(allrows)
+    n = len(allrows)
+    odd = bias.aggregate(sel, 0, 0, top_n=n - 1)["cross2"]
+    assert len(odd["top"]) == n - 1 and [x["label"] for x in odd["bottom"]] == [allrows[-1]["label"]]
+
+
+def test_front_limit_by_field_size_and_frames_need_twelve_runners(tmp_path):
+    sizes = [5, 6, 8, 9, 10, 11, 12, 14, 15, 18]
+    specs = [dict(heads=n, horses=[horse(u, u, c4=u, waku=min(8, (u - 1) * 8 // n + 1)) for u in range(1, n + 1)]) for n in sizes]
+    d = day_of(tmp_path, specs).load()
+    q = bias.Query(**Q, min_n=0, min_e=0)
+    for i, n in enumerate(sizes):
+        r = bias.analyze(d, q, picked=[f"202603{i + 1:02d}"]).result
+        front = {5: 0, 6: 2, 8: 2, 9: 3, 10: 4, 11: 4, 12: 4, 14: 4, 15: 5, 18: 5}[n]
+        back = n // 3 if front else 0
+        assert [x["n"] for x in r["pos"]["rows"]] == [front, (n - front - back) if front else 0, back], n
+        assert r["pos"]["cover"] == ((1 if front else 0), 1)
+        # 着順 = 4角 = 馬番 なので、3着内は前の3頭（6〜8頭立ては前2頭 + 中1頭）
+        assert [x["o"] for x in r["pos"]["rows"]] == [min(3, front), 3 - min(3, front) if front else 0, 0]
+        waku = [x["n"] for x in r["waku"]["rows"]]
+        if n < 12:
+            assert waku == [0, 0, 0] and r["waku"]["cover"] == (0, 1)
+            assert not any("枠:" in x["label"] for x in r["cross2"]["top"] + r["cross2"]["bottom"] + r["cross3"]["top"])
+        else:
+            ws = [min(8, (u - 1) * 8 // n + 1) for u in range(1, n + 1)]
+            assert waku == [sum(x <= 3 for x in ws), sum(4 <= x <= 6 for x in ws), sum(x >= 7 for x in ws)]
+            assert sum(waku) == n and r["waku"]["cover"] == (1, 1)
+            assert sum(x["e"] for x in r["waku"]["rows"]) == pytest.approx(3.0)
+        assert r["rule7"][0]["ratio"] == ({6: 2 / 3, 8: 2 / 3}.get(n, 1.0) if front else None)
+
+
+def test_seventy_percent_rule_boundaries(tmp_path):
+    def field(c4s, cls="2勝クラス"):
+        """12頭立て。c4s = 1〜3着の馬の4角（"" = 不明）。前 = 4番手まで。"""
+        rest = iter([x for x in range(1, 13) if x not in c4s])
+        return dict(cls=cls, heads=12, horses=[horse(u, u, c4=c4s[u - 1] if u <= 3 else next(rest)) for u in range(1, 13)])
+    F, B, U = 1, 10, ""
+    specs = [field((1, 2, 3), cls="未勝利"), field((1, 2, 3)), field((F, B, 11)), field((B, U, U)), field((B, 11, 12)),
+             field((1, 2, B))]
+    d = day_of(tmp_path, specs).load()
+    q = bias.Query(**Q, min_n=0, min_e=0)
+
+    def rule(picked, weights=None):
+        r = bias.analyze(d, q, picked=[f"2026030{i}" for i in picked],
+                         weights={f"2026030{i}": v for i, v in (weights or {}).items()}).result["rule7"]
+        return [(x["verdict"], None if x["ratio"] is None else round(x["ratio"], 4), x["n"], x["n_front"]) for x in r]
+    assert rule([1, 2, 3, 4])[0] == ("前有利", 0.7, 10, 7)                    # ちょうど 70% は前有利（4角不明の2頭は数えない）
+    assert rule([1, 3, 4])[0] == ("フラット", round(4 / 7, 4), 7, 4)
+    assert rule([3, 4, 5, 6])[0] == ("差し有利", 0.3, 10, 3)                  # ちょうど 30% は差し有利
+    assert rule([3, 5, 6])[0] == ("フラット", round(3 / 9, 4), 9, 3)
+    assert rule([3, 4])[0] == ("差し有利", 0.25, 4, 1)
+    # 下級（未勝利・1勝）・上級（2勝以上）は別々に
+    assert rule([1, 5]) == [("フラット", 0.5, 6, 3), ("前有利", 1.0, 3, 3), ("差し有利", 0.0, 3, 0)]
+    assert rule([4, 5])[1] == ("データなし", None, 0, 0)
+    # 重みつきの割合
+    assert rule([1, 5], {1: 0.5, 5: 1.0})[0] == ("フラット", round(1.5 / 4.5, 4), 6, 3)
+    assert rule([1, 5], {1: 1.0, 5: 0.5})[0] == ("フラット", round(3 / 4.5, 4), 6, 3)
+    assert rule([2, 5], {2: 1.0, 5: 0.5})[0][0] == "フラット" and rule([1, 2, 5], {5: 0.5})[0] == ("前有利", 0.8, 9, 6)
+
+
+# ---------------------------------------------------------------------------
+# 騎手マトリクス・外部指数の順位
+# ---------------------------------------------------------------------------
+def test_jockey_matrix_lookup_order_encodings_and_missing_file(tmp_path, monkeypatch):
+    p = tmp_path / "m.csv"
+    p.write_text("No,照合キー（TARGET 4文字）,騎手名,所属,象限,縦軸3値（⑫）\n1,ルメール,Ｃ．ルメール,美浦,技術,高\n"
+                 "2,武豊,たけゆたか,栗東,支配,中\n3,別人,武豊,栗東,脳筋,低\n4,,坂井　瑠星,栗東,悠々自適,\n5,,,,,\n", encoding="cp932")
+    m = bias.load_jockey_matrix(p)
+    assert m.placed and m.note == ""
+    assert m.get("ルメール") == ("技術", "高") and m.get("C.ルメール") == ("技術", "高")       # 照合キー → 騎手名（NFKC してから）
+    assert m.get("武豊") == ("支配", "中")                                                     # 照合キーが先（騎手名の 武豊 = 脳筋 ではない）
+    assert m.get("坂井瑠星") == ("悠々自適", "") and m.get(" 坂井 瑠星 ") == ("悠々自適", "")
+    assert m.get("だれか") == ("", "") and m.get("") == ("", "") and m.get(None) == ("", "")
+    p.write_text("照合キー,象限\nルメール,技術\n", encoding="utf-8-sig")                        # 縦軸3値 の列なし
+    m = bias.load_jockey_matrix(p)
+    assert m.placed and m.get("ルメール") == ("技術", "") and "縦軸3値" in m.note
+    p.write_text("名前,区分\nルメール,技術\n", encoding="utf-8")
+    m = bias.load_jockey_matrix(p)
+    assert not m.placed and "騎手マトリクス未配置" in m.note and "列" in m.note and m.get("ルメール") == ("", "")
+    p.write_bytes(b"\xff\xfe\x00\x81\x00")
+    assert not bias.load_jockey_matrix(p).placed
+    m = bias.load_jockey_matrix(tmp_path / "none.csv")
+    assert not m.placed and m.note.startswith("騎手マトリクス未配置（") and "none.csv" in m.note
+    # 置き場所: 既定は shisu/data/jockey_matrix_v2_0_20261021.csv。環境変数で変えられる
+    from shisu import config
+    monkeypatch.delenv("SHISU_JOCKEY_MATRIX", raising=False)
+    assert config.jockey_matrix_path().as_posix().endswith("shisu/data/jockey_matrix_v2_0_20261021.csv")
+    assert bias.load_jockey_matrix().note in ("", "騎手マトリクス未配置（shisu/data/jockey_matrix_v2_0_20261021.csv）")
+    monkeypatch.setenv("SHISU_JOCKEY_MATRIX", str(p))
+    assert config.jockey_matrix_path() == p
+    # 未配置でも表は作れて、集計と Markdown に「未配置」が出る
+    w = day_of(tmp_path / "w", [dict(), dict()], matrix=False)
+    d = w.load()
+    assert not d.info["matrix"]["placed"] and (d.df["quad"] == "").all()
+    an = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0))
+    assert "騎手マトリクス未配置（" in an.result["jockey"]["note"] and an.result["jockey"]["cover"][0] == 0
+    md = bias.to_markdown(an)
+    assert "騎手マトリクス未配置（" in md and "## StridePlus（順位1〜3位の馬）\nデータなし" in md
+
+
+def test_external_index_ranks_are_the_same_as_the_past_side(tmp_path):
+    """外部指数の順位が、過去側（replace_csv_ver3.process_ext が書く master の 順位）と同じ。
+    ファイルに無い馬・0 の値・欠損2頭以上のレース・順位の欄が空のレース・取消の馬・小さいほど良い指数を混ぜる。"""
+    import replace_csv_ver3 as R
+    rng = random.Random(5)
+    races = [race(f"202604{d:02d}", "東京", 1, d, r, "芝" if r % 2 else "ダ", 1600, "新馬" if r == 5 else "1勝クラス", "良",
+                  rng.choice([10, 12, 16]), seed=rng.randrange(10 ** 6)) for d in (1, 2, 3) for r in range(1, 7)]
+    w = write_world(tmp_path, races)
+    ext = tmp_path / "ext_indices"
+    files = {"senko": [], "tenkai": [], "st": [], "speed": [], "tairyoku": [], "rank": []}
+    for i, r in enumerate(races):
+        for h in r["horses"]:
+            rid = f"{r['rid16']}{h['uma']:02d}"
+            old = ext_indices.old_id_from_new(rid)
+            v = rng.randint(30, 80)
+            if not (i % 4 == 1 and h["uma"] in (2, 3)):                       # ファイルに無い馬（順位は最下位）
+                files["senko"].append([old, str(v), "" if i % 5 == 2 else str(rng.randint(1, r["heads"]))])   # 順位の欄が空のレース
+            if i % 3:
+                files["tenkai"].append([old, str(rng.randint(1, 9)), str(h["uma"])])   # 小さいほど良い（展開）
+            files["st"].append([old, "50" if i == 4 else str(v + h["uma"]), "1" if i == 4 else str(h["uma"])])   # 全頭同値のレース
+            zero = (i % 4 == 0 and h["uma"] == 1) or (i % 4 == 2 and h["uma"] in (1, 2))
+            if not (i % 6 == 3 and h["uma"] == 4):
+                files["speed"].append([rid, "0" if zero else str(v)])        # 0 = 欠損（1頭 → その馬だけ・2頭 → レースごと）
+            files["tairyoku"].append([rid, str(rng.randint(0, 5))])          # 0 も普通の値・同値あり
+            if i < 9:
+                files["rank"].append([rid, str(v)])
+    write_csv(ext / "StridePlus" / "senko_a.csv", None, files["senko"])
+    write_csv(ext / "StridePlus" / "tenkai_a.csv", None, files["tenkai"])
+    write_csv(ext / "StridePlus" / "st_a.csv", None, files["st"])
+    write_csv(ext / "yasui" / "yasui_speed" / "a_yasui_speed.csv", ["レースID(新)", "ワーク1"], files["speed"])
+    write_csv(ext / "yasui" / "yasui_tairyoku" / "a_yasui_tairyoku.csv", ["レースID(新)", "ワーク1"], files["tairyoku"])
+    write_csv(ext / "yasui" / "yasui_rank" / "a_yasui_rank.csv", ["レースID(新)", "ワーク1"], files["rank"])
+    d = w.load()
+    names = ("先行", "展開", "ST指数", "安井_スピード", "安井_体力", "安井_ランク")
+    assert set(d.info["indicators"]) == set(names)
+    rid18 = d.df["rid16"].astype(str) + d.df["uma"].astype(int).map("{:02d}".format)
+    master_dir = tmp_path / "master_check"
+    master_dir.mkdir()
+    base = tmp_path / "csv_files" / "全場_タイムM.csv"
+    seen = {"rank": 0, "blank": 0}
+    for ind in names:
+        msg = R.process_ext(str(base), ind, str(master_dir), None, None, str(ext))
+        assert msg.startswith("[OK]"), msg
+        m = pd.read_csv(master_dir / f"master_全場_{ind}.csv.gz", encoding="cp932", dtype=str, keep_default_na=False)
+        want = dict(zip(m["レースID(新)"], m["順位"]))
+        got = {k: ("" if pd.isna(v) else str(int(v))) for k, v in zip(rid18, d.df[bias.rank_col(ind)])}
+        # 全レース10頭以上なので master に全馬がいる。master にだけある馬 = 取消・除外（順位なし）
+        assert set(got) <= set(want) and all(want[k] == "" for k in set(want) - set(got))
+        diff = {k: (want[k], got[k]) for k in got if want[k] != got[k]}
+        assert not diff, (ind, list(diff.items())[:5])
+        seen["rank"] += sum(v != "" for v in got.values())
+        seen["blank"] += sum(v == "" for v in got.values())
+    assert seen["rank"] > 500 and seen["blank"] > 100                        # 順位のある馬も無い馬も確かめている
+    assert d.info["indicators"]["安井_ランク"] < d.info["indicators"]["安井_体力"] <= 18
+    # 取消・除外の馬は表に無い（順位の計算にも入れていない）
+    assert len(d.df) == sum(len(w.started(r)) for r in races)
+
+
+def test_missing_inputs_do_not_break_the_table_and_are_reported(tmp_path):
+    """基本CSVだけ（レース印・気象・外部指数・騎手マトリクスなし）でも表と集計ができ、無いものは info に残る。"""
+    races = [race(f"202603{i + 1:02d}", R=i + 1, heads=12) for i in range(3)]
+    head, rows = base_rows(races)
+    write_csv(tmp_path / "csv_files" / "全場_タイムM.csv", head, rows)
+    paths = dict(csv_dir=tmp_path / "csv_files", marks_dir=tmp_path / "race_marks", ext_dir=tmp_path / "ext_indices",
+                 matrix_path=tmp_path / "none.csv", master_dir=tmp_path / "master_csv")
+    d = bias.load(**paths)
+    missing = "／".join(d.info["missing"])
+    for word in ("クッション値（race_marks/cushion*.csv）", "ゴール前含水率（race_marks/moisture*.csv）",
+                 "平均風速（race_marks/avg_wind_speed*.csv）", "気温（race_marks/temperature*.csv）",
+                 "24H降水量（race_marks/precipitation*.csv）", "外部指数（ext_indices/）: 先行・追走・持久・持続・瞬発・SAV・ST指数"):
+        assert word in missing, word
+    assert d.info["indicators"] == {} and not d.info["matrix"]["placed"] and d.info["notes"] == []
+    an = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0))
+    assert an.result["n_races"] == 3 and all(x["nodata"] for x in an.result["stride"] + an.result["yasui"])
+    assert bias.search(d, bias.Query(**Q, temp_lo=10)).exact_days == [] and bias.search(d, bias.Query(**Q, cushion=9.5)).exact_days == []
+    md = bias.to_markdown(an)
+    assert "## StridePlus（順位1〜3位の馬）\nデータなし" in md and "## 安井式（順位1〜3位の馬）\nデータなし" in md
+    # 読めないファイルは飛ばして、警告を info に残す（画面に出る）
+    marks = tmp_path / "race_marks"
+    marks.mkdir()
+    (marks / "broken.zip").write_bytes(b"not a zip")
+    (marks / "temperature.csv").write_text('"x",RX05261101,"0810.0"\n"x",XX,"0811.0"\n', encoding="utf-8")
+    (marks / "cushion.csv").write_text('"x",RX05261101,"00 9.5"\n', encoding="utf-8")
+    ext = tmp_path / "ext_indices" / "StridePlus"
+    write_csv(ext / "senko_a.csv", None, [["0526110101", "50", "1"], ["0526110102", "40", "2"], ["bad", "1", "1"]])
+    d = bias.load(**paths)
+    assert d.origin == "built" and any("broken.zip" in n for n in d.info["notes"])
+    assert any("temperature.csv" in n and "読めない行 1 件" in n for n in d.info["notes"])
+    assert any("senko_a.csv" in n for n in d.info["notes"]) and "先行" in d.info["indicators"]
+    missing = "／".join(d.info["missing"])
+    assert "クッション値" not in missing and "気温" not in missing and "平均風速" in missing and "先行" not in missing
+    assert d.races["temp"].tolist()[0] == 10.0 and d.races["cushion"].tolist()[0] == 9.5
+    assert d.races["cushion"].notna().sum() == 1 and d.races["temp"].notna().sum() == 1
+
+
+# ---------------------------------------------------------------------------
+# キャッシュ
+# ---------------------------------------------------------------------------
+def test_cache_is_reused_until_a_source_file_changes(tmp_path):
+    w = big_world(tmp_path, days=3)
+    write_ext(w)
+    logs = []
+    d1 = w.load(log=logs.append)
+    cache, meta = tmp_path / "master_csv" / bias.CACHE_FILE, tmp_path / "master_csv" / bias.CACHE_META
+    assert d1.origin == "built" and cache.exists() and meta.exists()
+    assert sorted(p.name for p in (tmp_path / "master_csv").iterdir()) == [bias.CACHE_FILE, bias.CACHE_META]   # 一時ファイルを残さない
+    raw = cache.read_bytes()
+    assert raw[4:8] == b"\x00\x00\x00\x00"                                   # gzip の見出しに時刻を入れない
+    assert gzip.decompress(raw).decode("utf-8").splitlines()[0].split(",") == bias.all_columns()
+    info = json.loads(meta.read_text(encoding="utf-8"))
+    assert info["version"] == bias.VERSION and info["rows"] == len(d1.df) and info["signature"] == d1.signature
+    # 2回目は読むだけ（同じ表・同じ info）
+    d2 = w.load(log=logs.append)
+    assert d2.origin == "cache" and d2.info == d1.info and any("を読みました" in m for m in logs)
+    pd.testing.assert_frame_equal(d2.df, d1.df)
+    assert d2.df["rid16"].astype(object).map(type).eq(str).all() and str(d2.df["n"].dtype) == "float64"
+    assert all(str(d2.df[c].dtype) == "category" for c in bias.STR_COLS)
+    # 作り直しても同じバイト列
+    assert w.load(rebuild=True).origin == "built" and cache.read_bytes() == raw
+    # 元のファイルが変わると作り直す: レース印・外部指数・騎手マトリクス・基本CSV
+    temp = tmp_path / "race_marks" / "temperature.csv"
+    temp.write_bytes(temp.read_bytes().replace(b'08', b'05', 1))
+    import os
+    os.utime(temp, ns=(1, 1))
+    d3 = w.load()
+    assert d3.origin == "built" and d3.signature != d1.signature and w.load().origin == "cache"
+    for path in (tmp_path / "ext_indices" / "StridePlus" / "senko_2026.csv", tmp_path / "matrix.csv",
+                 tmp_path / "csv_files" / "全場_タイムM.csv"):
+        os.utime(path, ns=(5, 5))
+        assert w.load().origin == "built" and w.load().origin == "cache", path
+    (tmp_path / "race_marks" / "new" ).mkdir()
+    (tmp_path / "race_marks" / "new" / "precipitation_x.csv").write_text('"x",RX05261101,"00 1.0"\n', encoding="utf-8")
+    assert w.load().origin == "built"
+    # 対象でない指数のファイル・レース印でないファイルでは作り直さない
+    write_csv(tmp_path / "ext_indices" / "OMEGA" / "20260401_omega.csv", ["レースID(新)", "ワーク1"], [["202604010501010101", "5"]])
+    (tmp_path / "race_marks" / "memo.txt").write_text("x", encoding="utf-8")
+    assert w.load().origin == "cache"
+    # 壊れたキャッシュは使わずに作り直す
+    good = cache.read_bytes()
+    for breaker in (lambda: cache.write_bytes(good[:200]), lambda: cache.write_bytes(b"not gzip"),
+                    lambda: meta.write_text("{broken", encoding="utf-8"), lambda: meta.write_text("[]", encoding="utf-8"),
+                    lambda: cache.write_bytes(gzip.compress(b"a,b\n1,2\n")),
+                    lambda: cache.write_bytes(gzip.compress(b"\n".join(gzip.decompress(good).split(b"\n")[:-3]))),
+                    lambda: meta.write_text(json.dumps({**json.loads(meta.read_text(encoding="utf-8")), "version": 0}), encoding="utf-8"),
+                    lambda: cache.unlink()):
+        breaker()
+        got = w.load()
+        assert got.origin == "built" and len(got.df) == len(d1.df) and w.load().origin == "cache"
+    # 書けない場所でも表は返す
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    logs.clear()
+    got = bias.load(**{**w.paths, "master_dir": blocker / "sub"}, log=logs.append)
+    assert got.origin == "built" and any("書けません" in m for m in logs)
+    assert w.load(save=False, rebuild=True).origin == "built"
+    # 基本CSVが無い
+    with pytest.raises(ValueError, match="基本CSV"):
+        bias.load(csv_dir=tmp_path / "none", marks_dir=tmp_path / "none", ext_dir=tmp_path / "none", matrix_path=tmp_path / "none",
+                  master_dir=tmp_path / "m2")
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    """SHISU_BASE_DIR を一時フォルダに向けた場所（基本CSVなどはテストが置く）。"""
+    for k in ("RACE_MARKS_DIR", "SHISU_EXT_DIR", "RESULT_INDICES_DIR"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("SHISU_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("NOTES_PATH", str(tmp_path / "notes.json"))
+    monkeypatch.setenv("SHISU_JOCKEY_MATRIX", str(tmp_path / "matrix.csv"))
+    bias.STORE.reset()
+    yield tmp_path
+    bias.STORE.reset()
+
+
+def test_store_checks_sources_at_most_once_a_minute(site, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(bias, "CLOCK", lambda: now[0])
+    store = bias.STORE
+    assert store.snapshot().state == "nobase" and store.thread is None          # 基本CSVが無い: その場で分かる（スレッドを作らない）
+    w = big_world(site, days=2)
+    assert store.snapshot().state == "nobase"                                    # 60 秒以内は確認しない
+    snap = store.snapshot(refresh=True, wait=True)                               # 「データを読み直す」
+    assert snap.state == "ready" and snap.data.origin == "built" and (store.builds, store.scans) == (1, 1)
+    first = snap.data
+    temp = site / "race_marks" / "temperature.csv"
+    temp.write_bytes(temp.read_bytes() + b'"x",RX05269901,"0810.0"\r\n')
+    now[0] += 59
+    assert store.snapshot(wait=True).data is first and (store.builds, store.scans) == (1, 1)     # 前の確認から 60 秒以内
+    now[0] += 2
+    snap = store.snapshot(wait=True)
+    assert snap.state == "ready" and snap.data is not first and (store.builds, store.scans) == (2, 2)
+    second = snap.data
+    now[0] += 30
+    assert store.snapshot(refresh=True, wait=True).data is second and (store.builds, store.scans) == (2, 3)   # 変わっていなければ読み直さない
+    # プロセスを立ち上げ直しても、キャッシュのファイルから読むだけ
+    fresh = bias.Store()
+    snap = fresh.snapshot(wait=True)
+    assert snap.state == "ready" and snap.data.origin == "cache" and len(snap.data.df) == len(second.df)
+    # 待たない要求は、用意できるまで preparing
+    slow = bias.Store()
+    import threading
+    gate = threading.Event()
+    real = bias.scan_sources
+    monkeypatch.setattr(bias, "scan_sources", lambda *a, **k: (gate.wait(10), real(*a, **k))[1])
+    assert slow.snapshot().state == "preparing" and slow.snapshot().state == "preparing"
+    gate.set()
+    assert slow.snapshot(wait=True).state == "ready"
+    monkeypatch.setattr(bias, "scan_sources", real)
+    # 元のファイルが変わって作り直している間は、前の表で答える（busy）
+    import time
+    temp.write_bytes(temp.read_bytes() + b'"x",RX05269902,"0811.0"\r\n')
+    gate2, real_load = threading.Event(), bias.load
+    monkeypatch.setattr(bias, "load", lambda *a, **k: (gate2.wait(10), real_load(*a, **k))[1])
+    assert store.snapshot(refresh=True).data is second
+    for _ in range(500):
+        if store.loading:
+            break
+        time.sleep(0.01)
+    snap = store.snapshot()
+    assert snap.state == "ready" and snap.data is second and snap.busy
+    gate2.set()
+    snap = store.snapshot(wait=True)
+    assert snap.state == "ready" and snap.data is not second and not snap.busy and store.builds == 3
+    monkeypatch.setattr(bias, "load", real_load)
+    # 置き場所（環境変数）が変わったら前の表は使わない
+    monkeypatch.setenv("SHISU_BASE_DIR", str(site / "elsewhere"))
+    assert store.snapshot().state == "nobase" and store.data is None
+    monkeypatch.setenv("SHISU_BASE_DIR", str(site))
+    # 構築の失敗は理由を返す（例外にしない）。直して読み直せば戻る
+    base = site / "csv_files" / "全場_タイムM.csv"
+    good = base.read_bytes()
+    base.write_text("a,b\n1,2\n", encoding="cp932")
+    snap = store.snapshot(refresh=True, wait=True)
+    assert snap.state == "error" and "レースID(新)" in snap.error
+    base.write_bytes(good)
+    assert store.snapshot(wait=True).state == "error"                           # 60 秒以内は確認しない
+    assert store.snapshot(refresh=True, wait=True).state == "ready"
+    assert w.races and store.snapshot().error == ""
+    # 前の表があるときの失敗は、前の表のまま理由を残す
+    base.write_text("a,b\n1,2\n", encoding="cp932")
+    snap = store.snapshot(refresh=True, wait=True)
+    assert snap.state == "ready" and "レースID(新)" in snap.error
+
+
+# ---------------------------------------------------------------------------
+# 画面（/bias・/bias.md）
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def client(site, monkeypatch):
+    import app as am
+    monkeypatch.setattr(am, "DB_PATH", str(site / "racing.db"))
+    return am.app.test_client()
+
+
+def page(client, url, status=200):
+    r = client.get(url)
+    assert r.status_code == status, (url, r.status_code, r.get_data(as_text=True)[:300])
+    return r.get_data(as_text=True)
+
+
+def ready(client):
+    """最初の表示は「準備中」。構築が終わってから開き直す。"""
+    text = page(client, "/bias")
+    assert "準備中（自動で再読込）" in text and '<meta http-equiv="refresh" content="2">' in text
+    assert bias.STORE.snapshot(wait=True).state == "ready"
+
+
+SEARCH = "/bias?place=東京&sd=芝&going=良&going=稍&going=重&going=不"
+
+
+def test_page_without_data_and_the_nav_link(client, site):
+    text = page(client, "/bias")
+    assert "基本CSV（csv_files/全場_タイムM.csv）がありません" in text and "データを読み直す" in text
+    assert "検索条件" not in text and "準備中" not in text
+    assert page(client, "/bias.md", 404).strip() == "基本CSV（csv_files/全場_タイムM.csv）がありません"
+    # ナビのリンクが全ページにある
+    for url in ("/", "/entries", "/ingest", "/bias"):
+        r = client.get(url, follow_redirects=True)
+        assert r.status_code == 200 and '<a href="/bias">馬場バイアス</a>' in r.get_data(as_text=True), url
+    assert not (site / "master_csv").exists()                                    # 見るだけでは何も作らない
+
+
+def test_page_search_reaggregate_and_markdown(client, site):
+    w = big_world(site)
+    write_ext(w)
+    ready(client)
+    # 必須が足りなければフォームだけ
+    text = page(client, "/bias")
+    assert "検索条件（今日の馬場に似た過去の開催日を探す）" in text and "該当した過去開催日一覧" not in text
+    assert "場所・芝ダ・馬場状態を選んで「検索」を押してください" in text and "場所・芝ダ・馬場状態（1つ以上）を選んでください" not in text
+    assert "騎手マトリクス: " in text and "安井_スタミナ <span class=\"v-none\">データなし</span>" in text and "先行 160R" in text
+    text = page(client, "/bias?place=東京&sd=芝")
+    assert "場所・芝ダ・馬場状態（1つ以上）を選んでください" in text and "該当した過去開催日一覧" not in text
+    assert '<option value="東京" selected>' in text and page(client, "/bias.md?place=東京&sd=芝", 400).startswith("場所・芝ダ")
+    # 検索結果
+    data = bias.STORE.snapshot().data
+    q = bias.Query(place="東京", surface="芝", goings=bias.GOINGS)
+    an = bias.analyze(data, q)
+    text = page(client, SEARCH)
+    assert f"該当した過去開催日一覧（完全一致 {len(an.res.days)} 日）" in text and len(an.res.days) == 10
+    assert text.count('<input type="checkbox" name="d" value="') == 10 == text.count('name="d" value="2026') == text.count(" checked></td>")
+    assert text.count('<option value="1.0" selected>1.0（前日/重視）</option>') == 10 and "条件緩和候補" not in text
+    r = an.result
+    assert f"集計結果（{r['n_days']} 日・{r['n_races']} R・{r['n_horses']} 頭／条件一致レースのみ）" in text
+    for head in ("1. 脚質・枠", "2. StridePlus", "3. 安井式", "4. 騎手", "5. 血統", "6. 掛け合わせ", "Markdownをコピー", ".md ダウンロード"):
+        assert head in text, head
+    assert f"データあり {r['stride'][0]['cover'][0]} R / 全 {r['n_races']} R" in text
+    assert "類似度 = 100 × 該当R数/全R数" in text and "E = Σ(重み × min(3, 頭数) / 頭数)" in text
+    # Markdown: textarea の中身 = /bias.md の中身 = 集計の Markdown
+    md = html.unescape(re.search(r'<textarea id="mdtext"[^>]*>(.*?)</textarea>', text, re.S).group(1))
+    assert md == bias.to_markdown(an) and md.startswith("# 馬場バイアス調査: 東京 芝（良・稍重・重・不良）")
+    href = html.unescape(re.search(r'<a href="(/bias\.md\?[^"]+)">\.md ダウンロード</a>', text).group(1))
+    resp = client.get(href)
+    assert resp.status_code == 200 and resp.get_data(as_text=True) == md
+    assert resp.headers["Content-Type"] == "text/markdown; charset=utf-8"
+    assert resp.headers["Content-Disposition"] == 'attachment; filename="bias_05_turf.md"'
+    assert client.get(SEARCH.replace("/bias?", "/bias.md?")).get_data(as_text=True) == md
+    # 再集計: 採用日・重み・集計対象を引数で（サーバに覚えない）
+    days = sorted(x.date for x in an.res.days)
+    url = SEARCH + f"&picked=1&d={days[0]}&d={days[2]}&w_{days[0]}=0.5&w_{days[1]}=0.5&mode=all&sort=date"
+    text = page(client, url)
+    an2 = bias.analyze(data, q, picked=[days[0], days[2]], weights={days[0]: 0.5, days[1]: 0.5}, mode="all", sort="date")
+    assert an2.result["n_days"] == 2 and f"集計結果（2 日・{an2.result['n_races']} R・{an2.result['n_horses']} 頭／採用日の全レース）" in text
+    assert text.count(" checked></td>") == 2 and text.count('<option value="0.5" selected>') == 2
+    assert f'name="d" value="{days[0]}" checked>' in text and f'name="d" value="{days[1]}" >' in text
+    assert '<input type="radio" name="mode" value="all" checked>' in text and '<option value="date" selected>' in text
+    assert re.findall(r'name="d" value="(\d{8})"', text) == sorted(days, reverse=True)           # 日付の新しい順
+    md2 = html.unescape(re.search(r'<textarea id="mdtext"[^>]*>(.*?)</textarea>', text, re.S).group(1))
+    assert md2 == bias.to_markdown(an2) and "採用日の全レースを集計" in md2 and "| 0.5 |" in md2
+    href = html.unescape(re.search(r'<a href="(/bias\.md\?[^"]+)">\.md ダウンロード</a>', text).group(1))
+    assert client.get(href).get_data(as_text=True) == md2
+    # 再集計のフォームは検索条件を hidden で持つ
+    for k, v in (("place", "東京"), ("sd", "芝"), ("going", "良"), ("going", "不"), ("picked", "1")):
+        assert f'<input type="hidden" name="{k}" value="{v}">' in text, (k, v)
+    # 採用日なし
+    text = page(client, SEARCH + "&picked=1")
+    assert "採用した開催日がありません" in text and "集計結果（" not in text and text.count(" checked></td>") == 0
+    # 条件に合う日が無い
+    text = page(client, SEARCH + "&cushion=3&temp_lo=-30")
+    assert "条件に合う開催日がありません" in text
+    # 条件緩和候補（グレーの行・未チェック・重み 0.5・ズレの説明）
+    cand = bias.search(data, bias.Query(place="東京", surface="芝", goings=bias.GOINGS, cushion=9.2, cushion_tol=0.1))
+    assert cand.relax_tried and cand.relaxed_days and len(cand.exact_days) <= 2
+    text = page(client, SEARCH + "&cushion=9.2&cushion_tol=0.1")
+    assert text.count('<tr class="relaxed">') == len(cand.relaxed_days) and "条件緩和候補: クッション値 " in text
+    assert f"・条件緩和候補 {len(cand.relaxed_days)} 日）" in text
+    assert text.count(" checked></td>") == len(cand.exact_days)
+    # データを読み直す: refresh を外した同じ URL に戻す
+    resp = client.get(SEARCH + "&refresh=1")
+    assert resp.status_code == 302 and "refresh" not in resp.headers["Location"] and "place=" in resp.headers["Location"]
+    assert bias.STORE.snapshot(wait=True).state == "ready"
+    assert "refresh=1" in page(client, SEARCH)
+
+
+def test_page_escapes_names_and_survives_bad_arguments(client, site):
+    races = [race(f"202603{i + 1:02d}", R=i + 1, heads=14, kaisai="<b>1東</b>", cushion=9.5, temp=10.0, wind=3.0, precip=0.0)
+             for i in range(6)]
+    write_world(site, races)
+    ready(client)
+    text = page(client, SEARCH + "&min_n=0&min_e=0")
+    assert "集計結果（6 日" in text
+    for raw in ("<script>alert(1)</script>", "<i>低</i>", "<b>1東</b>"):
+        assert raw not in text, raw
+    for esc in ("&lt;script&gt;alert(1)&lt;/script&gt;系", "&lt;i&gt;低&lt;/i&gt;", "&lt;b&gt;1東&lt;/b&gt;"):
+        assert esc in text, esc
+    md = client.get(SEARCH.replace("/bias?", "/bias.md?") + "&min_n=0&min_e=0").get_data(as_text=True)
+    assert "<script>alert(1)</script>系" in md                                   # Markdown はそのままの文字（添付ファイル）
+    # 全角の数字・カンマは読む
+    text = page(client, SEARCH + "&day=１&cushion=９．５&min_n=１，０００")
+    assert 'name="day" value="1"' in text and 'name="cushion" value="9.5"' in text and 'name="min_n" value="1000"' in text
+    # 読めない値は無視して警告。範囲の外は端に寄せる。500 にしない
+    bad = ("&day=abc&day_tol=999999&cushion=1e999&cushion_tol=-5&moist=nan&moist_tol=1e9&temp_lo=--3&temp_hi=inf&wind_lo=x"
+           "&wind_hi=1e400&min_n=-5&min_e=1e30&top_n=100000&precip=99&precip=x&going=zzz&fence=Z&wind_dir=上&band=x&tier=y"
+           "&sort=zzz&mode=zzz&picked=1&d=%27%20OR%201&d=20269999&d=<script>&w_20260301=nan&w_20260302=7&w_x=1&shinba=2")
+    text = page(client, SEARCH + bad)
+    assert "開催日目 を数として読めません" in text and "気温の最高 を数として読めません" in text
+    assert "開催日目の幅 は 0〜10 の範囲です" in text and "掛け合わせの表示件数 は 1〜50 の範囲です" in text
+    assert 'name="day_tol" value="10"' in text and 'name="top_n" value="50"' in text and 'name="min_n" value="0"' in text
+    assert "<script>" not in text.replace("<script>\ndocument.getElementById", "")
+    for url in ("/bias?place=<script>alert(1)</script>&sd=芝&going=良", "/bias?place=東京&sd=<b>&going=良",
+                "/bias?" + "&".join(f"d={20260101 + i}" for i in range(3000)) + "&picked=1&place=東京&sd=芝&going=良",
+                "/bias?place=東京&sd=ダート&going=不良&going=稍重&wind_hi=2.5&wind_dir=向風&fence=A&cushion=9",
+                "/bias?place=東京&sd=芝&going=良&temp_lo=20&temp_hi=-20&wind_lo=60&wind_hi=0&day=20&moist=100&precip=5",
+                "/bias?refresh=2&place=東京", "/bias?going=良", "/bias?place=%00&sd=%ff&going=%e3",
+                SEARCH + "&_scheme=ftp&_external=1&_anchor=x&_method=POST&endpoint=index&zzz=1"):
+        r = client.get(url)
+        assert r.status_code == 200, (url[:60], r.status_code)
+        assert "<script>alert(1)</script>" not in r.get_data(as_text=True)
+    text = page(client, "/bias?place=東京&sd=ダート&going=不良&going=稍重&wind_hi=2.5&wind_dir=向風&fence=A&cushion=9")
+    assert "仮柵は芝だけの条件なので無視しました" in text and "風向きの条件は無視しました" in text
+    assert '<option value="ダ" selected>' in text and 'name="going" value="不" checked' in text
+    assert "場所は JRA の10場から選んでください" in page(client, "/bias?place=大井&sd=芝&going=良")
+    # リンクに引き継ぐのは、この画面の引数だけ（url_for の予約引数・知らない引数は通さない）
+    loc = client.get(SEARCH + "&refresh=1&_scheme=ftp&_external=1&_anchor=x&zzz=1&day=4&w_20260301=0.5").headers["Location"]
+    assert loc.startswith("/bias?") and "day=4" in loc and "w_20260301=0.5" in loc
+    assert not any(x in loc for x in ("_scheme", "_external", "_anchor", "zzz", "refresh", "ftp", "#"))
+    bias.STORE.snapshot(wait=True)
+    for url in ("/bias.md?place=東京&sd=芝&going=良&day=abc&top_n=-1&d=x&picked=1", "/bias.md?place=x", "/bias.md"):
+        assert client.get(url).status_code in (200, 400), url
+
+
+def test_page_reports_a_build_failure_and_markdown_while_preparing(client, site, monkeypatch):
+    write_csv(site / "csv_files" / "全場_タイムM.csv", ["a", "b"], [["1", "2"]])
+    assert "準備中" in page(client, "/bias")
+    bias.STORE.snapshot(wait=True)
+    text = page(client, "/bias")
+    assert "馬場バイアスの表を用意できませんでした" in text and "レースID(新)" in text and "データを読み直す" in text
+    assert "用意できませんでした" in page(client, "/bias.md", 404)
+    # 準備中の /bias.md は 503
+    write_world(site, [race("20260301")])
+    import threading
+    gate = threading.Event()
+    real = bias.scan_sources
+    monkeypatch.setattr(bias, "scan_sources", lambda *a, **k: (gate.wait(10), real(*a, **k))[1])
+    assert client.get("/bias?refresh=1").status_code == 302
+    assert "準備中" in page(client, "/bias.md?place=東京&sd=芝&going=良", 503) and "準備中" in page(client, "/bias")
+    gate.set()
+    assert bias.STORE.snapshot(wait=True).state == "ready"
+    assert page(client, "/bias.md?place=東京&sd=芝&going=良").startswith("# 馬場バイアス調査: 東京 芝（良）")

@@ -217,7 +217,7 @@ def validate(req: IngestRequest) -> list[str]:
             try:
                 norm_baba_choice(v)
             except ValueError:
-                errors.append(f"想定馬場状態（{label}）は 自動 / 良 / 稍・重 / 不 のどれかです: {v}")
+                errors.append(f"想定馬場状態（{label}）は 自動 / 良 / 稍重 / 重 / 不良 のどれかです: {v}")
         try:
             from ..past_perf_indices import norm_baba_by_place
             norm_baba_by_place(req.baba_by_place)

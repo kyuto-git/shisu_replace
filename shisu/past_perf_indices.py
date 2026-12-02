@@ -94,9 +94,14 @@ KEY_TO_INDICATOR = {v: k for k, v in KEYS.items()}
 EXT_FOLDER = "past_sp_st"
 
 BABA_AUTO = "auto"
-BABA_VALUES = ("良", "稍・重", "不")
+# 想定の馬場状態の指定は4区分で持つ（保存も。2026-12-02〜）: 良 / 稍 / 重 / 不。過去SP・ST の段階①の判定は3区分
+# （良 / 稍・重 / 不）なので、計算の直前に baba3 で丸める。基準値（baselines）は4区分のまま受けて、ダの 稍（良稍）と
+# 重（重不良）を分ける。BABA_LEGACY = 前の形（3区分で保存していた）の値: 読める・そのまま持つ（芝 = 良以外・ダ = 良稍）
+BABA_VALUES = ("良", "稍", "重", "不")
+BABA_LEGACY = "稍・重"
 BABA_CHOICES = (BABA_AUTO,) + BABA_VALUES
 _BABA3 = {"良": "良", "稍": "稍・重", "稍重": "稍・重", "重": "稍・重", "稍・重": "稍・重", "不": "不", "不良": "不"}
+_BABA_CHOICE = {"良": "良", "稍": "稍", "稍重": "稍", "重": "重", "稍・重": BABA_LEGACY, "不": "不", "不良": "不"}
 # 場所別の想定の馬場状態（baba_by_place）: JRA の10場 × 芝（turf）・ダ（dirt）
 JRA_PLACES = ("札幌", "函館", "福島", "新潟", "東京", "中山", "中京", "京都", "阪神", "小倉")
 PLACE_SURFACES = (("turf", "芝"), ("dirt", "ダ"))           # (記録のキー, 芝・ダ の値)
@@ -137,14 +142,32 @@ def baba3(v) -> str:
 
 
 def norm_baba_choice(v) -> str:
-    """想定の馬場状態の指定（auto / 良 / 稍・重 / 不）。「自動」「稍重」「不良」「稍」「重」も受ける。知らない値は ValueError。"""
+    """想定の馬場状態の指定（保存する形）: auto / 良 / 稍 / 重 / 不（4区分）と、前の形の 稍・重。
+    「自動」「稍重」（→ 稍）「不良」（→ 不）も受ける。知らない値は ValueError。
+    過去SP・ST の計算に使うときは choice3 で3区分に丸める（baselines は4区分のまま使う）。"""
     s = re.sub(r"\s+", "", _nfkc(v))
     if s in ("", BABA_AUTO, "自動", "指定なし"):
         return BABA_AUTO
-    b = _BABA3.get(s)
+    b = _BABA_CHOICE.get(s)
     if b is None:
-        raise ValueError(f"想定の馬場状態は {' / '.join(BABA_CHOICES)} のどれかです: {v!r}")
+        raise ValueError(f"想定の馬場状態は {' / '.join(BABA_CHOICES)} のどれかです（稍重・不良・前の形の 稍・重 も可）: {v!r}")
     return b
+
+
+def choice3(v) -> str:
+    """想定の馬場状態の指定 → 過去SP・ST の計算に使う3区分（auto / 良 / 稍・重 / 不）。稍・重・稍・重 はどれも 稍・重。"""
+    c = norm_baba_choice(v)
+    return c if c == BABA_AUTO else _BABA3[c]
+
+
+def baba_record3(rec: Mapping | None) -> dict | None:
+    """想定の記録（baba_turf・baba_dirt・by_place）を、過去SP・ST の計算に効く形（3区分）にしたもの。
+    2つの想定で 過去SP・ST の値が同じになるか（稍 と 重 の違いは値に効かない）を比べるのに使う。"""
+    if rec is None:
+        return None
+    return {"baba_turf": choice3(rec["baba_turf"]), "baba_dirt": choice3(rec["baba_dirt"]),
+            "by_place": {p: {k: choice3(v) for k, v in d.items()}
+                         for p, d in norm_baba_by_place(rec.get("by_place")).items()}}
 
 
 def norm_place(v) -> str:
@@ -182,7 +205,7 @@ def _place_key(v) -> str:
 def norm_baba_by_place(value, norm: Callable | None = None, keep_auto: bool = False) -> dict[str, dict[str, str]]:
     """場所別の想定の馬場状態 → {場所: {"turf": 値, "dirt": 値}}（JRA_PLACES の順。auto のものは落とす ＝ 全体の指定に従う。
     keep_auto=True なら auto も残す: 「この場所のこの芝・ダは、前に保存した値でなく全体に従う」と書いた指定を伝えるため）。
-    値は norm（既定 norm_baba_choice = 良 / 稍・重 / 不。基準値の側は baselines.norm_baba_choice）で正規化する。
+    値は norm（既定 norm_baba_choice = 良 / 稍 / 重 / 不 と前の形の 稍・重。baselines.norm_baba_choice も同じ値）で正規化する。
     None は {}。形が違う・知らない場所・知らない値は ValueError。"""
     norm = norm or norm_baba_choice
     if value is None:
@@ -806,12 +829,13 @@ class Computed:
 def resolve_baba(targets: pd.DataFrame, baba_turf: str = BABA_AUTO, baba_dirt: str = BABA_AUTO,
                  baba_by_place: Mapping[str, Mapping[str, str]] | None = None) -> pd.Series:
     """今走の馬場状態3区分。各行の 場所 と 芝・ダ について、
-    1. 場所別の指定 baba_by_place[場所][turf / dirt]（良 / 稍・重 / 不）があればその値
+    1. 場所別の指定 baba_by_place[場所][turf / dirt]（良 / 稍 / 重 / 不）があればその値
     2. 無ければ全体の指定（baba_turf / baba_dirt）があればその値
     3. どちらも auto なら列の値（無ければ ""）。
+    指定は4区分で受けて、ここで3区分（良 / 稍・重 / 不）に丸める（段階①の「同じ馬場状態」は3区分で見る）。
     場所は target_places（場所 の列。空なら レースID(新) の場所コード）。"""
-    turf, dirt = norm_baba_choice(baba_turf), norm_baba_choice(baba_dirt)
-    by_place = norm_baba_by_place(baba_by_place)
+    turf, dirt = choice3(baba_turf), choice3(baba_dirt)
+    by_place = {p: {k: choice3(v) for k, v in d.items()} for p, d in norm_baba_by_place(baba_by_place).items()}
     b = targets["馬場"].astype(object)
     if turf != BABA_AUTO:
         b = b.where(targets["芝・ダ"] != "芝", turf)
@@ -1250,7 +1274,7 @@ __all__ = [
     "INDICATORS", "KEYS", "KEY_TO_INDICATOR", "EXT_FOLDER", "KINDS", "WINDOW_DAYS", "DIST_TOL", "BABA_AUTO", "BABA_CHOICES",
     "HISTORY_FILE", "HISTORY_META", "HISTORY_COLUMNS", "ResultFile", "History", "Computed",
     "find_result_files", "load_results", "parse_result_text", "target_frame", "history_rows", "select_runs", "aggregate",
-    "compute", "resolve_baba", "target_places", "PLACE_OF_CODE", "age_limited", "baba3", "norm_baba_choice", "base_csv_paths", "source_signature",
+    "compute", "resolve_baba", "target_places", "PLACE_OF_CODE", "age_limited", "baba3", "norm_baba_choice", "choice3", "baba_record3", "BABA_VALUES", "BABA_LEGACY", "base_csv_paths", "source_signature",
     "build_history_frame", "save_history", "load_history_cache", "get_history", "has_result_files",
     "load_settings", "save_settings", "save_used_baba", "load_used_baba", "USED_BABA_FILE", "baba_text",
     "JRA_PLACES", "PLACE_SURFACES", "norm_place", "norm_baba_by_place", "parse_baba_place", "merge_baba_place",

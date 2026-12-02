@@ -527,6 +527,8 @@ def test_pages_classify_condition_only_rows_without_the_gate(site, monkeypatch, 
             n = con.execute(f'UPDATE {tbl} SET {sets} WHERE family = ? AND odds_mode = \'normal\' AND "{col}" = ?',
                             (*num.values(), fam, key)).rowcount
             assert n >= 1, (tbl, key)
+    import synth
+    synth.recat_xjoin(con, xt)                        # 照合結果の成績を直接書き換えたので、区分の列も付け直す
     rid = con.execute(f'SELECT "レースID(新/馬番無)" FROM {xt} WHERE key = ? LIMIT 1', ("ダ×1600",)).fetchone()[0]
     want_rows = con.execute(f'SELECT COUNT(*) FROM {xt} WHERE "レースID(新/馬番無)" = ? AND base = ?', (rid, CONDITION_ONLY)).fetchone()[0]
     if not with_xjoin:

@@ -1,0 +1,1603 @@
+"""馬場バイアス調査（/bias）のデータ・検索・集計・Markdown。Flask に依らない（画面は shisu/bias_web.py）。
+
+「今日の馬場に似た過去の開催日」を気象・馬場の値で探し、その日のレースで 3着内に来た馬の偏り（O/E）を、
+脚質・枠・外部指数の上位・騎手の象限・血統と、その掛け合わせで出す。
+
+入力（どれも無くても落ちない。無いものは info に残して画面に出す）:
+  基本CSV        csv_files/全場_タイムM.csv など（選び方は past_perf_indices.base_csv_paths と同じ）。1行 = 1頭
+  レース印       race_marks/ のクッション値・含水率（shisu/race_marks.py）と、気象3種（このモジュールで読む）:
+                   avg_wind_speed*.csv  平均風速（m/s）。値の前のカラーコードから風向き（05・0E = 向風／03・00 = 追風／08 = 横風等）
+                   temperature*.csv     気温（℃。負の値あり）
+                   precipitation*.csv   24H降水量（mm）
+  外部指数       ext_indices/ の StridePlus・安井式（各馬のレース内順位。作り方は過去側 replace_csv_ver3.process_ext →
+                 process_frame と同じ関数: ext_indices.attach_filled → hensachi.compute_indicator）
+  騎手マトリクス shisu/data/jockey_matrix_v2_0_20261021.csv（config.jockey_matrix_path()）
+
+1頭1行の表（出走した馬だけ。取消・除外・障害は入れない）を master_csv/__bias_cache__.csv.gz に置き、元のファイルの
+(相対パス, 大きさ, 更新時刻) が同じあいだは読み直すだけにする（STORE）。検索・集計はメモリの表に numpy/pandas で掛ける。
+
+集計: E = Σ(w × min(3, n) / n)、O = Σ(w × 3着以内)、O/E = O / E（n = そのレースの出走頭数・w = その開催日の重み）。
+"""
+from __future__ import annotations
+
+import csv
+import dataclasses
+import gc
+import gzip
+import hashlib
+import io
+import itertools
+import json
+import math
+import os
+import re
+import threading
+import time
+import unicodedata
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable
+
+import numpy as np
+import pandas as pd
+
+from . import config
+from . import ext_indices
+from . import race_marks
+from .csvio import norm_series, norm_text
+from .finish import parse_finish
+from .hensachi import compute_indicator
+from .indicators import spec_for
+from .normalize import (distance_series, horse_race_id, race_id_without_horse, shinba_mask,
+                        split_surface_distance)
+from .past_perf_indices import JRA_PLACES, PLACE_OF_CODE, base_csv_paths
+
+Logger = Callable[[str], None]
+
+VERSION = 1
+CACHE_FILE = "__bias_cache__.csv.gz"
+CACHE_META = "__bias_cache__.json"
+CHECK_INTERVAL = 60.0          # 元のファイルの確認（フォルダの走査）をこの秒数より頻繁にはしない
+CLOCK = time.monotonic         # テストで差し替える
+RID = "レースID(新)"
+EPS = 1e-9
+
+SURFACES = ("芝", "ダ")
+GOINGS = ("良", "稍", "重", "不")
+GOING_LABELS = {"良": "良", "稍": "稍重", "重": "重", "不": "不良"}
+_GOING_MAP = {"良": "良", "稍": "稍", "稍重": "稍", "重": "重", "不": "不", "不良": "不"}
+FENCES = ("A", "B", "C", "D")
+BANDS = ("短距離", "マイル", "中距離", "長距離")
+BAND_EDGES = {"芝": (1400, 1800, 2400), "ダ": (1300, 1600, 2000)}     # shisu.baselines.dist_band と同じ区切り
+CLASS_KINDS = ("新馬", "未勝利", "1勝", "2勝", "3勝", "オープン", "重賞", "G1")
+TIERS = ("下級", "上級")
+TIER_OF = {"未勝利": "下級", "1勝": "下級", "2勝": "上級", "3勝": "上級", "オープン": "上級", "重賞": "上級", "G1": "上級"}
+PLACE_CHAR = {"札幌": "札", "函館": "函", "福島": "福", "新潟": "新", "東京": "東", "中山": "中", "中京": "名", "京都": "京",
+              "阪神": "阪", "小倉": "小"}
+
+STRIDE_MAIN = ("先行", "追走", "持久", "持続", "瞬発")
+STRIDE_REF = ("SAV", "ST指数", "仕上り", "展開", "合計値")
+YASUI_MAIN = ("安井_スピード", "安井_スタミナ", "安井_パワー", "安井_根性", "安井_賢さ")
+YASUI_REF = ("安井_ランク", "安井_体力", "安井_やる気")
+INDICATORS = STRIDE_MAIN + STRIDE_REF + YASUI_MAIN + YASUI_REF
+RANK_PREFIX = "r_"
+TOP_RANK = 3                   # 「1〜3位（同率含む）」= 順位 ≤ 3
+QUADRANTS = ("技術", "支配", "悠々自適", "脳筋")
+
+# 気象の印
+WEATHER_KINDS = ("wind", "temp", "precip")
+WEATHER_LABELS = {"wind": "平均風速", "temp": "気温", "precip": "24H降水量"}
+_WEATHER_PREFIX = (("avg_wind_speed", "wind"), ("temperature", "temp"), ("precipitation", "precip"))
+WIND_DIRS = ("向風", "追風", "横風等")
+WIND_CODES = {"05": "向風", "0E": "向風", "03": "追風", "00": "追風", "08": "横風等"}
+_COLOR_RE = re.compile(r"^[0-9A-Fa-f]{2}")
+_NUM_RE = re.compile(r"^[-+]?\d+(?:\.\d+)?")
+
+# 検索の既定と緩和の幅
+DAY_TOL = 1
+CUSHION_TOL = 0.5
+MOIST_TOL = {"芝": 2.5, "ダ": 2.0}
+TEMP_MARGIN = 1.0
+WIND_MARGIN = 0.5
+CALM_WIND = 2.5                # 風速の最高がこれ以下なら「この風速以下のレース全部」（風向きは見ない）
+PRECIP_EDGES = (1.0, 5.5, 10.0, 20.0, 30.0)
+PRECIP_BINS = ("0〜1", "1.5〜5.5", "6〜10", "10.5〜20", "20.5〜30", "30.5以上")
+RELAX = {"day": 1, "cushion": 0.5, "temp": 1.0, "wind": 0.5}
+# 含水率の幅の足し分は芝・ダで違う（既定の幅 芝 ±2.5／ダ ±2.0 が、どちらも依頼の「含水率±4.0」になるように）
+RELAX_MOIST = {"芝": 1.5, "ダ": 2.0}
+RELAX_MAX_DAYS = 2             # 完全一致の開催日がこの日数以下なら、条件を1段階ゆるめた候補を出す
+MIN_N = 10
+MIN_E = 2.0
+TOP_N = 10
+TRIPLE_MAX = 30                # 3軸は、満たした組がこれを超えたら上位・下位 各 TRIPLE_SIDE 件
+TRIPLE_SIDE = 15
+OE_HIGH = 1.15
+OE_LOW = 0.85
+RULE7_FRONT = 0.70
+RULE7_BACK = 0.30
+WAKU_MIN_HEADS = 12
+WEIGHTS = (1.0, 0.5)
+MODES = ("match", "all")
+
+STR_COLS = ("rid16", "date", "place", "kaisai", "surface", "band", "fence", "going", "cls", "tier", "jockey", "sire", "bms",
+            "wind_dir", "quad", "vert")
+INT_COLS = ("kai", "day", "R", "dist", "n", "p3", "waku", "uma", "c4")
+FLOAT_COLS = ("cushion", "moist", "precip", "temp", "wind")
+RACE_COLS = ("rid16", "date", "place", "kaisai", "kai", "day", "R", "surface", "dist", "band", "fence", "going", "cls", "tier",
+             "n", "cushion", "moist", "precip", "temp", "wind", "wind_dir")
+BASE_WANTED = frozenset({RID, "レースID(旧)", "レースID(新/馬番無)", "日付S", "開催", "場所", "距離", "芝・ダ", "芝ダ", "馬場状態", "馬場",
+                         "クラス名", "クラス", "着順", "枠番", "枠", "馬番", "騎手", "4角", "4角通過", "通過4", "コース区分", "仮柵",
+                         "父タイプ名", "母父タイプ名", "トラックコード(JV)"})
+
+
+def rank_col(indicator: str) -> str:
+    return RANK_PREFIX + indicator
+
+
+def all_columns() -> list[str]:
+    return list(STR_COLS) + list(INT_COLS) + list(FLOAT_COLS) + [rank_col(i) for i in INDICATORS]
+
+
+# ---------------------------------------------------------------------------
+# 小さな部品
+# ---------------------------------------------------------------------------
+def _hdr(name) -> str:
+    """列の見出し（NFKC・空白除去。「４角」→「4角」）。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(name)))
+
+
+def _col(df: pd.DataFrame, *names: str) -> pd.Series:
+    for n in names:
+        if n in df.columns:
+            return df[n]
+    return pd.Series("", index=df.index, dtype=object)
+
+
+def class_kind(cls) -> str:
+    """クラス名 → 新馬 / 未勝利 / 1勝 / 2勝 / 3勝 / オープン / 重賞 / G1。障害・分からない値は ""。
+    （500万 = 1勝・1000万 = 2勝・1600万 = 3勝、OP・OP(L)・L = オープン、G2・G3 = 重賞）"""
+    t = norm_text(cls)
+    u = t.upper()
+    if not t or u.startswith("J") or "障" in t:
+        return ""
+    if "新馬" in t:
+        return "新馬"
+    if "未勝利" in t:
+        return "未勝利"
+    if u in ("G1", "GI"):
+        return "G1"
+    if u in ("G2", "G3", "GII", "GIII") or "重賞" in t:
+        return "重賞"
+    if u in ("OP", "OP(L)", "L", "(L)") or "オープン" in t or "リステッド" in t:
+        return "オープン"
+    for pat, name in ((r"500万|(?<!\d)1勝", "1勝"), (r"1000万|(?<!\d)2勝", "2勝"), (r"1600万|(?<!\d)3勝", "3勝")):
+        if re.search(pat, t):
+            return name
+    return ""
+
+
+def class_tier(kind: str) -> str:
+    """クラス層: 下級（未勝利・1勝）/ 上級（2勝以上）。新馬・分からないクラスは ""（「全体」にだけ入る）。"""
+    return TIER_OF.get(kind, "")
+
+
+def dist_band(surface, dist) -> str:
+    """距離帯（短距離 / マイル / 中距離 / 長距離）。芝 〜1400/〜1800/〜2400/2401〜、ダ 〜1300/〜1600/〜2000/2001〜。"""
+    edges = BAND_EDGES.get(surface)
+    try:
+        d = float(dist)
+    except (TypeError, ValueError):
+        return ""
+    if edges is None or not math.isfinite(d) or d <= 0:
+        return ""
+    return BANDS[sum(1 for e in edges if d > e)]
+
+
+def front_limit(n) -> int | None:
+    """4角で「前」とする番手の上限: 15〜18頭 5番手・10〜14頭 4番手・9頭 3番手・6〜8頭 2番手。それ以外の頭数は None。"""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return None
+    if 15 <= n <= 18:
+        return 5
+    if 10 <= n <= 14:
+        return 4
+    if n == 9:
+        return 3
+    if 6 <= n <= 8:
+        return 2
+    return None
+
+
+def precip_bin(v) -> int | None:
+    """24H降水量 → 区分の番号（0: ≤1.0／1: ≤5.5／2: ≤10.0／3: ≤20.0／4: ≤30.0／5: 30.0超）。値なしは None。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return sum(1 for e in PRECIP_EDGES if f > e + EPS)
+
+
+def measure(v) -> float | None:
+    """クッション値・含水率の数。読めない・0 以下（計測なしの印）は None（shisu.conditions の読み方と同じ）。"""
+    try:
+        f = float(norm_text(v).replace("%", ""))
+    except ValueError:
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def fmt(v, nd: int = 1) -> str:
+    """数の表示（None・NaN は ""）。"""
+    if v is None:
+        return ""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(f):
+        return ""
+    return f"{f:.{nd}f}"
+
+
+def fmt_g(v) -> str:
+    """入力した値の表示（4 → 4、9.5 → 9.5）。"""
+    if v is None:
+        return ""
+    f = float(v)
+    return str(int(f)) if f == int(f) else f"{f:g}"
+
+
+# ---------------------------------------------------------------------------
+# 気象の印（平均風速＋風向き・気温・24H降水量）
+# ---------------------------------------------------------------------------
+def weather_kind_of(name: str) -> str | None:
+    n = name.casefold()
+    if not n.endswith(".csv"):
+        return None
+    for prefix, kind in _WEATHER_PREFIX:
+        if n.startswith(prefix):
+            return kind
+    return None
+
+
+def split_color(raw) -> tuple[str, str]:
+    """第3列の値 → (カラーコード2桁（大文字。無ければ ""）, 残り)。
+    先頭2文字が16進ならカラーコード。ただし残りが小数点で始まるとき（"25.3" など、カラーコードの付いていない値）は
+    カラーコードなしとして全体を値にする。"""
+    s = "" if raw is None else str(raw)
+    if _COLOR_RE.match(s) and not s[2:].lstrip().startswith("."):
+        return s[:2].upper(), s[2:]
+    return "", s
+
+
+def parse_number(text) -> float | None:
+    """値の部分 → 数。---- ・－ ・空・数でないものは None。"""
+    t = unicodedata.normalize("NFKC", "" if text is None else str(text)).strip().replace("−", "-")
+    m = _NUM_RE.match(t)
+    if not m:
+        return None
+    f = float(m.group())
+    return f if math.isfinite(f) else None
+
+
+def parse_weather_value(kind: str, raw) -> tuple[float | None, str]:
+    """(値, 風向き)。風向きは平均風速だけ（カラーコードを除く前の先頭2桁から。知らないコードは ""）。
+    風速・降水量の負の値は値なし。"""
+    code, rest = split_color(raw)
+    v = parse_number(rest)
+    if v is not None and kind in ("wind", "precip") and v < 0:
+        v = None
+    return v, (WIND_CODES.get(code, "") if kind == "wind" else "")
+
+
+def find_weather_files(root: Path | str | None = None, log: Logger | None = None) -> list[race_marks.MarkFile]:
+    """race_marks/ の下の気象3種のファイル（相対パスの名前順。ZIP の中は名前の順）。フォルダが無ければ空。"""
+    root = Path(root) if root is not None else config.race_marks_dir()
+    log = log or (lambda m: None)
+    out: list[race_marks.MarkFile] = []
+    if not root.is_dir():
+        return out
+    for p in race_marks._walk(root):
+        kind = weather_kind_of(p.name)
+        if kind:
+            out.append(race_marks.MarkFile(kind, p))
+            continue
+        if not p.name.casefold().endswith(".zip"):
+            continue
+        try:
+            with zipfile.ZipFile(p) as z:
+                names = sorted(n for n in z.namelist() if not n.endswith("/"))
+        except Exception as e:
+            log(f"[WARN] 気象の印: {p.name} を ZIP として読めません（{type(e).__name__}: {e}）")
+            continue
+        for n in names:
+            parts = n.replace("\\", "/").split("/")
+            if any(x.startswith(".") or x.casefold() == "__macosx" for x in parts):
+                continue
+            kind = weather_kind_of(parts[-1])
+            if kind:
+                out.append(race_marks.MarkFile(kind, p, n))
+    return out
+
+
+def parse_weather_text(kind: str, text: str) -> tuple[list[tuple[str, float | None, str]], int]:
+    """「開催名, RX…, カラーコード+値」→ ([(RX, 値, 風向き)], 読めなかった行数)。"""
+    rows: list[tuple[str, float | None, str]] = []
+    bad = 0
+    for i, row in enumerate(csv.reader(io.StringIO(text))):
+        if not row or not any(c.strip() for c in row):
+            continue
+        rx = unicodedata.normalize("NFKC", row[1]).strip().upper() if len(row) > 1 else ""
+        if not race_marks._RX_RE.match(rx):
+            if not (i == 0 and not re.search(r"\d{4,}", rx)):        # 1行目の見出しは数えない
+                bad += 1
+            continue
+        v, d = parse_weather_value(kind, row[2] if len(row) > 2 else "")
+        rows.append((rx, v, d))
+    return rows, bad
+
+
+def load_weather(root: Path | str | None = None, log: Logger | None = None) -> dict[str, dict]:
+    """RX… → {"wind": 風速, "wind_dir": 風向き, "temp": 気温, "precip": 降水量}（値のあるものだけ）。
+    同じレースが複数のファイルにあれば後のファイル（値なしでは上書きしない）。読めないファイルは飛ばして log に残す。"""
+    log = log or (lambda m: None)
+    table: dict[str, dict] = {}
+    for mf in find_weather_files(root, log):
+        try:
+            rows, bad = parse_weather_text(mf.kind, race_marks._decode(race_marks._read_bytes(mf)))
+        except Exception as e:
+            log(f"[WARN] 気象の印（{WEATHER_LABELS[mf.kind]}）: {mf.label} を読めません（{type(e).__name__}: {e}）")
+            continue
+        if bad:
+            log(f"[WARN] 気象の印（{WEATHER_LABELS[mf.kind]}）: {mf.label} の読めない行 {bad} 件を飛ばしました")
+        for rx, v, d in rows:
+            if v is None:
+                continue
+            rec = table.setdefault(rx, {})
+            rec[mf.kind] = v
+            if mf.kind == "wind":
+                rec["wind_dir"] = d
+    return table
+
+
+# ---------------------------------------------------------------------------
+# 騎手マトリクス
+# ---------------------------------------------------------------------------
+@dataclass
+class JockeyMatrix:
+    by_key: dict[str, tuple[str, str]] = field(default_factory=dict)      # 照合キー → (象限, 縦軸3値)
+    by_name: dict[str, tuple[str, str]] = field(default_factory=dict)     # 騎手名 → (象限, 縦軸3値)
+    placed: bool = False
+    note: str = ""
+
+    def get(self, jockey) -> tuple[str, str]:
+        """基本CSVの 騎手 → (象限, 縦軸3値)。照合キー → 騎手名 の順に完全一致。無ければ ("", "")。"""
+        j = norm_text(jockey)
+        return self.by_key.get(j) or self.by_name.get(j) or ("", "")
+
+
+def load_jockey_matrix(path: Path | str | None = None) -> JockeyMatrix:
+    """騎手マトリクス（列は見出しの部分一致: 照合キー・騎手名・象限・縦軸3値）。無い・読めない・列が無いときは placed=False。"""
+    path = Path(path) if path is not None else config.jockey_matrix_path()
+    missing = f"騎手マトリクス未配置（{_matrix_label(path)}）"
+    if not path.is_file():
+        return JockeyMatrix(note=missing)
+    df = None
+    for enc in ("utf-8-sig", "utf-8", "cp932"):
+        try:
+            df = pd.read_csv(path, encoding=enc, dtype=str, keep_default_na=False)
+            break
+        except UnicodeDecodeError:
+            continue
+        except Exception as e:
+            return JockeyMatrix(note=f"{missing}: 読めません（{type(e).__name__}: {e}）")
+    if df is None:
+        return JockeyMatrix(note=f"{missing}: 文字コードを読めません")
+    heads = {c: _hdr(c) for c in df.columns}
+
+    def find(word: str):
+        return next((c for c, h in heads.items() if word in h), None)
+    c_key, c_name, c_quad, c_vert = find("照合キー"), find("騎手名"), find("象限"), find("縦軸3値")
+    if c_quad is None or (c_key is None and c_name is None):
+        return JockeyMatrix(note=f"{missing}: 列（照合キー・騎手名・象限）が見つかりません")
+    m = JockeyMatrix(placed=True)
+    for rec in df.to_dict("records"):
+        val = (norm_text(rec[c_quad]), norm_text(rec[c_vert]) if c_vert else "")
+        if not any(val):
+            continue
+        k = norm_text(rec[c_key]) if c_key else ""
+        n = norm_text(rec[c_name]) if c_name else ""
+        if k:
+            m.by_key.setdefault(k, val)
+        if n:
+            m.by_name.setdefault(n, val)
+    if c_vert is None:
+        m.note = "騎手マトリクスに 縦軸3値 の列がありません（象限だけを使います）"
+    return m
+
+
+def _matrix_label(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(Path(__file__).resolve().parent.parent).as_posix()
+    except (ValueError, OSError):
+        return str(path)
+
+
+# ---------------------------------------------------------------------------
+# 元のファイルと印
+# ---------------------------------------------------------------------------
+@dataclass
+class Sources:
+    csv_dir: Path
+    marks_dir: Path
+    ext_dir: Path
+    matrix_path: Path
+    bases: list[Path] = field(default_factory=list)
+    mark_files: list[Path] = field(default_factory=list)                 # race_marks/ の下の CSV・ZIP
+    ext: dict[str, ext_indices.ExtSource] = field(default_factory=dict)  # 対象の指数だけ
+
+
+def scan_sources(csv_dir=None, marks_dir=None, ext_dir=None, matrix_path=None) -> Sources:
+    src = Sources(Path(csv_dir) if csv_dir is not None else config.csv_dir(),
+                  Path(marks_dir) if marks_dir is not None else config.race_marks_dir(),
+                  Path(ext_dir) if ext_dir is not None else config.ext_dir(),
+                  Path(matrix_path) if matrix_path is not None else config.jockey_matrix_path())
+    src.bases = base_csv_paths(src.csv_dir)
+    if src.marks_dir.is_dir():
+        src.mark_files = [p for p in race_marks._walk(src.marks_dir) if p.suffix.casefold() in (".csv", ".zip")]
+    if src.ext_dir.is_dir():
+        found, _skipped = ext_indices.discover(src.ext_dir, log=lambda m: None)
+        src.ext = {k: v for k, v in found.items() if k in INDICATORS}
+    return src
+
+
+def _stat(path: Path, root: Path | None) -> list:
+    try:
+        st = path.stat()
+        size, mtime = st.st_size, st.st_mtime_ns
+    except OSError:
+        size, mtime = -1, -1
+    try:
+        rel = path.relative_to(root).as_posix() if root is not None else path.name
+    except ValueError:
+        rel = path.name
+    return [rel, size, mtime]
+
+
+def signature(src: Sources) -> str:
+    """元のファイル（基本CSV・race_marks/・対象の指数の ext_indices/・騎手マトリクス）の (相対パス, 大きさ, 更新時刻ns) の印。"""
+    body = {"version": VERSION,
+            "bases": [_stat(p, src.csv_dir) for p in src.bases],
+            "marks": [_stat(p, src.marks_dir) for p in src.mark_files],
+            "ext": {k: [_stat(p, src.ext_dir) for p in v.files] for k, v in sorted(src.ext.items())},
+            "matrix": _stat(src.matrix_path, None) if src.matrix_path.is_file() else None}
+    return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# 1頭1行の表を作る
+# ---------------------------------------------------------------------------
+def read_base(path: Path | str) -> pd.DataFrame:
+    """基本CSVから要る列だけを文字列で読む（cp932 → utf-8-sig → utf-8。見出しは NFKC・空白除去にそろえる）。"""
+    usecols = lambda c: _hdr(c) in BASE_WANTED          # noqa: E731
+    df = None
+    for enc in ("cp932", "utf-8-sig", "utf-8"):
+        try:
+            got = pd.read_csv(path, encoding=enc, dtype=str, keep_default_na=False, usecols=usecols)
+        except UnicodeDecodeError:
+            continue
+        got.columns = [_hdr(c) for c in got.columns]
+        if df is None or RID in got.columns:
+            df = got
+        if RID in got.columns:
+            break
+    if df is None:
+        with open(path, encoding="cp932", errors="replace", newline="") as f:
+            df = pd.read_csv(f, dtype=str, keep_default_na=False, usecols=usecols)
+        df.columns = [_hdr(c) for c in df.columns]
+    return df.loc[:, ~df.columns.duplicated()]
+
+
+def indicator_ranks(raw: pd.DataFrame, keep: pd.Series, race_key: pd.Series, cls_raw: pd.Series,
+                    lookup: ext_indices.ExtLookup) -> pd.Series:
+    """外部指数のレース内順位（keep の行だけ。無ければ NA）。過去側（replace_csv_ver3.process_ext → process_frame）と同じ手順:
+    基本CSVの全馬に attach_filled（ファイルに無い馬は 0・形式B/C はファイルの順位）→ 障害と取消・除外を外して compute_indicator。"""
+    att = ext_indices.attach_filled(raw, lookup)
+    ind = compute_indicator(att.values[keep], race_key[keep], spec_for(lookup.indicator), shinba_mask(cls_raw[keep]),
+                            att.ranks[keep] if att.ranks is not None else None, att.absent[keep])
+    return ind["順位"]
+
+
+MAX_NOTES = 30                 # info["notes"] に残す警告の数の上限
+
+
+def as_categories(frame: pd.DataFrame) -> pd.DataFrame:
+    """文字の列をカテゴリにする（37万行 × 16列の文字列を持たない。カテゴリは値の名前順で、作り方に依らない）。"""
+    for c in STR_COLS:
+        frame[c] = pd.Categorical(frame[c].astype(object).where(frame[c].notna(), ""))
+    return frame
+
+
+def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, dict]:
+    """元のファイル → (1頭1行の表（all_columns() の列）, info)。基本CSVが無ければ ValueError。"""
+    out_log = log or (lambda m: None)
+    notes: list[str] = []
+    warned: list[str] = []
+
+    def log(m: str) -> None:                             # 読めないファイル・行の警告は画面にも出す（info["notes"]）
+        if m.startswith("[WARN]"):
+            warned.append(m[len("[WARN]"):].strip())
+        out_log(m)
+    if not src.bases:
+        raise ValueError("基本CSV（csv_files/全場_タイムM.csv）がありません")
+    raws = [read_base(p) for p in src.bases]
+    raw = raws[0] if len(raws) == 1 else pd.concat(raws, ignore_index=True, sort=False).fillna("")
+    del raws
+    if RID not in raw.columns:
+        raise ValueError(f"基本CSV（{src.bases[0].name}）に {RID} 列がありません")
+    rid18 = horse_race_id(norm_series(raw[RID]), _col(raw, "馬番"))
+    ok = rid18.str.fullmatch(r"\d{18}").fillna(False).astype(bool) & ~rid18.duplicated()
+    if not ok.all():
+        notes.append(f"基本CSVの {int((~ok).sum())} 行は、レースID(新) を18桁にできない・同じ馬の重複なので使いません")
+        raw = raw[ok].reset_index(drop=True)
+    rid_raw = norm_series(raw[RID])
+    rid18 = horse_race_id(rid_raw, _col(raw, "馬番"))
+    rid16 = rid18.str.slice(0, 16)
+    race_key = race_id_without_horse(rid_raw, raw["レースID(新/馬番無)"] if "レースID(新/馬番無)" in raw.columns else None)
+    del rid_raw
+
+    place = norm_series(_col(raw, "場所"))
+    place = place.where(place != "", rid18.str.slice(8, 10).map(PLACE_OF_CODE).fillna("")).astype(object)
+    surface, dist_txt = split_surface_distance(_col(raw, "芝・ダ", "芝ダ"), _col(raw, "距離"))
+    dist = pd.to_numeric(distance_series(dist_txt), errors="coerce")
+    track = pd.to_numeric(norm_series(_col(raw, "トラックコード(JV)")), errors="coerce")
+    jump = (surface == "障") | (track >= 51).fillna(False)
+    fin = parse_finish(_col(raw, "着順"))
+    cls_raw = norm_series(_col(raw, "クラス名", "クラス"))
+    keep = (fin["denom"] & ~jump).astype(bool)          # 出走した馬（取消・除外・障害を除く）
+
+    use = keep & place.isin(JRA_PLACES) & surface.isin(SURFACES)
+    out = pd.DataFrame(index=raw.index[use])
+    out["rid16"] = rid16[use]
+    out["date"] = rid18[use].str.slice(0, 8)
+    out["place"] = place[use]
+    kai = pd.to_numeric(rid18[use].str.slice(10, 12), errors="coerce")
+    day = pd.to_numeric(rid18[use].str.slice(12, 14), errors="coerce")
+    kaisai = norm_series(_col(raw, "開催"))[use]
+    made = kai.astype(int).astype(str) + out["place"].map(PLACE_CHAR).fillna("") + day.astype(int).astype(str)
+    out["kaisai"] = kaisai.where(kaisai != "", made).astype(object)
+    out["surface"] = surface[use]
+    d = dist[use]
+    code = pd.Series(0, index=out.index)
+    for sd, edges in BAND_EDGES.items():
+        code = code.where(out["surface"] != sd, sum((d > e).astype(int) for e in edges))
+    band = code.map(dict(enumerate(BANDS)))
+    out["band"] = band.where(d.notna() & (d > 0), "").astype(object)
+    has_fence_col = any(c in raw.columns for c in ("コース区分", "仮柵"))
+    has_c4_col = any(c in raw.columns for c in ("4角", "4角通過", "通過4"))
+    fence = norm_series(_col(raw, "コース区分", "仮柵"))[use].str.upper().str.extract(r"^([A-D])", expand=False).fillna("")
+    out["fence"] = fence.where(out["surface"] == "芝", "").astype(object)
+    out["going"] = norm_series(_col(raw, "馬場状態", "馬場"))[use].map(_GOING_MAP).fillna("").astype(object)
+    kinds = {v: class_kind(v) for v in cls_raw[use].unique()}
+    out["cls"] = cls_raw[use].map(kinds).astype(object)
+    out["tier"] = out["cls"].map(TIER_OF).fillna("").astype(object)
+    out["jockey"] = norm_series(_col(raw, "騎手"))[use]
+    out["sire"] = norm_series(_col(raw, "父タイプ名"))[use]
+    out["bms"] = norm_series(_col(raw, "母父タイプ名"))[use]
+    out["kai"], out["day"] = kai, day
+    out["R"] = pd.to_numeric(rid18[use].str.slice(14, 16), errors="coerce")
+    out["dist"] = d
+    out["n"] = out.groupby("rid16")["rid16"].transform("size")            # 出走頭数（取消・除外を除いて数える）
+    out["p3"] = fin["place"][use].astype(int)
+    waku = pd.to_numeric(norm_series(_col(raw, "枠番", "枠"))[use], errors="coerce")
+    out["waku"] = waku.where((waku >= 1) & (waku <= 8))
+    out["uma"] = pd.to_numeric(rid18[use].str.slice(16, 18), errors="coerce")
+    c4 = pd.to_numeric(norm_series(_col(raw, "4角", "4角通過", "通過4"))[use].str.extract(r"^(\d+)", expand=False), errors="coerce")
+    out["c4"] = c4.where(c4 > 0)
+    del rid18, rid16, place, surface, dist_txt, dist, track, jump, fin, kai, day, kaisai, made, d, code, band, fence, waku, c4
+
+    # レース印（クッション値・含水率）と気象（レース単位。RX… で引く）
+    race_ids = pd.unique(out["rid16"])
+    rx = {r: race_marks.rx_of(r) for r in race_ids}
+    mark_kinds = {f.kind for f in race_marks.find_files(src.marks_dir)}
+    weather_kinds = {f.kind for f in find_weather_files(src.marks_dir)}
+    marks = race_marks.load_dir(src.marks_dir, log) if mark_kinds else race_marks.RaceMarks()
+    weather = load_weather(src.marks_dir, log)
+    surf_of = dict(zip(out["rid16"], out["surface"]))
+    cushion, moist, wx = {}, {}, {k: {} for k in ("wind", "temp", "precip", "wind_dir")}
+    for r in race_ids:
+        rec = marks.table.get(rx[r])
+        if rec:
+            c = measure(rec.get("cushion")) if surf_of[r] == "芝" else None
+            m = measure(rec.get("moist_turf" if surf_of[r] == "芝" else "moist_dirt"))
+            if c is not None:
+                cushion[r] = c
+            if m is not None:
+                moist[r] = m
+        w = weather.get(rx[r])
+        if w:
+            for k in wx:
+                if w.get(k) not in (None, ""):
+                    wx[k][r] = w[k]
+    out["cushion"] = out["rid16"].map(cushion).astype(float)
+    out["moist"] = out["rid16"].map(moist).astype(float)
+    for k in ("precip", "temp", "wind"):
+        out[k] = out["rid16"].map(wx[k]).astype(float)
+    out["wind_dir"] = out["rid16"].map(wx["wind_dir"]).fillna("").astype(object)
+    del marks, weather, surf_of, rx
+
+    matrix = load_jockey_matrix(src.matrix_path)
+    jk = {j: matrix.get(j) for j in out["jockey"].unique()} if matrix.placed else {}
+    out["quad"] = out["jockey"].map({j: v[0] for j, v in jk.items()}).fillna("").astype(object)
+    out["vert"] = out["jockey"].map({j: v[1] for j, v in jk.items()}).fillna("").astype(object)
+    out = as_categories(out)
+
+    # 外部指数の順位（過去側と同じ関数）。基本CSVは、照合に要る列だけを残す
+    raw = raw[[c for c in (RID, "レースID(旧)", "馬番") if c in raw.columns]].copy()
+    gc.collect()
+    have: list[str] = []
+    for ind in INDICATORS:
+        s = src.ext.get(ind)
+        col = np.full(len(out), np.nan)
+        if s is not None:
+            try:
+                lookup = ext_indices.load_source(s, log=log)
+                col = indicator_ranks(raw, keep, race_key, cls_raw, lookup).reindex(out.index).astype("float64").to_numpy()
+                have.append(ind)
+                del lookup
+            except Exception as e:                       # 1つの指数が読めなくても、ほかは作る
+                notes.append(f"外部指数 {ind} を読めません（{type(e).__name__}: {e}）")
+            gc.collect()
+            out_log(f"[INFO] 馬場バイアス: 外部指数 {ind} の順位を付けました")
+        out[rank_col(ind)] = col
+    del raw, keep, race_key, cls_raw
+
+    out = out[all_columns()].sort_values(["rid16", "uma"], kind="stable").reset_index(drop=True)
+    for c in list(INT_COLS) + list(FLOAT_COLS) + [rank_col(i) for i in INDICATORS]:
+        out[c] = pd.to_numeric(out[c], errors="coerce").astype("float64")
+
+    if not has_fence_col:
+        notes.append("基本CSVに コース区分（仮柵）の列がありません（仮柵の条件は使えません）")
+    if not has_c4_col:
+        notes.append("基本CSVに 4角 の列がありません（脚質の集計はできません）")
+    notes += warned
+    if len(notes) > MAX_NOTES:
+        notes = notes[:MAX_NOTES] + [f"…ほか {len(notes) - MAX_NOTES} 件"]
+    missing = [f"{race_marks.KIND_LABELS[k]}（race_marks/{k}*.csv）" for k in ("cushion", "moisture") if k not in mark_kinds]
+    missing += [f"{WEATHER_LABELS[k]}（race_marks/{p}*.csv）" for p, k in _WEATHER_PREFIX if k not in weather_kinds]
+    absent = [i for i in INDICATORS if i not in src.ext]
+    if absent:
+        missing.append("外部指数（ext_indices/）: " + "・".join(absent))
+    races = out.drop_duplicates("rid16")
+    info = {"bases": [p.name for p in src.bases], "rows": int(len(out)), "races": int(len(races)),
+            "dates": [str(out["date"].astype(object).min()), str(out["date"].astype(object).max())] if len(out) else ["", ""],
+            "indicators": {i: int(out.loc[out[rank_col(i)].notna(), "rid16"].nunique()) for i in have},
+            "has_fence": bool(has_fence_col and (out["fence"] != "").any()),
+            "matrix": {"placed": matrix.placed, "note": matrix.note, "path": _matrix_label(src.matrix_path),
+                       "matched": int((out["quad"] != "").sum())},
+            "marks": {"cushion": int(races["cushion"].notna().sum()), "moist": int(races["moist"].notna().sum())},
+            "weather": {k: int(races[k].notna().sum()) for k in WEATHER_KINDS},
+            "missing": missing, "notes": notes}
+    return out, info
+
+
+# ---------------------------------------------------------------------------
+# キャッシュ（master_csv/__bias_cache__.csv.gz ＋ .json）
+# ---------------------------------------------------------------------------
+def save_cache(frame: pd.DataFrame, info: dict, sig: str, master_dir: Path | str) -> Path:
+    """UTF-8・gzip（見出しに時刻・名前を入れない）。一時ファイルに少しずつ書いてから置き換える。"""
+    d = Path(master_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    path, meta = d / CACHE_FILE, d / CACHE_META
+    tmp = d / (CACHE_FILE + ".part")
+    try:
+        with open(tmp, "wb") as f:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=f, compresslevel=4, mtime=0) as gz:
+                with io.TextIOWrapper(gz, encoding="utf-8", newline="") as text:
+                    frame.to_csv(text, index=False, float_format="%.10g", chunksize=50000)      # 3.0 ではなく 3 と書く
+        os.replace(tmp, path)
+        tmp = d / (CACHE_META + ".part")
+        tmp.write_text(json.dumps({"version": VERSION, "signature": sig, "rows": int(len(frame)), "info": info},
+                                  ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, meta)
+    finally:
+        for p in (d / (CACHE_FILE + ".part"), d / (CACHE_META + ".part")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    return path
+
+
+def load_cache(master_dir: Path | str, sig: str) -> tuple[pd.DataFrame, dict] | None:
+    """印が同じキャッシュ。無い・印や版が違う・読めない・列や行数が違うときは None（作り直す）。"""
+    d = Path(master_dir)
+    try:
+        meta = json.loads((d / CACHE_META).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or meta.get("version") != VERSION or meta.get("signature") != sig \
+            or not isinstance(meta.get("info"), dict):
+        return None
+    try:
+        df = pd.read_csv(d / CACHE_FILE, encoding="utf-8", dtype={c: str for c in STR_COLS}, keep_default_na=False,
+                         na_values=[""])
+    except Exception:
+        return None
+    cols = all_columns()
+    if list(df.columns) != cols or len(df) != meta.get("rows"):
+        return None
+    try:
+        df = as_categories(df)
+        for c in cols[len(STR_COLS):]:
+            df[c] = pd.to_numeric(df[c], errors="raise").astype("float64")
+    except (ValueError, TypeError):
+        return None
+    return df, meta["info"]
+
+
+# ---------------------------------------------------------------------------
+# メモリの表
+# ---------------------------------------------------------------------------
+class Prepared:
+    """検索・集計に使う形: 1頭1行の表 df と、レース単位の配列（r_…）・各馬のレースの番号 horse_race。"""
+
+    def __init__(self, frame: pd.DataFrame, info: dict, origin: str = "built", signature: str = ""):
+        self.df = frame
+        self.info = info
+        self.origin = origin                    # "built"（元から作った）/ "cache"（キャッシュを読んだ）
+        self.signature = signature              # 元のファイルの印
+        codes, _uniq = pd.factorize(frame["rid16"])
+        self.horse_race = np.asarray(codes, dtype=np.int64)
+        _u, first = np.unique(self.horse_race, return_index=True) if len(frame) else (np.array([]), np.array([], dtype=int))
+        self.races = frame.iloc[first][list(RACE_COLS)].reset_index(drop=True)
+        r = self.races
+        self.r_date = r["date"].to_numpy(dtype=object)
+        self.r_place = r["place"].to_numpy(dtype=object)
+        self.r_surface = r["surface"].to_numpy(dtype=object)
+        self.r_band = r["band"].to_numpy(dtype=object)
+        self.r_tier = r["tier"].to_numpy(dtype=object)
+        self.r_cls = r["cls"].to_numpy(dtype=object)
+        self.r_going = r["going"].to_numpy(dtype=object)
+        self.r_fence = r["fence"].to_numpy(dtype=object)
+        self.r_wind_dir = r["wind_dir"].to_numpy(dtype=object)
+        self.r_num = {c: r[c].to_numpy(dtype=float) for c in ("day", "cushion", "moist", "precip", "temp", "wind")}
+
+    @property
+    def has_fence(self) -> bool:
+        return bool(self.info.get("has_fence"))
+
+
+def load(csv_dir=None, marks_dir=None, ext_dir=None, matrix_path=None, master_dir=None, log: Logger | None = None,
+         save: bool = True, rebuild: bool = False, src: Sources | None = None) -> Prepared:
+    """表を用意する（同期）。印が同じキャッシュがあれば読み、無ければ元から作って書く。基本CSVが無ければ ValueError。"""
+    log = log or (lambda m: None)
+    src = src or scan_sources(csv_dir, marks_dir, ext_dir, matrix_path)
+    if not src.bases:
+        raise ValueError("基本CSV（csv_files/全場_タイムM.csv）がありません")
+    mdir = Path(master_dir) if master_dir is not None else config.bias_cache_dir()
+    sig = signature(src)
+    if not rebuild:
+        got = load_cache(mdir, sig)
+        if got is not None:
+            log(f"[INFO] 馬場バイアス: {CACHE_FILE} を読みました（{len(got[0])} 行）")
+            return Prepared(got[0], got[1], "cache", sig)
+    frame, info = build_frame(src, log)
+    if save:
+        try:
+            save_cache(frame, info, sig, mdir)
+        except OSError as e:
+            log(f"[WARN] 馬場バイアス: {CACHE_FILE} を書けません（{e}）。メモリの表で続けます")
+    return Prepared(frame, info, "built", sig)
+
+
+@dataclass
+class Snapshot:
+    state: str                     # ready / preparing / nobase / error
+    data: Prepared | None = None
+    error: str = ""
+    busy: bool = False             # 裏で読み込み・構築中（ready でも、元のファイルが変わって作り直している間は True）
+
+
+class Store:
+    """プロセスの中で1つの表を持つ。元のファイルの確認・読み込み・構築は裏のスレッドで行い、要求は待たせない。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._reset()
+
+    def _reset(self, loc=None):
+        self.loc = loc
+        self.data: Prepared | None = None
+        self.sig = ""
+        self.checked: float | None = None
+        self.thread: threading.Thread | None = None
+        self.error = ""
+        self.nobase = False
+        self.loading = False       # 元のファイルが変わって、読み込み・構築をしている間
+        self.builds = 0            # 表を用意した回数（読み込み・構築。テスト・確認用）
+        self.scans = 0             # 元のファイルを確認した回数
+
+    @staticmethod
+    def location() -> tuple:
+        return tuple(str(p) for p in (config.csv_dir(), config.race_marks_dir(), config.ext_dir(),
+                                      config.jockey_matrix_path(), config.bias_cache_dir()))
+
+    def reset(self) -> None:
+        with self._lock:
+            t = self.thread
+        if t is not None:
+            t.join()
+        with self._lock:
+            self._reset()
+
+    def snapshot(self, refresh: bool = False, wait: bool = False) -> Snapshot:
+        loc = self.location()
+        with self._lock:
+            if loc != self.loc:                      # 置き場所が変わった（環境変数）。前の表は使わない
+                self._reset(loc)
+            t = self.thread
+            if t is None or not t.is_alive():
+                now = CLOCK()
+                if refresh or self.checked is None or now - self.checked >= CHECK_INTERVAL:
+                    if not base_csv_paths(loc[0]):   # 基本CSVが無いことは、その場で分かる
+                        self.data, self.sig, self.nobase, self.error, self.checked = None, "", True, "", now
+                        t = None
+                    else:
+                        self.nobase = False
+                        t = threading.Thread(target=self._work, args=(loc,), daemon=True, name="bias-build")
+                        self.thread = t
+                        t.start()
+        if wait and t is not None:
+            t.join()
+        with self._lock:
+            busy = self.thread is not None and self.thread.is_alive()
+            if self.data is not None:
+                return Snapshot("ready", self.data, self.error, busy and self.loading)
+            if busy:
+                return Snapshot("preparing", busy=True)
+            if self.nobase:
+                return Snapshot("nobase")
+            return Snapshot("error", error=self.error or "表を用意できませんでした")
+
+    def _work(self, loc: tuple) -> None:
+        csv_dir, marks_dir, ext_dir, matrix_path, master_dir = loc
+        try:
+            src = scan_sources(csv_dir, marks_dir, ext_dir, matrix_path)
+            with self._lock:
+                if self.loc == loc:
+                    self.scans += 1
+            if not src.bases:
+                with self._lock:
+                    if self.loc == loc:
+                        self.data, self.sig, self.nobase, self.error = None, "", True, ""
+                return
+            sig = signature(src)
+            with self._lock:
+                same = self.loc == loc and self.data is not None and self.sig == sig
+            if same:
+                return
+            with self._lock:
+                if self.loc == loc:
+                    self.loading = True
+            data = load(master_dir=master_dir, src=src)
+            with self._lock:
+                if self.loc == loc:
+                    self.data, self.sig, self.error, self.nobase = data, sig, "", False
+                    self.builds += 1
+        except Exception as e:                       # どんな失敗でも画面に理由を出す（500 にしない）
+            with self._lock:
+                if self.loc == loc:
+                    self.error = f"{type(e).__name__}: {e}"
+        finally:
+            with self._lock:
+                if self.loc == loc:
+                    self.checked = CLOCK()
+                    self.loading = False
+
+
+STORE = Store()
+
+
+# ---------------------------------------------------------------------------
+# 検索
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Query:
+    place: str = ""
+    surface: str = ""
+    goings: tuple[str, ...] = ()
+    fences: tuple[str, ...] = ()
+    day: int | None = None
+    day_tol: int = DAY_TOL
+    cushion: float | None = None
+    cushion_tol: float = CUSHION_TOL
+    moist: float | None = None
+    moist_tol: float | None = None             # None = 既定（芝 ±2.5／ダ ±2.0）
+    precip: tuple[int, ...] = ()
+    temp_lo: float | None = None
+    temp_hi: float | None = None
+    temp_margin: float = TEMP_MARGIN
+    wind_lo: float | None = None
+    wind_hi: float | None = None
+    wind_margin: float = WIND_MARGIN
+    wind_dirs: tuple[str, ...] = ()
+    band: str = ""
+    tier: str = ""
+    shinba: bool = False
+    min_n: float = MIN_N
+    min_e: float = MIN_E
+    top_n: int = TOP_N
+
+    @property
+    def ready(self) -> bool:
+        return self.place in JRA_PLACES and self.surface in SURFACES and bool(self.goings)
+
+    @property
+    def moist_width(self) -> float:
+        return MOIST_TOL.get(self.surface, 2.5) if self.moist_tol is None else self.moist_tol
+
+    @property
+    def temp_range(self) -> tuple[float, float] | None:
+        """気温の 最低・最高（片方だけならその値を両方に。逆なら入れ替える）。指定なしは None。"""
+        return _pair(self.temp_lo, self.temp_hi)
+
+    @property
+    def wind_range(self) -> tuple[float, float] | None:
+        return _pair(self.wind_lo, self.wind_hi)
+
+    @property
+    def calm(self) -> bool:
+        """風速の特則: 最高が 2.5 以下なら「風速がその値以下のレース全部」（風向きは見ない）。"""
+        w = self.wind_range
+        return w is not None and w[1] <= CALM_WIND + EPS
+
+
+def _pair(lo, hi):
+    if lo is None and hi is None:
+        return None
+    lo = hi if lo is None else lo
+    hi = lo if hi is None else hi
+    return (min(lo, hi), max(lo, hi))
+
+
+def relaxed(q: Query) -> Query:
+    """任意の数値条件を1段階ゆるめた検索: 開催日目の幅 +1・クッション値の幅 +0.5・含水率の幅 芝 +1.5／ダ +2.0（既定の幅なら
+    どちらも ±4.0）・気温の上下 +1.0・風速の上下 +0.5・降水量は選んだ区分の隣の区分も。"""
+    near = sorted({j for i in q.precip for j in (i - 1, i, i + 1) if 0 <= j < len(PRECIP_BINS)})
+    return dataclasses.replace(q, day_tol=q.day_tol + RELAX["day"], cushion_tol=q.cushion_tol + RELAX["cushion"],
+                               moist_tol=q.moist_width + RELAX_MOIST.get(q.surface, RELAX_MOIST["芝"]), temp_margin=q.temp_margin + RELAX["temp"],
+                               wind_margin=q.wind_margin + RELAX["wind"], precip=tuple(near))
+
+
+@dataclass
+class Cond:
+    key: str                 # going / fence / day / cushion / moist / precip / temp / wind / wind_dir
+    ok: np.ndarray           # 範囲のレースごとの 一致
+    values: np.ndarray | None = None      # 数の条件の値
+    lo: float | None = None
+    hi: float | None = None
+    penalize: bool = True    # 類似度の減点に使うか（風速の特則は「以下なら全部」なので使わない）
+
+    @property
+    def center(self):
+        return None if self.lo is None else (self.lo + self.hi) / 2
+
+    @property
+    def tol(self):
+        return None if self.lo is None else (self.hi - self.lo) / 2
+
+
+def _between(v: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    with np.errstate(invalid="ignore"):
+        return (v >= lo - EPS) & (v <= hi + EPS)
+
+
+def wind_limits(q: Query) -> tuple[float, float] | None:
+    """風速の範囲: 特則なら [0, 最高（緩和したぶん広げる）]、それ以外は [max(0, 最低 − 幅), 最高 + 幅]。"""
+    w = q.wind_range
+    if w is None:
+        return None
+    if q.calm:
+        return (0.0, CALM_WIND + (q.wind_margin - WIND_MARGIN))
+    return (max(0.0, w[0] - q.wind_margin), w[1] + q.wind_margin)
+
+
+def conditions(data: Prepared, q: Query, ix: np.ndarray) -> list[Cond]:
+    """「似ているか」の条件（レース単位。指定したものだけ）。値がそのレースに無ければ不一致。"""
+    out = [Cond("going", np.isin(data.r_going[ix], list(q.goings)))]
+    turf = q.surface == "芝"
+    if q.fences and turf and data.has_fence:
+        out.append(Cond("fence", np.isin(data.r_fence[ix], list(q.fences))))
+    if q.day is not None:
+        v = data.r_num["day"][ix]
+        out.append(Cond("day", _between(v, q.day - q.day_tol, q.day + q.day_tol), v, q.day - q.day_tol, q.day + q.day_tol))
+    if q.cushion is not None and turf:
+        v = data.r_num["cushion"][ix]
+        lo, hi = q.cushion - q.cushion_tol, q.cushion + q.cushion_tol
+        out.append(Cond("cushion", _between(v, lo, hi), v, lo, hi))
+    if q.moist is not None:
+        v = data.r_num["moist"][ix]
+        lo, hi = q.moist - q.moist_width, q.moist + q.moist_width
+        out.append(Cond("moist", _between(v, lo, hi), v, lo, hi))
+    if q.precip:
+        v = data.r_num["precip"][ix]
+        with np.errstate(invalid="ignore"):
+            b = sum((v > e + EPS).astype(int) for e in PRECIP_EDGES)
+        out.append(Cond("precip", np.isin(b, list(q.precip)) & ~np.isnan(v), v))
+    t = q.temp_range
+    if t is not None:
+        v = data.r_num["temp"][ix]
+        lo, hi = t[0] - q.temp_margin, t[1] + q.temp_margin
+        out.append(Cond("temp", _between(v, lo, hi), v, lo, hi))
+    w = wind_limits(q)
+    if w is not None:
+        v = data.r_num["wind"][ix]
+        out.append(Cond("wind", _between(v, w[0], w[1]), v, w[0], w[1], penalize=not q.calm))
+    if q.wind_dirs and not q.calm:
+        out.append(Cond("wind_dir", np.isin(data.r_wind_dir[ix], list(q.wind_dirs))))
+    return out
+
+
+def scope_mask(data: Prepared, q: Query) -> np.ndarray:
+    """集計の範囲（その場所・その芝ダの、距離帯・クラス層・新馬の指定に入るレース）。"""
+    m = (data.r_place == q.place) & (data.r_surface == q.surface)
+    if q.band:
+        m &= data.r_band == q.band
+    if q.tier:
+        m &= data.r_tier == q.tier                   # 新馬は 下級・上級 のどちらにも入らない
+    elif not q.shinba:
+        m &= data.r_cls != "新馬"
+    return m
+
+
+def ignored_notes(data: Prepared, q: Query) -> list[str]:
+    """指定したが使わなかった条件の説明。"""
+    out = []
+    if q.fences and q.surface != "芝":
+        out.append("仮柵は芝だけの条件なので無視しました")
+    elif q.fences and not data.has_fence:
+        out.append("基本CSVに コース区分（仮柵）の列が無いので、仮柵の条件は無視しました")
+    if q.cushion is not None and q.surface != "芝":
+        out.append("クッション値は芝だけの条件なので無視しました")
+    if q.calm and q.wind_dirs:
+        out.append(f"風速の最高が {CALM_WIND} m/s 以下なので、風速 {CALM_WIND} m/s 以下のレース全部を対象にし、風向きの条件は無視しました")
+    return out
+
+
+@dataclass
+class DayRow:
+    date: str
+    kaisai: str = ""
+    day: int | None = None
+    fence: str = ""
+    going: str = ""
+    n_match: int = 0
+    n_all: int = 0
+    cushion: float | None = None
+    moist: float | None = None
+    precip: float | None = None
+    temp_lo: float | None = None
+    temp_hi: float | None = None
+    wind_lo: float | None = None
+    wind_hi: float | None = None
+    wind_dir: str = ""
+    sim: float = 0.0
+    relaxed: bool = False
+    gaps: list[str] = field(default_factory=list)
+    checked: bool = False
+    weight: float = 1.0
+
+    @property
+    def date_text(self) -> str:
+        return f"{self.date[:4]}-{self.date[4:6]}-{self.date[6:8]}" if len(self.date) == 8 else self.date
+
+
+@dataclass
+class SearchResult:
+    q: Query
+    days: list[DayRow]
+    scope: np.ndarray            # 範囲のレースの番号
+    exact: np.ndarray            # scope と同じ長さ: 完全一致
+    loose: np.ndarray            # scope と同じ長さ: 緩和した条件での一致（緩和しなければ exact と同じ）
+    relax_tried: bool = False
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def exact_days(self) -> list[DayRow]:
+        return [d for d in self.days if not d.relaxed]
+
+    @property
+    def relaxed_days(self) -> list[DayRow]:
+        return [d for d in self.days if d.relaxed]
+
+
+def _mean(v: np.ndarray) -> float | None:
+    v = v[~np.isnan(v)]
+    return float(v.mean()) if len(v) else None
+
+
+def _mode(values: Iterable[str]) -> str:
+    c: dict[str, int] = {}
+    for v in values:
+        if v:
+            c[v] = c.get(v, 0) + 1
+    return max(c, key=lambda k: (c[k], k)) if c else ""
+
+
+def similarity(n_match: int, n_all: int, conds: list[Cond], rows: np.ndarray) -> float:
+    """類似度 = 100 × 該当R数/全R数 − Σ（数の条件ごとに）5 × min(1, |その日の該当レースの平均 − 指定の中央| / 許容幅)。0 未満は 0。"""
+    s = 100.0 * n_match / n_all if n_all else 0.0
+    for c in conds:
+        if c.lo is None or not c.penalize:
+            continue
+        m = _mean(c.values[rows])
+        if m is None:
+            continue
+        diff = abs(m - c.center)
+        s -= 5.0 * (min(1.0, diff / c.tol) if c.tol > EPS else (0.0 if diff <= EPS else 1.0))
+    return max(0.0, s)
+
+
+def _gap_text(key: str, q: Query, value: float, lo: float | None, hi: float | None) -> str:
+    """緩和候補のズレの説明（例「開催日目 6（4±1 から +1）」）。"""
+    delta = 0.0 if lo is None else (value - hi if value > hi else value - lo)
+    if key == "day":
+        return f"開催日目 {value:.0f}（{q.day}±{q.day_tol} から {delta:+.0f}）"
+    if key == "cushion":
+        return f"クッション値 {value:.1f}（{fmt_g(q.cushion)}±{fmt_g(q.cushion_tol)} から {delta:+.1f}）"
+    if key == "moist":
+        return f"含水率 {value:.1f}（{fmt_g(q.moist)}±{fmt_g(q.moist_width)} から {delta:+.1f}）"
+    if key == "temp":
+        t = q.temp_range
+        rng = fmt_g(t[0]) if t[0] == t[1] else f"{fmt_g(t[0])}〜{fmt_g(t[1])}"
+        return f"気温 {value:.1f}（{rng}±{fmt_g(q.temp_margin)} から {delta:+.1f}）"
+    if key == "wind":
+        w = q.wind_range
+        if q.calm:
+            return f"風速 {value:.1f}（{fmt_g(CALM_WIND)}以下 から {delta:+.1f}）"
+        rng = fmt_g(w[0]) if w[0] == w[1] else f"{fmt_g(w[0])}〜{fmt_g(w[1])}"
+        return f"風速 {value:.1f}（{rng}±{fmt_g(q.wind_margin)} から {delta:+.1f}）"
+    if key == "precip":
+        b = precip_bin(value)
+        chosen = "・".join(PRECIP_BINS[i] for i in q.precip)
+        return f"降水量 {value:.1f}（区分 {chosen} の隣の区分 {PRECIP_BINS[b] if b is not None else ''}）"
+    return ""
+
+
+def search(data: Prepared, q: Query, sort: str = "sim") -> SearchResult:
+    """条件に合うレースのある開催日の一覧。完全一致が RELAX_MAX_DAYS 日以下なら、1段階ゆるめた候補も足す。"""
+    scope = np.flatnonzero(scope_mask(data, q))
+    conds = conditions(data, q, scope)
+    exact = np.logical_and.reduce([c.ok for c in conds]) if len(scope) else np.zeros(0, dtype=bool)
+    dates = data.r_date[scope]
+    exact_dates = set(dates[exact].tolist())
+    res = SearchResult(q, [], scope, exact, exact, notes=ignored_notes(data, q))
+    if len(exact_dates) <= RELAX_MAX_DAYS and len(scope):
+        res.loose = np.logical_and.reduce([c.ok for c in conditions(data, relaxed(q), scope)])
+        res.relax_tried = True
+    order: dict[str, list[int]] = {}
+    for i, d in enumerate(dates.tolist()):
+        order.setdefault(d, []).append(i)
+    races = data.races
+    for d, rows_l in order.items():
+        rows = np.asarray(rows_l)
+        is_exact = d in exact_dates
+        hit = rows[(exact if is_exact else res.loose)[rows]]
+        if not len(hit):
+            continue
+        sub = races.iloc[scope[rows]]
+        num = {k: data.r_num[k][scope[rows]] for k in ("cushion", "moist", "precip", "temp", "wind")}
+        day_v = data.r_num["day"][scope[rows]]
+        row = DayRow(date=d, kaisai=_mode(sub["kaisai"]), day=int(day_v[0]) if not np.isnan(day_v[0]) else None,
+                     fence="/".join(sorted({f for f in sub["fence"] if f})),
+                     going="/".join(GOING_LABELS[g] for g in GOINGS if g in set(sub["going"])),
+                     n_match=int(len(hit)), n_all=int(len(rows)), cushion=_mean(num["cushion"]), moist=_mean(num["moist"]),
+                     precip=_mean(num["precip"]), wind_dir=_mode(sub["wind_dir"]), relaxed=not is_exact)
+        for k in ("temp", "wind"):
+            v = num[k][~np.isnan(num[k])]
+            if len(v):
+                setattr(row, f"{k}_lo", float(v.min()))
+                setattr(row, f"{k}_hi", float(v.max()))
+        row.sim = similarity(len(hit), len(rows), conds, hit)
+        row.checked = is_exact
+        row.weight = 1.0 if is_exact else 0.5
+        if not is_exact:
+            for c in conds:                                # 緩和で初めて合ったレースの、もとの条件から外れた値
+                if c.values is None:
+                    continue
+                off = hit[~c.ok[hit]]
+                m = _mean(c.values[off]) if len(off) else None
+                if m is not None:
+                    row.gaps.append(_gap_text(c.key, q, m, c.lo, c.hi))
+        res.days.append(row)
+    if sort == "date":
+        res.days.sort(key=lambda r: (r.relaxed, -int(r.date)))
+    else:
+        res.days.sort(key=lambda r: (r.relaxed, -r.sim, -int(r.date)))
+    return res
+
+
+def apply_picks(res: SearchResult, picked: Iterable[str] | None = None, weights: dict[str, float] | None = None) -> None:
+    """採用日と重みを一覧に反映する。picked = 採用する日付（None なら既定: 完全一致の日を全部・緩和候補は不採用）。
+    weights = {日付: 重み}（無い日は既定: 完全一致 1.0・緩和候補 0.5）。"""
+    chosen = None if picked is None else set(picked)
+    for d in res.days:
+        if weights and d.date in weights:
+            d.weight = float(weights[d.date])
+        if chosen is not None:
+            d.checked = d.date in chosen
+
+
+def select(data: Prepared, res: SearchResult, mode: str = "match") -> pd.DataFrame:
+    """採用した開催日の集計対象の馬（表の行に、その日の重み w を足したもの）。
+    mode "match" = 条件一致レースのみ（緩和候補の日は緩和した条件での一致）／"all" = 採用日の全レース（集計の範囲の中）。"""
+    weight = np.zeros(len(data.races))
+    dates = data.r_date[res.scope]
+    for d in res.days:
+        if not d.checked:
+            continue
+        m = dates == d.date
+        if mode != "all":
+            m = m & (res.loose if d.relaxed else res.exact)
+        weight[res.scope[m]] = d.weight
+    w = weight[data.horse_race]
+    keep = w > 0
+    sel = data.df[keep].copy()
+    sel["w"] = w[keep]
+    return sel
+
+
+# ---------------------------------------------------------------------------
+# 集計（O/E）
+# ---------------------------------------------------------------------------
+def verdict(oe: float | None) -> str:
+    if oe is None:
+        return "母数不足"
+    if oe >= OE_HIGH - EPS:
+        return "有利"
+    if oe <= OE_LOW + EPS:
+        return "不利"
+    return "平常"
+
+
+class _Arrays:
+    """集計に使う配列（選んだ馬ごと）。"""
+
+    def __init__(self, sel: pd.DataFrame, min_n: float, min_e: float):
+        self.sel = sel
+        self.min_n, self.min_e = min_n, min_e
+        self.w = sel["w"].to_numpy(dtype=float)
+        n = sel["n"].to_numpy(dtype=float)
+        self.n = n
+        with np.errstate(divide="ignore", invalid="ignore"):
+            self.e = np.where(n > 0, np.minimum(3.0, n) / n, 0.0)
+        self.p = sel["p3"].to_numpy(dtype=float)
+        self.wp = self.w * self.p
+        self.we = self.w * self.e
+        self.race = sel["rid16"].to_numpy(dtype=object)
+        c4 = sel["c4"].to_numpy(dtype=float)
+        limit = np.select([(n >= 15) & (n <= 18), (n >= 10) & (n <= 14), n == 9, (n >= 6) & (n <= 8)], [5.0, 4.0, 3.0, 2.0],
+                          default=np.nan)
+        with np.errstate(invalid="ignore"):
+            self.pos_known = ~np.isnan(c4) & ~np.isnan(limit)
+            self.front = self.pos_known & (c4 <= limit)
+            self.rear = self.pos_known & ~self.front                       # 2区分の「後」（前でない馬）
+            self.back = self.pos_known & (c4 > n - np.floor(n / 3.0))      # 3区分の「後」（後ろから ⌊n/3⌋ 頭ぶん）
+            self.mid = self.pos_known & ~self.front & ~self.back
+            waku = sel["waku"].to_numpy(dtype=float)
+            ok = (n >= WAKU_MIN_HEADS) & ~np.isnan(waku)
+            self.waku = {"内": ok & (waku >= 1) & (waku <= 3), "中": ok & (waku >= 4) & (waku <= 6),
+                         "外": ok & (waku >= 7) & (waku <= 8)}
+            self.waku_ok = ok
+        self.tier = sel["tier"].to_numpy(dtype=object)
+        self.quad = sel["quad"].to_numpy(dtype=object)
+        self.vert = sel["vert"].to_numpy(dtype=object)
+        self.sire = sel["sire"].to_numpy(dtype=object)
+        self.bms = sel["bms"].to_numpy(dtype=object)
+        self.n_races = int(pd.unique(self.race).size)
+
+    def races_of(self, mask: np.ndarray) -> int:
+        return int(pd.unique(self.race[mask]).size)
+
+    def row(self, label: str, mask: np.ndarray) -> dict:
+        cnt = int(mask.sum())
+        e_raw = float(self.e[mask].sum())
+        o, e = float(self.wp[mask].sum()), float(self.we[mask].sum())
+        ok = cnt >= self.min_n and e_raw >= self.min_e - EPS and e > 0
+        oe = o / e if e > 0 else None
+        return {"label": label, "n": cnt, "o": o, "e": e, "oe": oe, "ok": bool(ok),
+                "verdict": verdict(oe) if ok else "母数不足"}
+
+    def top(self, indicator: str) -> np.ndarray:
+        r = self.sel[rank_col(indicator)].to_numpy(dtype=float)
+        with np.errstate(invalid="ignore"):
+            return r <= TOP_RANK
+
+    def has_rank(self, indicator: str) -> np.ndarray:
+        return ~np.isnan(self.sel[rank_col(indicator)].to_numpy(dtype=float))
+
+
+def _rule7(a: _Arrays) -> list[dict]:
+    """7割ルール: 3着内の馬（4角の位置が分かる馬・重みつき）のうち「前」の割合。70% 以上 = 前有利・30% 以下 = 差し有利。"""
+    out = []
+    for label, m in (("全体", np.ones(len(a.w), dtype=bool)), ("下級", a.tier == "下級"), ("上級", a.tier == "上級")):
+        placed = m & a.pos_known & (a.p > 0)
+        total = float(a.w[placed].sum())
+        front = float(a.w[placed & a.front].sum())
+        ratio = front / total if total > 0 else None
+        if ratio is None:
+            v = "データなし"
+        elif ratio >= RULE7_FRONT - EPS:
+            v = "前有利"
+        elif ratio <= RULE7_BACK + EPS:
+            v = "差し有利"
+        else:
+            v = "フラット"
+        out.append({"label": label, "ratio": ratio, "front": front, "total": total, "n": int(placed.sum()),
+                    "n_front": int((placed & a.front).sum()), "verdict": v})
+    return out
+
+
+def _groups(a: _Arrays, labels: np.ndarray, prefix: str = "", only_ok: bool = True, order: Iterable[str] = ()) -> list[dict]:
+    """labels の値ごとの O/E（空の値は入れない）。only_ok = 最低母数を満たすものだけ。order の値は、無くても行を出す。"""
+    values = [v for v in pd.unique(labels) if v]
+    fixed = list(order)
+    rows = []
+    for v in fixed + sorted(set(values) - set(fixed)):
+        r = a.row(prefix + v, labels == v)
+        if r["ok"] or not only_ok or v in fixed:
+            rows.append(r)
+    return rows
+
+
+def _by_oe(rows: list[dict]) -> list[dict]:
+    return sorted(rows, key=lambda r: (-(r["oe"] if r["oe"] is not None else -1.0), r["label"]))
+
+
+def _cross(a: _Arrays, axes: list[list[list[tuple[str, np.ndarray]]]]) -> tuple[list[dict], int]:
+    """軸の組（axes の各要素 = 掛け合わせる軸のリスト）の全部の組み合わせの O/E。戻り値: (最低母数を満たす行, 調べた組の数)。"""
+    rows, tried = [], 0
+    for combo in axes:
+        for parts in itertools.product(*combo):
+            mask = parts[0][1]
+            for _label, m in parts[1:]:
+                mask = mask & m
+            tried += 1
+            r = a.row(" × ".join(p[0] for p in parts), mask)
+            if r["ok"]:
+                rows.append(r)
+    return _by_oe(rows), tried
+
+
+def _ends(rows: list[dict], side: int) -> tuple[list[dict], list[dict]]:
+    """O/E の高い順に並んだ行 → (上位 side 件, 下位 side 件（上位と重ならない。低い順）)。"""
+    top = rows[:side]
+    rest = rows[side:]
+    return top, list(reversed(rest[-side:])) if rest else []
+
+
+def aggregate(sel: pd.DataFrame, min_n: float = MIN_N, min_e: float = MIN_E, top_n: int = TOP_N,
+              indicators: Iterable[str] | None = None, matrix_note: str = "") -> dict:
+    """選んだ馬（select の結果）の O/E。indicators = データのある指数（None なら列に値のあるもの）。"""
+    a = _Arrays(sel, min_n, min_e)
+    have = set(INDICATORS if indicators is None else indicators)
+    out: dict = {"n_horses": int(len(sel)), "n_races": a.n_races, "n_days": int(sel["date"].nunique()), "min_n": min_n,
+                 "min_e": min_e}
+    out["rule7"] = _rule7(a)
+    out["pos"] = {"rows": [a.row("前", a.front), a.row("中", a.mid), a.row("後", a.back)],
+                  "cover": (a.races_of(a.pos_known), a.n_races)}
+    out["waku"] = {"rows": [a.row(f"{k}（{r}）", a.waku[k]) for k, r in (("内", "1〜3枠"), ("中", "4〜6枠"), ("外", "7〜8枠"))],
+                   "cover": (a.races_of(a.waku_ok), a.n_races)}
+
+    def ind_rows(names: Iterable[str], main: bool) -> list[dict]:
+        rows = []
+        for name in names:
+            has = a.has_rank(name) if name in have else np.zeros(len(a.w), dtype=bool)
+            cover = (a.races_of(has), a.n_races)
+            if cover[0] == 0:
+                rows.append({"label": name, "main": main, "nodata": True, "cover": cover, "n": 0, "o": 0.0, "e": 0.0,
+                             "oe": None, "ok": False, "verdict": "データなし"})
+                continue
+            r = a.row(name, a.top(name))
+            r.update(main=main, nodata=False, cover=cover)
+            rows.append(r)
+        return rows
+    out["stride"] = ind_rows(STRIDE_MAIN, True) + ind_rows(STRIDE_REF, False)
+    out["yasui"] = ind_rows(YASUI_MAIN, True) + ind_rows(YASUI_REF, False)
+    out["jockey"] = {"quad": _groups(a, a.quad, only_ok=False, order=QUADRANTS), "vert": _groups(a, a.vert, only_ok=False),
+                     "cover": (a.races_of(a.quad != ""), a.n_races), "note": matrix_note}
+    out["sire"] = _by_oe(_groups(a, a.sire))
+    out["bms"] = _by_oe(_groups(a, a.bms))
+
+    waku = [(f"枠:{k}", a.waku[k]) for k in ("内", "中", "外")]
+    pos = [("脚質:前", a.front), ("脚質:後", a.rear)]
+    stride = [(f"{n}1〜3位", a.top(n)) for n in STRIDE_MAIN if n in have]
+    yasui = [(f"{n}1〜3位", a.top(n)) for n in YASUI_MAIN if n in have]
+    quad = [(f"騎手:{v}", a.quad == v) for v in QUADRANTS]
+    sire = [(f"父:{v}", a.sire == v) for v in sorted(v for v in pd.unique(a.sire) if v)]
+    rows2, tried2 = _cross(a, [[waku, pos], [waku, stride], [pos, stride], [waku, yasui], [pos, yasui], [waku, quad],
+                               [pos, quad], [pos, sire], [waku, sire]])
+    top, bottom = _ends(rows2, max(1, int(top_n)))
+    out["cross2"] = {"top": top, "bottom": bottom, "n_ok": len(rows2), "n_tried": tried2}
+    rows3, tried3 = _cross(a, [[waku, pos, stride], [waku, pos, yasui]])
+    if len(rows3) > TRIPLE_MAX:
+        top3, bottom3 = _ends(rows3, TRIPLE_SIDE)
+    else:
+        top3, bottom3 = rows3, []
+    out["cross3"] = {"top": top3, "bottom": bottom3, "n_ok": len(rows3), "n_tried": tried3}
+    return out
+
+
+@dataclass
+class Analysis:
+    q: Query
+    res: SearchResult
+    mode: str
+    result: dict | None            # 採用日が無ければ None
+
+
+def analyze(data: Prepared, q: Query, picked: Iterable[str] | None = None, weights: dict[str, float] | None = None,
+            mode: str = "match", sort: str = "sim") -> Analysis:
+    """検索 → 採用日・重みの反映 → 集計。"""
+    mode = mode if mode in MODES else "match"
+    res = search(data, q, sort)
+    apply_picks(res, picked, weights)
+    sel = select(data, res, mode)
+    result = None
+    if len(sel):
+        matrix = data.info.get("matrix") or {}
+        result = aggregate(sel, q.min_n, q.min_e, q.top_n, indicators=list(data.info.get("indicators") or {}),
+                           matrix_note="" if matrix.get("placed") else (matrix.get("note") or "騎手マトリクス未配置"))
+    return Analysis(q, res, mode, result)
+
+
+# ---------------------------------------------------------------------------
+# Markdown
+# ---------------------------------------------------------------------------
+def condition_lines(q: Query) -> list[str]:
+    """検索条件の説明（指定したものだけ）。"""
+    out = []
+    if q.fences:
+        out.append("仮柵 " + "・".join(q.fences))
+    if q.day is not None:
+        out.append(f"開催 {q.day}日目 ±{q.day_tol}")
+    if q.cushion is not None:
+        out.append(f"クッション値 {fmt_g(q.cushion)} ±{fmt_g(q.cushion_tol)}")
+    if q.moist is not None:
+        out.append(f"ゴール前含水率 {fmt_g(q.moist)} ±{fmt_g(q.moist_width)}")
+    if q.precip:
+        out.append("24H降水量 " + "・".join(PRECIP_BINS[i] for i in q.precip))
+    t = q.temp_range
+    if t is not None:
+        out.append(f"気温 {fmt_g(t[0] - q.temp_margin)}〜{fmt_g(t[1] + q.temp_margin)}℃")
+    w = wind_limits(q)
+    if w is not None:
+        out.append(f"風速 {fmt_g(CALM_WIND)}m/s 以下（風向き不問）" if q.calm else f"風速 {fmt_g(w[0])}〜{fmt_g(w[1])}m/s")
+    if q.wind_dirs and not q.calm:
+        out.append("風向き " + "・".join(q.wind_dirs))
+    return out
+
+
+def _md_cell(v) -> str:
+    return str(v).replace("|", "｜").replace("\n", " ").replace("\r", " ")
+
+
+def _md_table(head: list[str], rows: list[list]) -> list[str]:
+    out = ["| " + " | ".join(head) + " |", "|" + "|".join("---" for _ in head) + "|"]
+    out += ["| " + " | ".join(_md_cell(c) for c in r) + " |" for r in rows]
+    return out
+
+
+def _oe_cells(r: dict) -> list[str]:
+    return [str(r["n"]), fmt(r["o"]), fmt(r["e"], 2), fmt(r["oe"], 2), r["verdict"]]
+
+
+OE_HEAD = ["対象頭数", "3着内", "期待値", "O/E", "判定"]
+MD_MAX_DAYS = 30               # Markdown に並べる採用日の数の上限（超えたぶんは日数とレース数だけ）
+
+
+def _temp_text(lo, hi, unit: str = "") -> str:
+    if lo is None:
+        return ""
+    return f"{fmt(lo)}{unit}" if abs(hi - lo) < 0.05 else f"{fmt(lo)}〜{fmt(hi)}{unit}"
+
+
+def to_markdown(an: Analysis) -> str:
+    """集計結果の Markdown（予想のチャットに貼る用）。空の節は「データなし」と1行。"""
+    q, res, r = an.q, an.res, an.result
+    going = "・".join(GOING_LABELS[g] for g in GOINGS if g in q.goings)
+    L = [f"# 馬場バイアス調査: {q.place} {q.surface}（{going}）", "", "## 検索条件",
+         f"- 場所 {q.place}／{q.surface}／馬場状態 {going}"]
+    conds = condition_lines(q)
+    L.append("- 任意条件: " + ("、".join(conds) if conds else "なし"))
+    L.append(f"- 集計の範囲: 距離帯 {q.band or '全体'}・クラス層 {q.tier or '全体'}・新馬 {'含める' if q.shinba and not q.tier else '除外'}"
+             f"／{'採用日の全レース' if an.mode == 'all' else '条件一致レースのみ'}を集計")
+    L.append(f"- O/E = Σ(重み×3着以内) ÷ Σ(重み×min(3,頭数)/頭数)。{OE_HIGH} 以上 = 有利・{OE_LOW} 以下 = 不利。"
+             f"最低母数: 対象頭数 {fmt_g(q.min_n)}・期待3着内数 {fmt_g(q.min_e)}（満たさない行は 母数不足）")
+    for n in res.notes:
+        L.append(f"- 注意: {n}")
+    picked = [d for d in res.days if d.checked]
+    L += ["", f"## 採用した開催日（{len(picked)}日）"]
+    if not picked:
+        L.append("データなし")
+    else:
+        rows = []
+        for d in picked[:MD_MAX_DAYS]:
+            rows.append([d.date_text, d.kaisai, "" if d.day is None else d.day, fmt_g(d.weight) if d.weight != 1 else "1.0",
+                         f"{d.n_match}/{d.n_all}", d.fence, d.going, fmt(d.cushion), fmt(d.moist), fmt(d.precip),
+                         _temp_text(d.temp_lo, d.temp_hi), _temp_text(d.wind_lo, d.wind_hi), d.wind_dir,
+                         ("緩和: " + "、".join(d.gaps)) if d.relaxed else ""])
+        L += _md_table(["日付", "開催", "日目", "重み", "該当R/全R", "仮柵", "馬場", "クッション", "含水率", "降水量", "気温", "風速",
+                        "主風向", "備考"], rows)
+        if len(picked) > MD_MAX_DAYS:
+            rest = picked[MD_MAX_DAYS:]
+            L.append(f"…ほか {len(rest)} 日（該当 {sum(d.n_match for d in rest)}R／全 {sum(d.n_all for d in rest)}R。"
+                     f"重み 0.5 の日 {sum(d.weight != 1 for d in rest)} 日）")
+    if r is None:
+        L += ["", "## 集計", "データなし（採用した開催日がありません）"]
+        return "\n".join(L) + "\n"
+    L.append(f"\n集計対象: {r['n_days']}日・{r['n_races']}R・{r['n_horses']}頭")
+
+    L += ["", "## 脚質・枠"]
+    L.append("- 7割ルール（3着内の馬のうち4角「前」の割合。70%以上 = 前有利・30%以下 = 差し有利）: " + "／".join(
+        f"{x['label']} {x['verdict']}" + ("" if x["ratio"] is None else f"（前 {x['ratio'] * 100:.0f}%・3着内 {x['n']}頭）")
+        for x in r["rule7"]))
+    L += _md_table(["区分"] + OE_HEAD, [[f"4角 {x['label']}"] + _oe_cells(x) for x in r["pos"]["rows"]]
+                   + [[f"枠 {x['label']}"] + _oe_cells(x) for x in r["waku"]["rows"]])
+    L.append(f"（4角: データあり {r['pos']['cover'][0]}R / 全 {r['pos']['cover'][1]}R。枠は12頭立て以上 {r['waku']['cover'][0]}R）")
+
+    for title, key in (("StridePlus（順位1〜3位の馬）", "stride"), ("安井式（順位1〜3位の馬）", "yasui")):
+        L += ["", f"## {title}"]
+        rows = [x for x in r[key] if not x["nodata"]]
+        if not rows:
+            L.append("データなし")
+            continue
+        L += _md_table(["指数"] + OE_HEAD + ["データ"],
+                       [[x["label"] + ("" if x["main"] else "（参考）")] + _oe_cells(x) + [f"{x['cover'][0]}/{x['cover'][1]}R"]
+                        for x in rows])
+        none = [x["label"] for x in r[key] if x["nodata"]]
+        if none:
+            L.append("データなし: " + "・".join(none))
+
+    L += ["", "## 騎手（象限・縦軸3値）"]
+    j = r["jockey"]
+    if j["note"] and j["cover"][0] == 0:
+        L.append(j["note"])
+    elif j["cover"][0] == 0:
+        L.append("データなし")
+    else:
+        L += _md_table(["区分"] + OE_HEAD, [[f"象限 {x['label']}"] + _oe_cells(x) for x in j["quad"]]
+                       + [[f"縦軸 {x['label']}"] + _oe_cells(x) for x in j["vert"]])
+        L.append(f"（データあり {j['cover'][0]}R / 全 {j['cover'][1]}R）")
+
+    for title, key in (("血統: 父タイプ", "sire"), ("血統: 母父タイプ", "bms")):
+        L += ["", f"## {title}（最低母数を満たすもの・O/E の高い順）"]
+        L += _md_table(["系統"] + OE_HEAD, [[x["label"]] + _oe_cells(x) for x in r[key]]) if r[key] else ["データなし"]
+
+    for title, key in (("掛け合わせ 2軸", "cross2"), ("掛け合わせ 3軸（枠×脚質×指数1〜3位）", "cross3")):
+        c = r[key]
+        L += ["", f"## {title}（最低母数を満たす {c['n_ok']} 組 / {c['n_tried']} 組）"]
+        if not c["top"]:
+            L.append("データなし")
+            continue
+        both = bool(c["bottom"])
+        L += _md_table(["組み合わせ"] + OE_HEAD, [[("▲ " if both else "") + x["label"]] + _oe_cells(x) for x in c["top"]]
+                       + [["▼ " + x["label"]] + _oe_cells(x) for x in c["bottom"]])
+        if both:
+            L.append("（▲ = O/E 上位・▼ = O/E 下位）")
+    return "\n".join(L) + "\n"
+
+
+__all__ = ["VERSION", "CACHE_FILE", "CACHE_META", "INDICATORS", "STRIDE_MAIN", "STRIDE_REF", "YASUI_MAIN", "YASUI_REF", "Query",
+           "Prepared", "Store", "STORE", "Snapshot", "Sources", "DayRow", "SearchResult", "Analysis", "JockeyMatrix",
+           "scan_sources", "signature", "build_frame", "load", "save_cache", "load_cache", "search", "select", "aggregate",
+           "analyze", "apply_picks", "relaxed", "conditions", "scope_mask", "to_markdown", "condition_lines", "class_kind",
+           "class_tier", "dist_band", "front_limit", "precip_bin", "measure", "load_weather", "find_weather_files",
+           "parse_weather_value", "parse_weather_text", "split_color", "weather_kind_of", "load_jockey_matrix", "verdict",
+           "similarity", "wind_limits", "rank_col", "all_columns", "fmt", "fmt_g"]

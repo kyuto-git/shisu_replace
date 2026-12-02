@@ -47,8 +47,19 @@ def test_eight_indicators_are_registered_with_zero_as_missing():
 def test_going_age_and_name_helpers():
     assert [PP.baba3(v) for v in ("良", "稍", "稍重", "重", "不", "不良", "", "?", None, " 良 ", "稍・重")] == [
         "良", "稍・重", "稍・重", "稍・重", "不", "不", "", "", "", "良", "稍・重"]
-    assert [PP.norm_baba_choice(v) for v in ("auto", "", None, "自動", "良", "稍・重", "稍重", "重", "不", "不良")] == [
-        "auto", "auto", "auto", "auto", "良", "稍・重", "稍・重", "稍・重", "不", "不"]
+    # 想定の指定は4区分で持つ（稍重 → 稍・不良 → 不。前の形の 稍・重 はそのまま）。計算に使うときに3区分へ丸める（choice3）
+    given = ("auto", "", None, "自動", "良", "稍・重", "稍重", "重", "不", "不良", "稍", " 重 ")
+    assert [PP.norm_baba_choice(v) for v in given] == [
+        "auto", "auto", "auto", "auto", "良", "稍・重", "稍", "重", "不", "不", "稍", "重"]
+    assert [PP.choice3(v) for v in given] == [
+        "auto", "auto", "auto", "auto", "良", "稍・重", "稍・重", "稍・重", "不", "不", "稍・重", "稍・重"]
+    assert PP.BABA_VALUES == ("良", "稍", "重", "不") and PP.BABA_LEGACY == "稍・重"
+    from shisu import baselines as _bl
+    assert all(PP.norm_baba_choice(v) == _bl.norm_baba_choice(v) for v in given)        # 基準値の側と同じ値で持つ
+    rec = {"baba_turf": "重", "baba_dirt": "稍", "by_place": {"京都": {"turf": "稍・重", "dirt": "不良"}, "東京": {"dirt": "重"}}}
+    assert PP.baba_record3(rec) == {"baba_turf": "稍・重", "baba_dirt": "稍・重",
+                                    "by_place": {"東京": {"dirt": "稍・重"}, "京都": {"turf": "稍・重", "dirt": "不"}}}
+    assert PP.baba_record3(None) is None
     with pytest.raises(ValueError):
         PP.norm_baba_choice("晴")
     cases = [(("2歳", "", ""), True), (("3歳", "", ""), True), (("３歳", "", ""), True), (("3上", "", ""), False),
@@ -453,6 +464,7 @@ def oracle(base: pd.DataFrame, results: dict, kind: str, n: int, how: str, baba_
         here = (baba_by_place or {}).get(t.get("場所", ""), {})   # 場所別の想定は、全体の想定より先
         if t["sd"] in ("芝", "ダ") and here.get("turf" if t["sd"] == "芝" else "dirt"):
             baba = here["turf" if t["sd"] == "芝" else "dirt"]
+        baba = b3.get(baba, baba)                            # 想定は4区分で受けて、段階①は3区分で見る（稍・重 はそのまま）
         if len(mine):                                        # 古馬戦は3走以上・2歳/3歳限定戦は1走以上の最初の段階。無ければ全部
             near = (mine["dist"] - t["dist"]).abs() <= 400
             same = (mine["sd"] == t["sd"]) & (t["sd"] != "")
@@ -626,7 +638,12 @@ def test_base_csv_choice_and_settings_file(tmp_path, monkeypatch):
     p = tmp_path / "s.json"
     assert PP.load_settings(p) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": {}}
     PP.save_settings("稍重", "不良", p)
-    assert PP.load_settings(p) == {"baba_turf": "稍・重", "baba_dirt": "不", "by_place": {}} and not list(tmp_path.glob("*.part"))
+    assert PP.load_settings(p) == {"baba_turf": "稍", "baba_dirt": "不", "by_place": {}} and not list(tmp_path.glob("*.part"))
+    assert json.loads(p.read_text(encoding="utf-8")) == {"baba_turf": "稍", "baba_dirt": "不", "by_place": {}}      # 4区分で保存
+    PP.save_settings("重", "稍・重", p)                                          # 重 は 重 のまま・前の形の 稍・重 もそのまま
+    assert PP.load_settings(p) == {"baba_turf": "重", "baba_dirt": "稍・重", "by_place": {}}
+    p.write_text('{"baba_turf": "稍・重", "baba_dirt": "稍重"}', encoding="utf-8")       # 前の形のファイル・手で書いた値
+    assert PP.load_settings(p) == {"baba_turf": "稍・重", "baba_dirt": "稍", "by_place": {}}
     p.write_text('{"baba_turf": "晴", "baba_dirt": "良"}', encoding="utf-8")
     assert PP.load_settings(p) == {"baba_turf": "auto", "baba_dirt": "良", "by_place": {}}
     p.write_text("[1]", encoding="utf-8")
@@ -1068,8 +1085,8 @@ def test_ingest_source_writes_target_files_copies_to_ext_and_saves_the_going(sit
         assert list(got.columns) == [RID, "ワーク1"] and got[RID].tolist() == ent[RID].tolist() and got["ワーク1"].tolist() == want
         assert (tmp_path / "out" / "past_sp_st" / key / f"shisu_20260530_1_{key}_merged.csv").exists()
         assert (ext / "past_sp_st" / key / f"20260530_{key}.csv").read_bytes() == f.read_bytes()      # ext_indices にも
-    assert len(res.ext_files) == 8 and any("想定の馬場状態 芝 良・ダ 稍・重・24 頭" in m for m in logs)
-    assert PP.load_settings() == {"baba_turf": "良", "baba_dirt": "稍・重", "by_place": {}} and any("past_perf_settings.json に保存" in n for n in res.notes)
+    assert len(res.ext_files) == 8 and any("想定の馬場状態 芝 良・ダ 稍・24 頭" in m for m in logs)
+    assert PP.load_settings() == {"baba_turf": "良", "baba_dirt": "稍", "by_place": {}} and any("past_perf_settings.json に保存" in n for n in res.notes)
     # 置いたファイルは ext_indices の形式A として、その指数に振り分けられる
     sources, skipped = ext_indices.discover(ext, log=lambda m: None)
     assert set(sources) == set(PP.INDICATORS) and not skipped
@@ -1198,7 +1215,7 @@ def test_ingest_form_has_the_going_selects_and_runs_the_source(site, monkeypatch
         sel = re.search(r'<label>%s</label><select name="%s"[^>]*>(.*?)</select>' % (label, field), page, re.S).group(1)
         opts = re.findall(r'<option value="([^"]*)"\s*(selected)?\s*>([^<]*)</option>', sel)
         assert [(v, t) for v, _s, t in opts] == [("auto", "自動（出馬表の列／無ければ指定なし）"), ("良", "良"),
-                                                 ("稍・重", "稍・重"), ("不", "不")]
+                                                 ("稍", "稍重"), ("重", "重"), ("不", "不良")]
         assert [v for v, s, _t in opts if s] == ["auto"]
     ent_bytes = (root / "entries_in" / "shisu_20260530_1.csv").read_bytes()
 
@@ -1206,7 +1223,7 @@ def test_ingest_form_has_the_going_selects_and_runs_the_source(site, monkeypatch
         data = {"src": ["past"], "base_files": [(io.BytesIO(ent_bytes), "出馬表.csv")], **kw}
         return c.post("/ingest/run", data=data, content_type="multipart/form-data")
     r = post(baba_turf="晴")
-    assert r.status_code == 400 and "想定馬場状態（芝）は 自動 / 良 / 稍・重 / 不 のどれか" in r.get_data(as_text=True)
+    assert r.status_code == 400 and "想定馬場状態（芝）は 自動 / 良 / 稍重 / 重 / 不良 のどれか" in r.get_data(as_text=True)
     assert not (root / "past_perf_settings.json").exists()                          # 受け付けなかった POST は保存しない
     # 想定馬場状態は正しくても、ほかの理由で受け付けなかった POST（ベースCSVなし）・失敗したジョブ（馬名の無いベースCSV）は保存しない
     r = c.post("/ingest/run", data={"src": ["past"], "baba_turf": "良", "baba_dirt": "不"}, content_type="multipart/form-data")
@@ -1260,7 +1277,8 @@ def test_by_place_going_parsing_precedence_and_storage(tmp_path):
     assert PP.JRA_PLACES == ("札幌", "函館", "福島", "新潟", "東京", "中山", "中京", "京都", "阪神", "小倉")
     # --baba-place の解析（依頼の例・片方だけ・全角・空白・ダート・同じ場所を2回・自動は「全体に従う」という指定として残す）
     assert PP.parse_baba_place(["東京:芝=良,ダ=稍重", "京都:芝=重,ダ=不"]) == {
-        "東京": {"turf": "良", "dirt": "稍・重"}, "京都": {"turf": "稍・重", "dirt": "不"}}
+        "東京": {"turf": "良", "dirt": "稍"}, "京都": {"turf": "重", "dirt": "不"}}
+    assert PP.parse_baba_place(["東京:芝=稍・重,ダ=不良"]) == {"東京": {"turf": "稍・重", "dirt": "不"}}      # 前の形の値も書ける
     assert PP.parse_baba_place(["東京:芝=良"]) == {"東京": {"turf": "良"}} and PP.parse_baba_place(None) == {} == PP.parse_baba_place([])
     got = PP.parse_baba_place(["阪神:turf=良,dirt=auto", "京都：芝＝不良、ダート＝稍", " 京都 : ダ = 自動 "])
     assert got == {"京都": {"turf": "不", "dirt": "auto"}, "阪神": {"turf": "良", "dirt": "auto"}} and list(got) == ["京都", "阪神"]
@@ -1272,13 +1290,13 @@ def test_by_place_going_parsing_precedence_and_storage(tmp_path):
         with pytest.raises(ValueError):
             PP.parse_baba_place(bad)
     # 同じ芝・ダを別の書き方（ダ・ダート・dirt）で何回書いても、最後の値（検証の指摘: 間に書いた別の書き方の値が残った）
-    assert PP.parse_baba_place(["東京:ダ=良,ダート=不,ダ=重"]) == {"東京": {"dirt": "稍・重"}}
+    assert PP.parse_baba_place(["東京:ダ=良,ダート=不,ダ=重"]) == {"東京": {"dirt": "重"}}
     assert PP.parse_baba_place(["東京:ダ=不,dirt=良,ダ=自動"]) == {"東京": {"dirt": "auto"}}
     assert PP.parse_baba_place(["東京:ダ=不", "東京:ダート=良,芝=不"]) == {"東京": {"turf": "不", "dirt": "良"}}
     assert PP.parse_baba_place(["東京:TURF=良,Dirt=不"]) == {"東京": {"turf": "良", "dirt": "不"}}        # 大文字でも
     # 正規化: auto は落とす（全体に従う）・JRA の場の順・知らない場所や値は ValueError
     norm = PP.norm_baba_by_place({"京都": {"dirt": "不良", "turf": "auto"}, "東京": {"芝": "稍"}, "中山": {}, "小倉": {"ダ": "自動"}})
-    assert norm == {"東京": {"turf": "稍・重"}, "京都": {"dirt": "不"}} and list(norm) == ["東京", "京都"]
+    assert norm == {"東京": {"turf": "稍"}, "京都": {"dirt": "不"}} and list(norm) == ["東京", "京都"]
     assert PP.norm_baba_by_place(None) == {} == PP.norm_baba_by_place({})
     assert PP.norm_baba_by_place({"東 京": {"turf": "良"}}) == {"東京": {"turf": "良"}}
     # 同じ場所が2通りの書き方で入っていても（手で直した設定ファイルなど）、両方を合わせる。芝・ダのキーは大文字でも
@@ -1292,7 +1310,7 @@ def test_by_place_going_parsing_precedence_and_storage(tmp_path):
     assert PP.merge_baba_place(saved, PP.parse_baba_place(["東京:ダ=自動", "阪神:芝=良", "京都:芝=良"])) == {
         "京都": {"turf": "良", "dirt": "良"}, "阪神": {"turf": "良"}}
     assert PP.merge_baba_place(saved, {}) == {"東京": {"dirt": "不"}, "京都": {"turf": "不", "dirt": "良"}}
-    assert PP.merge_baba_place(None, None) == {} and PP.merge_baba_place(None, {"東京": {"turf": "重"}}) == {"東京": {"turf": "稍・重"}}
+    assert PP.merge_baba_place(None, None) == {} and PP.merge_baba_place(None, {"東京": {"turf": "重"}}) == {"東京": {"turf": "重"}}
 
     # 優先順位: 場所別 → 全体 → 列（無ければ ""）
     t = pd.DataFrame({"場所": ["東京", "東京", "京都", "京都", "福島", "福島", "東京"],
@@ -1310,7 +1328,8 @@ def test_by_place_going_parsing_precedence_and_storage(tmp_path):
 
     # 表示
     assert PP.baba_text("auto", "auto", {"京都": {"turf": "重", "dirt": "不"}, "東京": {"turf": "良", "dirt": "良"}}) == (
-        "全体: 芝 自動・ダ 自動 ／ 場所別: 東京(芝 良・ダ 良), 京都(芝 稍・重・ダ 不)")
+        "全体: 芝 自動・ダ 自動 ／ 場所別: 東京(芝 良・ダ 良), 京都(芝 重・ダ 不)")
+    assert PP.baba_text("稍重", "稍・重", {"京都": {"turf": "稍・重"}}) == "全体: 芝 稍・ダ 稍・重 ／ 場所別: 京都(芝 稍・重)"
     assert PP.baba_text("良", "auto", {"阪神": {"dirt": "不良"}}) == "全体: 芝 良・ダ 自動 ／ 場所別: 阪神(ダ 不)"
     assert PP.baba_text("auto", "良") == "芝 自動・ダ 良" == PP.baba_text("auto", "良", {}) == PP.baba_text("auto", "良", {"東京": {"turf": "auto"}})
     assert PP.baba_text("auto", "重", {"京都": {"turf": "重"}}, baselines.norm_baba_choice) == "全体: 芝 自動・ダ 重 ／ 場所別: 京都(芝 重)"
@@ -1318,7 +1337,7 @@ def test_by_place_going_parsing_precedence_and_storage(tmp_path):
     # 設定ファイル: 全体 ＋ 場所別。前の形（by_place なし）も読める。読めない場所・値は1つずつ捨てる
     p = tmp_path / "s.json"
     PP.save_settings("auto", "良", p, by_place={"京都": {"turf": "重", "dirt": "不良"}, "東京": {"turf": "良", "dirt": "自動"}})
-    want = {"baba_turf": "auto", "baba_dirt": "良", "by_place": {"東京": {"turf": "良"}, "京都": {"turf": "稍・重", "dirt": "不"}}}
+    want = {"baba_turf": "auto", "baba_dirt": "良", "by_place": {"東京": {"turf": "良"}, "京都": {"turf": "重", "dirt": "不"}}}
     assert json.loads(p.read_text(encoding="utf-8")) == want and PP.load_settings(p) == want
     with pytest.raises(ValueError):
         PP.save_settings("良", "良", p, by_place={"火星": {"turf": "良"}})
@@ -1337,7 +1356,7 @@ def test_by_place_going_parsing_precedence_and_storage(tmp_path):
     # calc が使った想定の記録（entries_out/past_perf_baba.json）
     d = tmp_path / "out"
     PP.save_used_baba(d, "良", "auto", {"京都": {"turf": "重"}})
-    rec = {"baba_turf": "良", "baba_dirt": "auto", "by_place": {"京都": {"turf": "稍・重"}}}
+    rec = {"baba_turf": "良", "baba_dirt": "auto", "by_place": {"京都": {"turf": "重"}}}
     assert json.loads((d / PP.USED_BABA_FILE).read_text(encoding="utf-8")) == rec and PP.load_used_baba(d) == rec
     (d / PP.USED_BABA_FILE).write_text('{"baba_turf": "不", "baba_dirt": "良"}', encoding="utf-8")     # 前の形
     assert PP.load_used_baba(d) == {"baba_turf": "不", "baba_dirt": "良", "by_place": {}}
@@ -1399,9 +1418,9 @@ def test_calc_computes_each_place_with_its_own_going(places_site, capsys):
     capsys.readouterr()
     assert C.main(["--merge-only", "--clean", "--baba-place", "東京:芝=良,ダ=稍重", "--baba-place", "京都:芝=重,ダ=不"]) == 0
     log = capsys.readouterr().out
-    assert "想定の馬場状態 全体: 芝 自動・ダ 自動 ／ 場所別: 東京(芝 良・ダ 稍・重), 京都(芝 稍・重・ダ 不)・48 頭" in log
+    assert "想定の馬場状態 全体: 芝 自動・ダ 自動 ／ 場所別: 東京(芝 良・ダ 稍), 京都(芝 重・ダ 不)・48 頭" in log
     assert "想定の馬場状態は 既定 から（場所別は 引数 から）" in log
-    by = {"東京": {"turf": "良", "dirt": "稍・重"}, "京都": {"turf": "稍・重", "dirt": "不"}}
+    by = {"東京": {"turf": "良", "dirt": "稍"}, "京都": {"turf": "重", "dirt": "不"}}          # 記録は4区分（稍重 → 稍・重 → 重）
     both = got()
     assert both == values(by)
     assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": by}
@@ -1491,7 +1510,7 @@ def test_partial_recalc_keeps_and_checks_the_by_place_going(places_site, capsys)
     root, base, sp, st, ent = places_site
     import calc_entry_hensachi as C
     record = root / "entries_out" / PP.USED_BABA_FILE
-    by = {"東京": {"turf": "良"}, "京都": {"turf": "稍・重", "dirt": "不"}}
+    by = {"東京": {"turf": "良"}, "京都": {"turf": "重", "dirt": "不"}}
 
     def want(name, by_place, **kw):
         kind, n, how = PP.INDICATORS[name]
@@ -1510,7 +1529,7 @@ def test_partial_recalc_keeps_and_checks_the_by_place_going(places_site, capsys)
     out = capsys.readouterr().out
     changed = {"東京": {"turf": "良"}, "京都": {"turf": "良", "dirt": "不"}}
     assert "[WARN] 過去SP・ST: 過去SP_3走平均 だけを、前と違う想定の馬場状態" in out
-    assert "場所別: 東京(芝 良), 京都(芝 良・ダ 不)" in out and "場所別: 東京(芝 良), 京都(芝 稍・重・ダ 不)" in out
+    assert "場所別: 東京(芝 良), 京都(芝 良・ダ 不)" in out and "場所別: 東京(芝 良), 京都(芝 重・ダ 不)" in out
     part = read_merged(root)
     assert part["過去SP_3走平均"].tolist() == want("過去SP_3走平均", changed) != full["過去SP_3走平均"].tolist()
     assert part["過去SP_5走平均"].tolist() == full["過去SP_5走平均"].tolist() and record.read_bytes() == rec
@@ -1546,19 +1565,19 @@ def test_ingest_source_uses_and_saves_the_by_place_going(site, tmp_path):
         assert read_target(f)["ワーク1"].tolist() == entries_oracle(base, sp if kind == "SP" else st, ent, kind, n, how, "不", "auto", used)
     plain = entries_oracle(base, sp, ent, "SP", 3, "avg", "不")                    # 全体の「不」だけのときとは違う（東京の芝が 良）
     assert read_target(tmp_path / "out" / "past_sp_st" / "past_sp_avg3" / "20260530_past_sp_avg3.csv")["ワーク1"].tolist() != plain
-    assert any("想定の馬場状態 全体: 芝 不・ダ 自動 ／ 場所別: 東京(芝 良・ダ 不), 京都(芝 稍・重)・24 頭" in m for m in logs)
+    assert any("想定の馬場状態 全体: 芝 不・ダ 自動 ／ 場所別: 東京(芝 良・ダ 不), 京都(芝 重)・24 頭" in m for m in logs)
     assert any("場所別の想定のうち 京都 は、今回のベースCSVに無い場所です" in m for m in logs)
-    saved = {"baba_turf": "不", "baba_dirt": "auto", "by_place": {"東京": {"turf": "良", "dirt": "不"}, "京都": {"turf": "稍・重"}}}
-    assert PP.load_settings() == saved and any("場所別: 東京(芝 良・ダ 不), 京都(芝 稍・重)" in n for n in res.notes)
+    saved = {"baba_turf": "不", "baba_dirt": "auto", "by_place": {"東京": {"turf": "良", "dirt": "不"}, "京都": {"turf": "重"}}}
+    assert PP.load_settings() == saved and any("場所別: 東京(芝 良・ダ 不), 京都(芝 重)" in n for n in res.notes)
     # CLI: --baba-place で書いたものだけ置き換える（ほかは保存してある値）
     import ingest as cli
     assert cli.main(["--sources", "past", "--base", str(path), "--baba-place", "東京:芝=稍重", "--baba-place", "京都:芝=自動",
                      "--out", str(tmp_path / "cli"), "--run-id", "r1", "--no-ext-copy"]) == 0
-    assert PP.load_settings() == {"baba_turf": "不", "baba_dirt": "auto", "by_place": {"東京": {"turf": "稍・重", "dirt": "不"}}}
+    assert PP.load_settings() == {"baba_turf": "不", "baba_dirt": "auto", "by_place": {"東京": {"turf": "稍", "dirt": "不"}}}
     got = read_target(tmp_path / "cli" / "r1" / "past_sp_st" / "past_st_max5" / "20260530_past_st_max5.csv")["ワーク1"].tolist()
     assert got == entries_oracle(base, st, ent, "ST", 5, "max", "不", "auto", {"東京": {"turf": "稍・重", "dirt": "不"}})
     assert cli.main(["--sources", "past", "--base", str(path), "--baba-place", "東亰:芝=良", "--out", str(tmp_path / "cli")]) == 2
-    assert PP.load_settings()["by_place"] == {"東京": {"turf": "稍・重", "dirt": "不"}}
+    assert PP.load_settings()["by_place"] == {"東京": {"turf": "稍", "dirt": "不"}}
     (root / "past_perf_settings.json").unlink()
 
 
@@ -1581,7 +1600,7 @@ def test_ingest_form_has_by_place_selects_and_restores_them(site, monkeypatch):
     def selected(page, key, place):
         sel = re.search(r'<select name="baba_%s_%s">(.*?)</select>' % (key, place), page, re.S).group(1)
         opts = re.findall(r'<option value="([^"]*)"\s*(selected)?\s*>([^<]*)</option>', sel)
-        assert [(v, t) for v, _s, t in opts] == [("auto", "全体設定に従う"), ("良", "良"), ("稍・重", "稍・重"), ("不", "不")]
+        assert [(v, t) for v, _s, t in opts] == [("auto", "全体設定に従う"), ("良", "良"), ("稍", "稍重"), ("重", "重"), ("不", "不良")]
         return [v for v, s, _t in opts if s]
 
     def post(**kw):

@@ -311,7 +311,8 @@ ul.need{margin:4px 0 4px 18px;padding:0}ul.need li{margin:1px 0}</style>
 段階①〜⑤の順に対象の走を決めます（① 同じ芝ダ・距離差400m以内・同じ馬場状態3区分（良／稍・重／不）→ ② 同じ芝ダ・距離差400m以内 → ③ 距離差400m以内（今走の馬場状態が分かれば、同じ馬場状態も）→ ④ 同じ芝ダ → ⑤ 600日以内の全走）。
 <b>古馬戦は最低3走</b>そろう最初の段階まで条件を緩め（⑤は1〜2走でも使う）、<b>2歳戦・3歳限定戦は最低1走</b>ある最初の段階を使います。
 その走の直近3走・5走の<b>平均</b>と<b>最高</b>（SP・ST それぞれ4つ ＝ 8指数）を出します（対象の走が無い馬は値なし）。<br>
-<b>想定馬場状態</b>は段階①・③の「同じ馬場状態」の判定に使い、古馬戦にも2歳戦・3歳限定戦にも効きます。優先は 場所別の上書き → 全体の設定 → 出馬表の 馬場状態 の列（無ければ②から）。
+<b>想定馬場状態</b>は段階①・③の「同じ馬場状態」の判定に使い、古馬戦にも2歳戦・3歳限定戦にも効きます。稍重 と 重 は、この判定では同じ区分（稍・重）ですが、
+選んだ値はそのまま保存され、build_db.py が今走の3着内基準値を引くときに使います（芝は 良／良以外、ダートは 良・稍重／重・不良 で分かれるので、<b>ダートが重の日は「重」を選ぶ</b>と基準値も重・不良の側になります）。優先は 場所別の上書き → 全体の設定 → 出馬表の 馬場状態 の列（無ければ②から）。
 取得元「過去SP・ST指数」にチェックして実行し、成功すると全体・場所別とも保存され、次にこの画面を開いたときに復元されます（ほかの取得元だけの実行・失敗した実行では保存しません）。calc_entry_hensachi.py・build_db.py の既定にもなります（過去レースの replace は想定を使わず、確定の馬場状態で計算し直します）。</div>
 <input type="hidden" name="to_ext_shown" value="1">
 <label class="cb" style="margin-top:8px"><input type="checkbox" name="to_ext" value="1" {{ 'checked' if q.get('to_ext', True) else '' }}>TARGET 取込用CSVを <code>ext_indices/</code> にも置く（過去レースの replace と出馬表の calc_entry_hensachi が自動で結び付けます。Ω・吉馬・かよちん・keibaAI・安井）</label>
@@ -376,11 +377,19 @@ JOB_BODY = """
 
 
 # 想定馬場状態のプルダウン（値, 表示）
-BABA_OPTIONS = (("auto", "自動（出馬表の列／無ければ指定なし）"), ("良", "良"), ("稍・重", "稍・重"), ("不", "不"))
+# 値は保存する形（4区分: 良 / 稍 / 重 / 不）。過去SP・ST の計算は 稍・重 を1つに丸め、基準値はダの 稍（良稍）と 重（重不良）を分ける
+BABA_VALUE_OPTIONS = (("良", "良"), ("稍", "稍重"), ("重", "重"), ("不", "不良"))
+BABA_LEGACY_OPTION = ("稍・重", "稍・重（前の設定）")     # 前の形（3区分）で保存した値が選ばれているときだけ出す
+BABA_OPTIONS = (("auto", "自動（出馬表の列／無ければ指定なし）"),) + BABA_VALUE_OPTIONS
 
 
 # 場所別の上書きのプルダウン（値, 表示）
-BABA_PLACE_OPTIONS = (("auto", "全体設定に従う"), ("良", "良"), ("稍・重", "稍・重"), ("不", "不"))
+BABA_PLACE_OPTIONS = (("auto", "全体設定に従う"),) + BABA_VALUE_OPTIONS
+
+
+def _with_legacy(options: tuple, values) -> tuple:
+    """前の形の値（稍・重）が今の選択に入っていれば、その選択肢を足す（開いただけで別の値に変わらないように）。"""
+    return options + (BABA_LEGACY_OPTION,) if BABA_LEGACY_OPTION[0] in set(values) else options
 WEEK_SPAN_DAYS = 3            # 「今週の開催場」= いちばん新しい開催日から、この日数以内の開催日の場所（土・日・月の3日開催まで）
 WEEK_FILE_MAX_BYTES = 20_000_000   # これより大きいファイル（出馬表・ベースCSVではない）は、開催場の検出では読まない
 _PLACES_CACHE: dict[tuple, frozenset] = {}
@@ -498,7 +507,8 @@ def make_blueprint(render) -> Blueprint:
         bp = q["baba_by_place"] if isinstance(q.get("baba_by_place"), dict) else saved["by_place"]
         week = week_places()
         others = [p for p in JRA_PLACES if p not in week]
-        return {"bp": bp, "bp_choices": BABA_PLACE_OPTIONS, "bp_places": JRA_PLACES, "bp_week": week,
+        picked = [v for d in bp.values() if isinstance(d, dict) for v in d.values()]
+        return {"bp": bp, "bp_choices": _with_legacy(BABA_PLACE_OPTIONS, picked), "bp_places": JRA_PLACES, "bp_week": week,
                 "bp_others": others if week else [], "bp_other_set": [p for p in others if bp.get(p)] if week else []}
 
     def form(errors=(), q=None, status=200, raw_errors=()):
@@ -520,7 +530,8 @@ def make_blueprint(render) -> Blueprint:
         return render("指数の取得", FORM_BODY, sources=[SOURCES[n] for n in ORDER], kinds=INPUT_KINDS,
                       listed=listed, errors=list(errors), running=running_job(), busy=busy(), past=past,
                       q=q, q_src=set(q.get("src", [])), q_pick=picks, min_interval=MIN_INTERVAL,
-                      baba_choices=BABA_OPTIONS, baba_saved=saved, **place_view(q, saved),
+                      baba_choices=_with_legacy(BABA_OPTIONS, [q.get(k, saved[k]) for k in ("baba_turf", "baba_dirt")]),
+                      baba_saved=saved, **place_view(q, saved),
                       raw_listed=raw_listed(), raw_errors=list(raw_errors)), status
 
     @bp.route("/raw_merge", methods=["POST"])

@@ -1,0 +1,674 @@
+"""照合（entries_xjoin_*）の一括照合と、/entries/hits・/entries/wedge・/entries/wedge.csv の SQLite 側の絞り込み・集計
+（2026-12-02〜）が、従来の経路と1行も違わないことの回帰テスト。
+
+従来の経路（突き合わせの基準）:
+  ・その場照合 matching.match_entry_row（候補1つにつき ORDER BY 複勝率_val DESC, 連対率_val DESC LIMIT 50 の SELECT）
+  ・画面の「全行を読んで Python で絞る・並べる」経路（app.XJOIN_SQL = False）
+新しい経路:
+  ・build_db.insert_hits（候補をまとまりごとに一時テーブルへ入れて一括 JOIN。成績表の写しを作る経路も）
+  ・app の SQL の絞り込み（hit_cat・low_tail_cat）・GROUP BY の要約・ORDER BY … LIMIT・CSV のストリーミング
+成績表（unified_all）は、同点（複勝率_val・連対率_val が同じ行）・値なし・低い WEDGE・51行以上当たるキー・同じ集計表の
+重複行・4区分と条件特化ヒットの全部が出るように書き換えてから照合する。
+"""
+import itertools
+import json
+import re
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+import synth  # noqa: E402
+
+TABLE = "entries_merged_hensachi"
+XJOIN = "entries_xjoin_merged_hensachi"
+INDICATORS = ("SAV", "ZI", "先行", "瞬発")        # 先行 ⇔ 瞬発 は負の相関の組（tradeoff_keshi）
+YEAR = ["--wedge-min-year-count", "2"]
+
+
+@pytest.fixture(scope="module")
+def monkeypatch_module():
+    mp = pytest.MonkeyPatch()
+    yield mp
+    mp.undo()
+
+
+def _entries(b: Path) -> None:
+    """出馬表2本（_1: SAV・ZI、_2: 先行力・瞬発力）。"""
+    e1, e2 = synth.entries_frames()
+    e2 = e2.drop(columns=["マイニング値", "マイニング順位"]).copy()
+    vals = [30 + (i * 17) % 61 for i in range(len(e2))]
+    e2["瞬発力"] = [str(v) for v in vals]
+    key = e2["レースID(新)"].str.slice(0, 16)
+    import pandas as pd
+    e2["指数順位2"] = pd.Series(vals, index=e2.index).groupby(key).rank(method="min", ascending=False).astype(int).astype(str)
+    synth.write_cp932(e1, b / "entries_in" / "shisu_20260531_1.csv")
+    synth.write_cp932(e2, b / "entries_in" / "shisu_20260531_2.csv")
+
+
+# 成績の型（件数, 勝率_val, 連対率_val, 複勝率_val, 掲示板率_val, 単勝回収値, 複勝回収値, 単勝適正回収値, WEDGE, adjusted_WEDGE）。
+# 種類を少なくして同点を多くする。区分（絶対軸・軸候補・相手候補・消し候補・区分なし）と値なしの全部が出るように
+PALETTE = [
+    (25, 45.0, 85.0, 88.0, 95.0, 120.0, 130.0, 110.0, 1.21, 1.18),      # 絶対軸
+    (25, 45.0, 85.0, 88.0, 95.0, 120.0, 130.0, 110.0, 1.21, None),      # 同じ成績で adjusted_WEDGE なし
+    (22, 20.0, 62.0, 82.0, 92.0, 80.0, 85.0, 70.0, 0.93, 0.95),         # 軸候補（回収値 100 未満 ＝ 過剰人気カットの対象）
+    (22, 20.0, 62.0, 82.0, 92.0, 80.0, 105.0, 70.0, 0.93, 0.91),        # 軸候補（回収値 100 以上）
+    (40, 15.0, 52.0, 62.0, 72.0, 70.0, 90.0, 60.0, 0.71, 0.70),         # 相手候補
+    (40, 15.0, 52.0, 62.0, 72.0, 70.0, 130.0, 60.0, 0.71, 0.70),        # 相手候補（回収値 100 以上）
+    (30, 1.0, 2.0, 3.0, 8.0, 10.0, 20.0, 15.0, 0.12, 0.10),             # 消し候補（全モード共通）
+    (30, 4.0, 9.0, 15.0, 30.0, 40.0, 50.0, 45.0, 0.30, 0.28),           # 2〜10倍未満だけの消し候補
+    (30, 4.0, 9.0, 15.0, 30.0, 40.0, 50.0, 45.0, None, None),           # 同じで WEDGE なし
+    (12, 8.0, 20.0, 30.0, 45.0, 60.0, 70.0, 65.0, 0.48, 0.47),          # 区分なし（低い WEDGE）
+    (12, 8.0, 20.0, 30.0, 45.0, 60.0, 70.0, 65.0, 0.48, 0.52),
+    (55, 10.0, 25.0, 38.0, 55.0, 95.0, 96.0, 90.0, 0.62, None),         # 区分なし
+    (55, None, None, None, None, None, None, None, None, None),         # 率が全部なし
+    (33, 12.0, 30.0, 55.0, 60.0, 210.0, 220.0, 205.0, 0.85, 0.80),      # 高回収率（2〜10倍未満・10〜50倍では軸候補）
+]
+STAT_SET = ("件数", "勝率_val", "連対率_val", "複勝率_val", "掲示板率_val", "単勝回収値", "複勝回収値", "単勝適正回収値",
+            "WEDGE", "adjusted_WEDGE")
+
+
+def _mutate_unified(db: Path) -> None:
+    """成績表を、同点・値なし・全区分が出る形に書き換える。51行以上当たるキーと、同じ集計表の重複行も足す。"""
+    con = sqlite3.connect(db)
+    rows = con.execute('SELECT rowid, "結合データ", "family", "indicator", "odds_mode" FROM unified_all ORDER BY rowid').fetchall()
+    sets = ", ".join(f'"{c}" = ?' for c in STAT_SET)
+    con.executemany(f"UPDATE unified_all SET {sets} WHERE rowid = ?",
+                    [PALETTE[(rid * 7 + len(key) + len(fam)) % len(PALETTE)] + (rid,) for rid, key, fam, _ind, _m in rows])
+    cols = [r[1] for r in con.execute("PRAGMA table_info(unified_all)")]
+    sel = ", ".join(f'"{c}"' for c in cols)
+    # 出馬表の馬に当たるキー（今の照合結果から）を少し選んで、
+    hot = con.execute(f'SELECT DISTINCT key, family, base FROM "{XJOIN}" ORDER BY key, family, base').fetchall()
+    assert len(hot) > 200
+    picked = hot[::max(1, len(hot) // 12)][:12]
+    for n, (key, fam, base) in enumerate(picked):
+        src = con.execute(f'SELECT {sel} FROM unified_all WHERE "結合データ" = ? AND "family" = ? AND "indicator" = ? '
+                          "ORDER BY rowid LIMIT 1", (key, fam, base)).fetchone()
+        one = dict(zip(cols, src))
+        if n % 3 == 0:        # 51行以上（60行ぶん足す）。複勝率_val・連対率_val は3通りだけ ＝ 50行目の境目に同点がまたがる
+            for k in range(60):
+                p = PALETTE[(k % 3) * 2]
+                row = {**one, **dict(zip(STAT_SET, p)), "テーブル名": f"{one['テーブル名']}__x{k:02d}", "region": f"追加{k % 4}"}
+                con.execute(f"INSERT INTO unified_all ({sel}) VALUES ({', '.join('?' * len(cols))})", [row[c] for c in cols])
+        elif n % 3 == 1:      # 同じ集計表（テーブル名）の行をもう1行（照合結果では1行だけにする）
+            con.execute(f"INSERT INTO unified_all ({sel}) VALUES ({', '.join('?' * len(cols))})", [one[c] for c in cols])
+        else:                 # 複勝率_val が値なしの行と同点の行
+            for k in range(4):
+                row = {**one, "複勝率_val": None, "連対率_val": None if k % 2 else 30.0,
+                       "テーブル名": f"{one['テーブル名']}__n{k}", "region": "値なし"}
+                con.execute(f"INSERT INTO unified_all ({sel}) VALUES ({', '.join('?' * len(cols))})", [row[c] for c in cols])
+    con.commit()
+    con.close()
+
+
+@pytest.fixture(scope="module")
+def xdb(tmp_path_factory, monkeypatch_module):
+    """全段を通した DB（成績表を書き換えてから、照合結果を作り直してある）。戻り値: 作業フォルダ。"""
+    import aggregate_stats_ver2 as agg
+    import build_db
+    import calc_entry_hensachi as calc
+    import replace_csv_ver3
+    from shisu import families as F
+    b = tmp_path_factory.mktemp("xjoin_sql")
+    monkeypatch_module.setenv("SHISU_BASE_DIR", str(b))
+    monkeypatch_module.setenv("NOTES_PATH", str(b / "condition_notes.json"))
+    for k in ("DB_PATH", "SHISU_EXT_DIR", "SHISU_XJOIN_EXTRACT", "SHISU_XJOIN_CHUNK", "SHISU_FAMILIES_FILE"):
+        monkeypatch_module.delenv(k, raising=False)
+    F.reset()
+    synth.make_history(b, indicators=INDICATORS)
+    _entries(b)
+    assert replace_csv_ver3.main(["--clean", "--no-ext"]) == 0
+    assert agg.main(["--clean", "--no-compact", *YEAR]) == 0
+    assert calc.main(["--merge-one", "--no-ext", "--no-past-perf"]) == 0
+    assert build_db.main(["--fresh"]) == 0
+    _mutate_unified(b / "racing.db")
+    assert build_db.main(["--entries-only"]) == 0
+    yield b
+    F.reset()
+
+
+def _copy(xdb: Path, tmp: Path) -> Path:
+    with sqlite3.connect(xdb / "racing.db") as con:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    tmp.mkdir(parents=True, exist_ok=True)
+    shutil.copy(xdb / "racing.db", tmp / "racing.db")
+    return tmp / "racing.db"
+
+
+def _entry_rows(con) -> tuple[list[str], list[dict]]:
+    cur = con.execute(f'SELECT * FROM "{TABLE}"')
+    names = [d[0] for d in cur.description]
+    return names, [dict(zip(names, r)) for r in cur.fetchall()]
+
+
+def _oracle(con, rows: list[dict], bases: list[str]) -> list[tuple]:
+    """従来の照合: 1頭ずつ・候補1つにつき1回の SELECT（その場照合と同じ関数）。同じ馬・指数・family・キー・集計表の行は最初の1行。"""
+    from shisu import matching as M
+    out, seen = [], set()
+    for row in rows:
+        for h in M.match_entry_row(con, row, bases, TABLE):
+            ident = (h["レースID(新/馬番無)"], h["馬番"], h["base"], h["family"], h["key"], h["テーブル名"])
+            if ident in seen:
+                continue
+            seen.add(ident)
+            out.append(tuple(h[c] for c in M.HIT_COLUMNS))
+    return out
+
+
+def _stored(con, where: str = "", params=()) -> list[tuple]:
+    from shisu import matching as M
+    sel = ", ".join(f'"{c}"' for c in M.HIT_COLUMNS)
+    return con.execute(f'SELECT {sel} FROM "{XJOIN}" {where} ORDER BY rowid', params).fetchall()
+
+
+def _sync(con) -> None:
+    from shisu import families as F
+    F.set_active(F.load_from_db(con), "db")
+
+
+# ---------------------------------------------------------------- 照合（build_db）
+def test_batch_xjoin_equals_per_key_matching_row_for_row(xdb):
+    """一括照合で作った照合結果は、従来の「候補1つにつき1回の SELECT（LIMIT 50）」と同じ行・同じ順。
+    区分の列は、画面の判定（hit_category・low_tail_category）と同じ。"""
+    import app as am
+    from shisu import matching as M
+    con = sqlite3.connect(xdb / "racing.db")
+    _sync(con)
+    names, rows = _entry_rows(con)
+    bases = M.match_bases(names)
+    assert set(bases) == set(INDICATORS)
+    want = _oracle(con, rows, bases)
+    got = _stored(con)
+    assert got == want and len(got) > 20000
+    # 突き合わせに意味があること: 51行以上当たって切られた候補・同点・値なし・重複行（1行にした）が入っている
+    per = {}
+    for t in got:
+        d = dict(zip(M.HIT_COLUMNS, t))
+        per.setdefault((d["馬番"], d["レースID(新/馬番無)"], d["base"], d["family"], d["key"]), []).append(d)
+    assert max(len(v) for v in per.values()) == M.DEFAULT_LIMIT
+    full = [v for v in per.values() if len(v) == M.DEFAULT_LIMIT]
+    assert full and all(len({(d["複勝率_val"], d["連対率_val"]) for d in v}) <= 3 for v in full)      # 境目は同点の中
+    assert any(d["複勝率_val"] is None for v in per.values() for d in v)
+    raw = sum(len(M.match_entry_row(con, r, bases, TABLE)) for r in rows)
+    assert raw > len(got)                                                # 重複行があった（従来の照合は2行書いていた）
+    ident = 'SELECT COUNT(*) FROM (SELECT 1 FROM "{x}" GROUP BY "レースID(新/馬番無)", "馬番", base, family, key, "テーブル名")'
+    assert con.execute(ident.format(x=XJOIN)).fetchone()[0] == len(got)                               # 一意
+    # 区分の列
+    cur = con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid')
+    cols = [d[0] for d in cur.description]
+    assert cols == list(M.XJOIN_COLUMNS)
+    cats, lows = set(), set()
+    for r in cur:
+        h = dict(zip(cols, r))
+        assert h["hit_cat"] == (am.hit_category(h) or "") and h["low_tail_cat"] == (am.low_tail_category(h) or "")
+        cats.add(h["hit_cat"])
+        lows.add(h["low_tail_cat"])
+    assert cats == {"", "abs", "axis", "opp", "keshi"} and lows == {"", "abs", "axis"}
+    # 索引（区分の絞り込み用・馬 × 指数の集計用）
+    idx = {r[0]: r[1] for r in con.execute("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", (XJOIN,))}
+    assert '("レースID(新/馬番無)", "hit_cat", "low_tail_cat")' in idx["idx_" + XJOIN + "_cat"]
+    assert '("レースID(新/馬番無)", "odds_mode", "base", "馬番"' in idx["idx_" + XJOIN + "_wedge"]
+    con.close()
+
+
+@pytest.mark.parametrize("mode", ["chunk1", "chunk50", "extract", "extract_chunk7"])
+def test_batch_xjoin_is_the_same_for_any_chunk_size_and_with_the_extract(xdb, tmp_path, monkeypatch, mode, capsys):
+    """まとまりの大きさ（1候補ずつ・50件ずつ）を変えても、成績表の写しを作ってから照合しても、行の順まで同じ。"""
+    import build_db
+    db = _copy(xdb, tmp_path)
+    with sqlite3.connect(xdb / "racing.db") as con:
+        want = con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall()
+    monkeypatch.setattr(build_db, "XJOIN_BATCH", 13)
+    if "extract" in mode:
+        monkeypatch.setenv("SHISU_XJOIN_EXTRACT", "1")
+    monkeypatch.setenv("SHISU_XJOIN_CHUNK", {"chunk1": "1", "chunk50": "50", "extract": "200000", "extract_chunk7": "7"}[mode])
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--db-path", str(db)]) == 0
+    log = capsys.readouterr().out
+    assert ("成績表の行" in log) == ("extract" in mode)
+    with sqlite3.connect(db) as con:
+        assert con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall() == want
+        assert not con.execute("SELECT name FROM sqlite_temp_master").fetchall()
+
+
+def test_match_chunk_follows_the_per_key_query_on_ties_nulls_and_the_limit(tmp_path):
+    """match_chunk（一括 JOIN）の1候補ぶんの行は、matching.query_hit_rows（ORDER BY 複勝率_val DESC, 連対率_val DESC LIMIT 50）と
+    同じ行・同じ順: 同点は成績表の行の順・値なしは最後・51行目からは切る。成績表の写し（temp.xj_ext）に対しても同じ。"""
+    import build_db
+    from shisu import matching as M
+    con = sqlite3.connect(tmp_path / "u.db")
+    build_db._create_unified(con, M.UNIFIED)
+    build_db._create_unified_indexes(con)
+    cols = [r[1] for r in con.execute(f"PRAGMA table_info({M.UNIFIED})")]
+    marks = ", ".join("?" * len(cols))
+    n = 0
+
+    def add(key, fam, ind, fv, rv, cnt=30):
+        nonlocal n
+        n += 1
+        row = dict.fromkeys(cols)
+        row.update({"結合データ": key, "family": fam, "indicator": ind, "odds_mode": ("normal", "odds10u")[n % 2],
+                    "rank_scheme": "", "region": f"r{n}", "テーブル名": f"t{n:04d}", "件数": cnt, "複勝率_val": fv,
+                    "連対率_val": rv, "勝率_val": 10.0, "掲示板率_val": 50.0, "WEDGE": 0.5, "複勝回収値": 80.0, "単勝適正回収値": 70.0})
+        con.execute(f"INSERT INTO {M.UNIFIED} VALUES ({marks})", [row[c] for c in cols])
+
+    for k in range(130):                        # 130行: 複勝率_val は 4通り＋値なし、連対率_val は 3通り＋値なし（順に入れない）
+        add("A×1位", "normal", "SAV", (None, 40.0, 60.0, 60.0, 20.0)[(k * 7) % 5], (None, 30.0, 10.0, 30.0)[(k * 3) % 4])
+    for k in range(50):
+        add("B×1位", "normal", "SAV", 50.0, 20.0)               # ちょうど 50行・全部同点
+    for k in range(51):
+        add("C×1位", "normal", "SAV", 50.0, 20.0)               # 51行・全部同点 → 先に入れた50行
+    for k in range(3):
+        add("A×1位", "normal", "ZI", 10.0 * k, 5.0)             # 指数だけ違う
+        add("A×1位", "rankB", "SAV", 10.0 * k, 5.0)             # family だけ違う
+    add("A×1位×", "normal", "SAV", 99.0, 99.0)                  # 前方一致では当たらない
+    con.commit()
+    cands = sorted({("A×1位", "normal", "SAV"), ("B×1位", "normal", "SAV"), ("C×1位", "normal", "SAV"), ("A×1位", "normal", "ZI"),
+                    ("A×1位", "rankB", "SAV"), ("無い×キー", "normal", "SAV"), ("A×1位", "normal", "無い指数")})
+    want = {i: [tuple(r) for r in M.query_hit_rows(con, k, f, b)] for i, (k, f, b) in enumerate(cands)}
+    want = {i: v for i, v in want.items() if v}
+    assert sorted(len(v) for v in want.values()) == [3, 3, 50, 50, 50]
+    con.execute(f"CREATE TEMP TABLE {build_db.XJ_WANT} (cid INTEGER PRIMARY KEY, k TEXT, f TEXT, i TEXT)")
+    got = build_db.match_chunk(con, cands)
+    src = len(M.META_COLUMNS) + len(M.STAT_COLUMNS)
+    assert {i: [t[:src] for t in v] for i, v in got.items()} == want
+    for i, v in got.items():                    # 区分の2列は、行の値から
+        for t in v:
+            h = dict(zip(M.META_COLUMNS + M.STAT_COLUMNS, t[:src]), key=cands[i][0])
+            assert t[src:] == M.hit_cats(h)
+    assert build_db.match_chunk(con, cands, limit=2) == {i: v[:2] for i, v in got.items()}
+    # 成績表の写しに対しても同じ（行の番号をそのまま持つので、同点の並びも同じ）
+    rows = [{"芝・ダ": "芝", "SAV_順位": "1", "SAV_偏差値": "60", "SAV_偏差値帯": "51~60"}]
+    real = build_db.entry_candidates
+    try:
+        build_db.entry_candidates = lambda row, bases, fams: iter([(b, f, k) for k, f, b in cands])
+        assert build_db.build_extract(con, rows, ["SAV"], ("normal",), log=lambda m: None) is True
+    finally:
+        build_db.entry_candidates = real
+    assert con.execute(f"SELECT COUNT(*) FROM temp.{build_db.XJ_EXT}").fetchone()[0] == 130 + 50 + 51 + 6
+    assert build_db.match_chunk(con, cands, f"temp.{build_db.XJ_EXT}", True) == got
+    # 索引だけで行の番号を集める（行の本体を読まない）: 候補の表を順に読み、成績表は照合の索引で引く
+    plan = " ".join(r[3] for r in con.execute(
+        f'EXPLAIN QUERY PLAN SELECT s.rowid FROM temp.{build_db.XJ_WANT} c CROSS JOIN {M.UNIFIED} s '
+        'ON s."結合データ" = c.k AND s."family" = c.f AND s."indicator" = c.i'))
+    assert "COVERING INDEX idx_unified_match" in plan
+    con.close()
+
+
+def test_build_extract_is_skipped_when_it_would_not_fit(xdb, tmp_path, monkeypatch, capsys):
+    """成績表の写しは、一時ファイルの置き場所の空きが足りなそうなら作らない（直接引く。結果は同じ）。
+    既定（auto）では、小さい成績表には作らない。SHISU_XJOIN_EXTRACT=0 でも作らない。"""
+    import build_db
+    db = _copy(xdb, tmp_path)
+    with sqlite3.connect(xdb / "racing.db") as con:
+        want = con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall()
+        n_unified = con.execute("SELECT MAX(rowid) FROM unified_all").fetchone()[0]
+        assert build_db.use_extract(con) is False and n_unified < build_db.XJOIN_EXTRACT_MIN_ROWS
+        monkeypatch.setattr(build_db, "XJOIN_EXTRACT_MIN_ROWS", n_unified)
+        assert build_db.use_extract(con) is True
+        monkeypatch.setenv("SHISU_XJOIN_EXTRACT", "0")
+        assert build_db.use_extract(con) is False
+    monkeypatch.setenv("SHISU_XJOIN_EXTRACT", "1")
+    monkeypatch.setattr(build_db, "_temp_free", lambda: 1000)
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--db-path", str(db)]) == 0
+    log = capsys.readouterr().out
+    assert "[WARN]" in log and "写しを作らずに unified_all を直接引きます" in log and "写しました" not in log
+    with sqlite3.connect(db) as con:
+        assert con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall() == want
+
+
+def test_duplicate_horse_rows_and_partial_refresh_stay_unique(xdb, tmp_path):
+    """出馬表に同じ馬（レース・馬番）が2行あっても、照合結果の (レース, 馬番, 指数, family, キー, 集計表) は1行だけ
+    （画面の dedupe_hits と同じ: 最初の1行）。一部の指数だけの作り直し（refresh_xjoin）も一括照合で、全部の照合と同じ。"""
+    import build_db
+    from shisu import matching as M
+    db = _copy(xdb, tmp_path)
+    con = sqlite3.connect(db)
+    _sync(con)
+    con.execute(f'INSERT INTO "{TABLE}" SELECT * FROM "{TABLE}" WHERE rowid IN (2, 7)')        # 同じ馬をもう1行ずつ
+    con.commit()
+    names, rows = _entry_rows(con)
+    bases = M.match_bases(names)
+    con.execute("BEGIN")
+    build_db.build_xjoin(con, TABLE)
+    con.commit()
+    want = _oracle(con, rows, bases)
+    got = _stored(con)
+    assert got == want
+    raw = sum(len(M.match_entry_row(con, r, bases, TABLE)) for r in rows)
+    with sqlite3.connect(xdb / "racing.db") as c0:
+        base_rows = c0.execute(f'SELECT COUNT(*) FROM "{XJOIN}"').fetchone()[0]
+    assert len(got) == base_rows and raw > len(got) + 1000           # 足した2行ぶんは1行も増えない（従来の照合は増えた）
+    # 一部の指数だけの作り直し: その指数の行を消して、一括照合で入れ直す → 行の集まりは全部の照合と同じ
+    before_other = _stored(con, "WHERE base NOT IN ('SAV', '先行')")
+    con.execute("BEGIN")
+    meta = build_db.refresh_xjoin(con, TABLE, ["SAV", "先行"])
+    con.commit()
+    assert meta is not None and meta["n_rows"] == len(got)
+    assert _stored(con, "WHERE base NOT IN ('SAV', '先行')") == before_other
+    assert sorted(_stored(con), key=repr) == sorted(want, key=repr)
+    assert _stored(con, "WHERE base IN ('SAV', '先行')") == [t for t in want if t[M.HIT_COLUMNS.index("base")] in ("SAV", "先行")]
+    cur = con.execute(f'SELECT * FROM "{XJOIN}" WHERE base IN (\'SAV\', \'先行\')')
+    cols = [d[0] for d in cur.description]
+    for r in cur.fetchall():
+        h = dict(zip(cols, r))
+        assert (h["hit_cat"], h["low_tail_cat"]) == M.hit_cats(h)
+    # 前の版の形（区分の列が無い照合結果）は、一部の作り直しをしない（全部作り直す）
+    sel = ", ".join(f'"{c}"' for c in M.HIT_COLUMNS)
+    con.execute(f'CREATE TABLE old_x AS SELECT {sel} FROM "{XJOIN}"')
+    con.execute(f'DROP TABLE "{XJOIN}"')
+    con.execute(f'ALTER TABLE old_x RENAME TO "{XJOIN}"')
+    con.commit()
+    assert build_db.refresh_xjoin(con, TABLE, ["SAV"]) is None
+    con.close()
+
+
+def test_partial_refresh_is_blocked_when_the_rules_changed(xdb, tmp_path, monkeypatch, capsys):
+    """区分の判定規則（classify の定数）を変えたあとの --indicators は、一部の作り直しにしない（ほかの指数の行の区分も付け直す）。"""
+    import build_db
+    from shisu import classify
+    db = _copy(xdb, tmp_path)
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--indicators", "SAV", "--db-path", str(db)]) == 0
+    assert "SAV の行だけ作り直しました" in capsys.readouterr().out
+    monkeypatch.setattr(classify, "AX_CNT", classify.AX_CNT + 3)
+    assert build_db.main(["--entries-only", "--indicators", "SAV", "--db-path", str(db)]) == 0
+    log = capsys.readouterr().out
+    assert "区分の判定規則" in log and "全部の指数を照合し直します" in log and "行だけ作り直しました" not in log
+    import app as am
+    with sqlite3.connect(db) as con:
+        con.row_factory = sqlite3.Row
+        for r in con.execute(f'SELECT * FROM "{XJOIN}" WHERE "件数" = 22 LIMIT 500'):      # 22件の軸候補は、基準を上げたので区分なし
+            h = dict(r)
+            assert h["hit_cat"] == (am.hit_category(h) or "") and h["hit_cat"] != "axis"
+
+
+def test_rules_digest_follows_the_classify_code_not_only_its_constants(xdb, tmp_path, monkeypatch, capsys):
+    """定数を変えずに判定の式（shisu/classify.py・hit_record・hit_cats）だけを変えたときも、照合結果の区分の列は「古い」と
+    見なす: 画面は区分の列で絞らず全行を読み、--indicators は全部の照合に切り替わる（区分の付く行を読み落とさない）。"""
+    import build_db
+    from shisu import matching as M
+    src = M._rules_source()
+    assert "def classify(" in src and "def hit_cats(" in src and "def hit_record(" in src
+    before = M.rules_digest()
+    monkeypatch.setattr(M, "_rules_source", lambda: src + "\n# 式だけを変えた")
+    assert M.rules_digest() != before
+    monkeypatch.setattr(M, "_rules_source", lambda: "")          # ソースが読めない環境でも、定数のハッシュは使える
+    assert M.rules_digest() != before and M.rules_digest() == M.rules_digest()
+    monkeypatch.setattr(M, "_rules_source", lambda: src + "\n# 式だけを変えた")
+    db = _copy(xdb, tmp_path)
+    import app as am
+    monkeypatch.setattr(am, "DB_PATH", str(db))
+    with sqlite3.connect(db) as con:
+        con.row_factory = sqlite3.Row
+        st = am.xjoin_state(con, TABLE)
+        assert st["fast"] and not st["cats_ok"]
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--indicators", "SAV", "--db-path", str(db)]) == 0
+    log = capsys.readouterr().out
+    assert "区分の判定規則" in log and "全部の指数を照合し直します" in log
+    with sqlite3.connect(db) as con:
+        con.row_factory = sqlite3.Row
+        assert am.xjoin_state(con, TABLE)["cats_ok"]
+
+
+# ---------------------------------------------------------------- 画面（app）
+def _client(monkeypatch, db: Path):
+    import app as am
+    monkeypatch.setattr(am, "DB_PATH", str(db))
+    return am, am.app.test_client()
+
+
+def _rids(db: Path) -> list[str]:
+    with sqlite3.connect(db) as con:
+        return [r[0] for r in con.execute(f'SELECT DISTINCT "レースID(新/馬番無)" FROM "{TABLE}" ORDER BY 1')]
+
+
+def _get(c, url: str, **params):
+    r = c.get(url, query_string=params)
+    assert r.status_code == 200, (url, params, r.status_code)
+    return r.data
+
+
+def test_hits_page_reads_only_the_categorised_rows_and_shows_the_same_page(xdb, monkeypatch):
+    """/entries/hits: 区分のある行だけを SQL で取り出す経路の HTML は、1レースの全行を読む経路と1バイトも違わない
+    （過剰人気カット ON/OFF・指数クロスの絞り込み・負の相関の除外・条件特化ヒットを含む）。"""
+    am, c = _client(monkeypatch, xdb / "racing.db")
+    real = am.collect_hits
+    seen: dict[bool, list[int]] = {True: [], False: []}
+
+    def spy(con, table, rows, **k):
+        hits, path = real(con, table, rows, **k)
+        seen[am.XJOIN_SQL].append(len(hits))
+        assert path == "xjoin"
+        return hits, path
+    monkeypatch.setattr(am, "collect_hits", spy)
+    variants = [{}, {"cut_low_10u": "0"}, {"xmin": "1"}, {"xa": "SAV", "xb": "先行", "xonly": "1"}, {"xmin": "3", "cut_low_10u": "0"}]
+    seen_text = ""
+    for rid in _rids(xdb / "racing.db"):
+        for v in variants:
+            monkeypatch.setattr(am, "XJOIN_SQL", True)
+            fast = _get(c, "/entries/hits", table=TABLE, rid=rid, **v)
+            monkeypatch.setattr(am, "XJOIN_SQL", False)
+            full = _get(c, "/entries/hits", table=TABLE, rid=rid, **v)
+            assert fast == full, (rid, v)
+            seen_text += fast.decode("utf-8")
+    assert seen[True] and all(a < b for a, b in zip(seen[True], seen[False]))      # 読んだ行は少ない（区分のある行だけ）
+    # 突き合わせに意味があること: 4区分・条件特化ヒット・過剰人気カット・負の相関の除外・冗長な通常の除外が出ている
+    for word in ("絶対軸", "軸候補", "相手候補", "消し候補", "条件特化ヒット", "過剰人気カット", "負の相関にある指数の軸ヒットにより除外した消し候補"):
+        assert word in seen_text, word
+    assert re.search(r"冗長な「通常」|通常.{0,40}省", seen_text)
+
+
+def test_fast_hits_rows_are_exactly_the_rows_the_page_functions_use(xdb, monkeypatch):
+    """SQL で取り出した行（hit_cat・low_tail_cat が空でない行）は、全行のうち classify_hits・special_hits が使う行と同じ集まり・同じ順。
+    その場照合（照合結果のテーブルが無いとき）の結果とも、区分ごとの行が同じ。"""
+    am, _c = _client(monkeypatch, xdb / "racing.db")
+    from shisu import matching as M
+
+    def strip(h):
+        return {k: v for k, v in h.items() if k in M.HIT_COLUMNS or k.startswith("_")}
+
+    def members(rows):
+        return [{**strip(r), "_members": [{**m, "h": strip(m["h"])} for m in r["_members"]]} for r in rows]
+    trade = 0
+    for rid in _rids(xdb / "racing.db"):
+        with am.connect() as con:
+            race = am._race_rows(con, TABLE, rid)
+            monkeypatch.setattr(am, "XJOIN_SQL", True)
+            fast, p1 = am.collect_hits(con, TABLE, race, cats_only=True)
+            monkeypatch.setattr(am, "XJOIN_SQL", False)
+            full, p2 = am.collect_hits(con, TABLE, race, cats_only=True)
+            everything, _ = am.collect_hits(con, TABLE, race)
+            bases = M.match_bases(race[0].keys())
+            fly = [h for r in race for h in M.match_entry_row(con, r, bases, TABLE)]
+        assert p1 == p2 == "xjoin" and full == everything
+        used = [h for h in full if am.hit_category(h) or am.low_tail_category(h)]
+        assert fast == used and 0 < len(fast) < len(full)
+        for cut in (True, False):
+            i1, i2, i3 = {}, {}, {}
+            b1, b2, b3 = am.classify_hits(fast, i1, cut_low=cut), am.classify_hits(full, i2, cut_low=cut), am.classify_hits(fly, i3, cut_low=cut)
+            assert b1 == b2 and i1 == i2 and i1 == i3
+            assert {k: [strip(h) for h in v] for k, v in b1.items()} == {k: [strip(h) for h in v] for k, v in b3.items()}
+            trade += i1["tradeoff"]
+            s1, s2, s3 = (am.special_hits(x, cut, {}) for x in (fast, full, fly))
+            assert s1 == s2 and members(s1) == members(s3) and s1
+            assert am.axis_cross(race, b1) == am.axis_cross(race, b2) == am.axis_cross(race, b3)
+    assert trade > 0                                   # 負の相関の除外（先行 ⇔ 瞬発）が実際に起きている
+
+
+WEDGE_CASES = [{}] + [{"odds_mode": m} for m in ("all", "odds10u", "odds10_50", "odds50p")]
+
+
+def test_wedge_page_and_csv_from_sql_equal_the_full_read(xdb, monkeypatch):
+    """/entries/wedge・/entries/wedge.csv: SQLite 側の絞り込み・GROUP BY・ORDER BY … LIMIT の結果は、全行を Python に読んで
+    絞る・並べる経路と1バイトも違わない（全部の並べ替え × 昇順降順 × オッズ帯・指数・パターン・馬番の絞り込み。
+    画面の行数の上限を小さくして、同値の並びの途中で切る）。CSV は全行で、SQL の経路は少しずつ返す。"""
+    am, c = _client(monkeypatch, xdb / "racing.db")
+    monkeypatch.setattr(am, "WEDGE_VIEW_LIMIT", 137)
+    monkeypatch.setattr(am, "WEDGE_CSV_CHUNK", 501)
+    rids = _rids(xdb / "racing.db")
+    with sqlite3.connect(xdb / "racing.db") as con:
+        fams = [r[0] for r in con.execute(f'SELECT family FROM "{XJOIN}" GROUP BY family ORDER BY COUNT(*) DESC LIMIT 4')]
+    cases = []
+    for sort, sdir in itertools.product(am.WEDGE_SORTS, ("DESC", "ASC")):
+        cases.append({"sort": sort, "dir": sdir})
+        cases.append({"sort": sort, "dir": sdir, "odds_mode": "all"})
+    cases += WEDGE_CASES
+    cases += [{"ind": ["SAV"]}, {"ind": ["先行", "瞬発"], "odds_mode": "all", "sort": "件数"}, {"family": fams[:2]},
+              {"family": fams, "ind": ["ZI"], "odds_mode": "odds10u", "sort": "WIN", "dir": "ASC"}, {"uma": "3"},
+              {"uma": "11", "odds_mode": "all", "sort": "馬番"}, {"uma": "99"}, {"ind": ["無い指数"]}, {"family": ["no_such_family"]},
+              {"uma": "3", "ind": ["SAV"], "family": fams[:1], "sort": "EDGE", "dir": "ASC", "odds_mode": "all"}]
+    n_csv = 0
+    for rid in rids[:2]:
+        for case in cases:
+            monkeypatch.setattr(am, "XJOIN_SQL", True)
+            fast = _get(c, "/entries/wedge", table=TABLE, rid=rid, **case)
+            monkeypatch.setattr(am, "XJOIN_SQL", False)
+            full = _get(c, "/entries/wedge", table=TABLE, rid=rid, **case)
+            assert fast == full, (rid, case)
+            if case.get("sort", "adjusted_WEDGE") in ("adjusted_WEDGE", "件数", "馬番") or "family" in case or "uma" in case:
+                monkeypatch.setattr(am, "XJOIN_SQL", True)
+                r1 = c.get("/entries/wedge.csv", query_string={"table": TABLE, "rid": rid, **case}, buffered=False)
+                parts = list(r1.response)                              # 少しずつ返ってくるかたまり
+                data = b"".join(parts)
+                monkeypatch.setattr(am, "XJOIN_SQL", False)
+                r2 = c.get("/entries/wedge.csv", query_string={"table": TABLE, "rid": rid, **case})
+                assert r1.status_code == r2.status_code == 200
+                assert data == r2.data, (rid, case)
+                assert r1.headers["Content-Disposition"] == r2.headers["Content-Disposition"]
+                assert data.startswith(b"\xef\xbb\xbf\xe9\xa6\xac")                           # BOM ＋「馬番」
+                lines = data.count(b"\r\n")
+                assert len(parts) == 1 + (lines - 1) // 501 + 1        # BOM・501行ごと・残り（全行を1つにまとめていない）
+                n_csv = max(n_csv, lines)
+    assert n_csv > 3000                                                    # 全行（画面の上限より多い）
+    # 画面には総件数と上限の行だけ
+    monkeypatch.setattr(am, "XJOIN_SQL", True)
+    page = _get(c, "/entries/wedge", table=TABLE, rid=rids[0], odds_mode="all").decode("utf-8")
+    m = re.search(r"全該当キー（(\d+)行・画面は先頭 (\d+) 行", page)
+    assert m and int(m.group(1)) > 3000 and int(m.group(2)) == 137
+
+
+def test_wedge_matrix_sql_equals_the_python_summary_and_counts_low_wedge_rows(xdb, monkeypatch):
+    """馬 × 指数の要約（該当数・adjusted_WEDGE 最大・WEDGE 最大・平均）は、低い WEDGE・値なしの行も含めた全行から。
+    SQL の GROUP BY の値は、全行を読む wedge_matrix と同じ（平均は足す順に依らない合計なので、行の並びを変えても同じ）。"""
+    am, _c = _client(monkeypatch, xdb / "racing.db")
+    import random
+    rid = _rids(xdb / "racing.db")[0]
+    for odds, inds, uma in (("normal", [], ""), ("all", [], ""), ("odds10u", ["SAV", "瞬発"], ""), ("all", ["ZI"], "5")):
+        p = {"table": TABLE, "rid": rid, "legacy": "", "date": "", "odds_mode": odds, "inds": inds, "fams": [], "uma": uma,
+             "sort": "adjusted_WEDGE", "dir": "DESC"}
+        monkeypatch.setattr(am, "XJOIN_SQL", True)
+        race, rows, path, bases, total, matrix = am._wedge_data(dict(p), 50)
+        monkeypatch.setattr(am, "XJOIN_SQL", False)
+        race2, rows2, path2, bases2, total2, matrix2 = am._wedge_data(dict(p), 50)
+        assert (race, rows, bases, total, matrix) == (race2, rows2, bases2, total2, matrix2) and path == path2 == "xjoin"
+        with am.connect() as con:
+            hits, _ = am.collect_hits(con, TABLE, race)
+        mine = am.filter_wedge_hits(hits, odds, inds, [], uma)
+        assert total == len(mine) and len(rows) == min(50, total)
+        mb = [b for b in bases if not inds or b in inds]
+        mr = [r for r in race if not uma or str(r["馬番"]) == uma]
+        shuffled = list(mine)
+        random.Random(7).shuffle(shuffled)
+        assert matrix == am.wedge_matrix(mr, mine, mb) == am.wedge_matrix(mr, shuffled, mb)
+        # 別に数える: 該当数は WEDGE に関係なく全行、最大は値のある行から
+        for m in matrix:
+            for b in mb:
+                hs = [h for h in mine if str(h["馬番"]) == m["uma"] and h["base"] == b]
+                adj = [h["adjusted_WEDGE"] for h in hs if h["adjusted_WEDGE"] is not None]
+                assert m["cells"][b] == {"n": len(hs), "adj": max(adj) if adj else None,
+                                         "wedge": max((h["WEDGE"] for h in hs if h["WEDGE"] is not None), default=None)}
+        if not uma:
+            assert sum(m["n"] for m in matrix) == total and any(h["WEDGE"] is None for h in mine)
+            assert any(h["WEDGE"] is not None and h["WEDGE"] < 0.5 for h in mine)
+
+
+def test_sql_paths_fall_back_for_old_tables_stale_rules_and_too_many_parameters(xdb, tmp_path, monkeypatch):
+    """前の版の照合結果（区分の列が無い）・区分の規則が変わったあとの照合結果・照合結果が無い DB でも、画面は同じ中身を出す。
+    区分の規則が違えば、hits は区分の列で絞らない（全行を読んで今の規則で判定する）。"""
+    from shisu import matching as M
+    am, c = _client(monkeypatch, xdb / "racing.db")
+    rid = _rids(xdb / "racing.db")[0]
+    want_hits = _get(c, "/entries/hits", table=TABLE, rid=rid)
+    want_wedge = _get(c, "/entries/wedge", table=TABLE, rid=rid, odds_mode="all", sort="件数")
+    want_csv = _get(c, "/entries/wedge.csv", table=TABLE, rid=rid)
+    # 1) 区分の規則の記録が今と違う: wedge は SQL のまま（区分は CSV で計算し直す）、hits は全行を読む
+    db = _copy(xdb, tmp_path / "stale")
+    with sqlite3.connect(db) as con:
+        key = "xjoin_of:" + XJOIN
+        rec = json.loads(con.execute("SELECT value FROM __build_info__ WHERE key = ?", (key,)).fetchone()[0])
+        assert rec["rules"] == M.rules_digest()
+        rec["rules"] = "old"
+        con.execute("UPDATE __build_info__ SET value = ? WHERE key = ?", (json.dumps(rec), key))
+        con.execute(f'UPDATE "{XJOIN}" SET hit_cat = \'\', low_tail_cat = \'\'')          # 前の規則の区分（ここでは全部空）
+        con.commit()
+    am, c = _client(monkeypatch, db)
+    with am.connect() as con:
+        st = am.xjoin_state(con, TABLE)
+        assert st["fast"] and not st["cats_ok"] and {"idx_" + XJOIN + s for s in ("_race", "_cat", "_wedge")} <= st["idx"]
+    assert _get(c, "/entries/hits", table=TABLE, rid=rid) == want_hits
+    assert _get(c, "/entries/wedge", table=TABLE, rid=rid, odds_mode="all", sort="件数") == want_wedge
+    assert _get(c, "/entries/wedge.csv", table=TABLE, rid=rid) == want_csv
+    # 2) 前の版の形の照合結果（区分の列・新しい索引が無い）
+    db = _copy(xdb, tmp_path / "old")
+    with sqlite3.connect(db) as con:
+        sel = ", ".join(f'"{x}"' for x in M.HIT_COLUMNS)
+        con.execute(f'CREATE TABLE old_x AS SELECT {sel} FROM "{XJOIN}" ORDER BY rowid')
+        con.execute(f'DROP TABLE "{XJOIN}"')
+        con.execute(f'ALTER TABLE old_x RENAME TO "{XJOIN}"')
+        con.execute(f'CREATE INDEX "idx_{XJOIN}_race" ON "{XJOIN}"("レースID(新/馬番無)")')
+        con.commit()
+    am, c = _client(monkeypatch, db)
+    with am.connect() as con:
+        assert not am.xjoin_state(con, TABLE)["fast"]
+    assert _get(c, "/entries/hits", table=TABLE, rid=rid) == want_hits
+    assert _get(c, "/entries/wedge", table=TABLE, rid=rid, odds_mode="all", sort="件数") == want_wedge
+    assert _get(c, "/entries/wedge.csv", table=TABLE, rid=rid) == want_csv
+    # 3) 照合結果が無い（その場照合）: 経路の表示だけが違う
+    with sqlite3.connect(db) as con:
+        con.execute(f'DROP TABLE "{XJOIN}"')
+        con.commit()
+    fly = _get(c, "/entries/hits", table=TABLE, rid=rid).decode("utf-8")
+    assert "on-the-fly" in fly and fly.replace("on-the-fly", "xjoin") == want_hits.decode("utf-8")
+    assert _get(c, "/entries/wedge.csv", table=TABLE, rid=rid) == want_csv
+    # 4) SQL に渡す値が多すぎる絞り込みは、全行を読む経路（結果は同じ）
+    am, c = _client(monkeypatch, xdb / "racing.db")
+    monkeypatch.setattr(am, "XJOIN_SQL_MAX_PARAMS", 3)
+    with am.connect() as con:
+        race = am._race_rows(con, TABLE, rid)
+        p = {"table": TABLE, "inds": ["SAV"], "fams": [], "uma": "", "odds_mode": "normal"}
+        assert am._wedge_sql_ok(con, p, race) is None
+    assert _get(c, "/entries/wedge", table=TABLE, rid=rid, odds_mode="all", sort="件数") == want_wedge
+    # 5) レースが無い・出馬表が無い
+    assert "該当レースがありません" in _get(c, "/entries/wedge", table=TABLE, rid="2099010105010101").decode("utf-8")
+    assert c.get("/entries/wedge.csv", query_string={"table": "no_such", "rid": rid}).status_code == 302
+    assert c.get("/entries/wedge.csv", query_string={"table": TABLE, "rid": "2099010105010101"}).data.count(b"\r\n") == 1
+
+
+def test_sql_queries_use_the_new_indexes(xdb, monkeypatch):
+    """区分の絞り込みは区分の索引で（行の本体を読まずに選ぶ）、馬 × 指数の集計は集計用の索引だけで（行の本体を読まない）。"""
+    am, _c = _client(monkeypatch, xdb / "racing.db")
+    rid = _rids(xdb / "racing.db")[0]
+    with am.connect() as con:
+        st = am.xjoin_state(con, TABLE)
+        assert st["fast"] and st["cats_ok"]
+        plan = " ".join(r[3] for r in con.execute(
+            f'EXPLAIN QUERY PLAN SELECT * FROM {am._indexed(st, "_cat")} WHERE "レースID(新/馬番無)" = ? '
+            "AND (hit_cat != '' OR low_tail_cat != '') ORDER BY rowid", (rid,)))
+        assert f"idx_{XJOIN}_cat" in plan
+        am._wedge_functions(con)
+        where, params = am._wedge_where(rid, {"odds_mode": "odds10u", "inds": ["SAV"], "fams": [], "uma": "3"})
+        adj = am._numexpr("adjusted_WEDGE")
+        plan = " ".join(r[3] for r in con.execute(
+            f'EXPLAIN QUERY PLAN SELECT {am._UMA_SQL}, "base", COUNT(*), MAX({adj}) FROM {am._indexed(st, "_wedge")} '
+            f"WHERE {where} GROUP BY 1, 2", params))
+        assert f"COVERING INDEX idx_{XJOIN}_wedge" in plan
+        assert con.execute("SELECT shisu_to_int('12a'), shisu_to_int('x'), shisu_to_int(NULL), shisu_to_int(' 5')").fetchone()[:] \
+            == (12, 1_000_000, 1_000_000, 1_000_000)
+        assert con.execute("SELECT shisu_fsum(v) FROM (SELECT 0.1 AS v UNION ALL SELECT 0.2 UNION ALL SELECT 0.3 "
+                           "UNION ALL SELECT NULL UNION ALL SELECT 'x')").fetchone()[0] == 0.6
