@@ -13,6 +13,7 @@ import sys
 import zipfile
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -25,7 +26,7 @@ PLACE_CODE = {"東京": "05", "京都": "08", "新潟": "04"}
 JOCKEYS = ["ルメール", "川田将雅", "武豊", "戸崎圭太", "横山武史", "坂井瑠星", "無名太郎", "Ｍ．デム"]
 SIRES = ["サンデー系", "キングマンボ系", "ノーザンダンサー系", "<script>alert(1)</script>系"]
 BMS = ["ロベルト系", "ミスプロ系", "その他"]
-BASE_HEAD = ["日付S", "開催", "馬名", "場所", "Ｒ", "クラス名", "騎手", "頭数", "枠番", "馬番", "着順", "距離", "馬場状態", "4角",
+BASE_HEAD = ["日付S", "開催", "馬名", "場所", "Ｒ", "クラス名", "騎手", "頭数", "枠番", "馬番", "着順", "人気", "距離", "馬場状態", "4角",
              "コース区分", "父タイプ名", "母父タイプ名", "レースID(新)", "トラックコード(JV)", "指数", "指数順位", "単勝オッズ"]
 MATRIX_TEXT = ("照合キー（TARGET 4文字）,騎手名,象限,縦軸3値（⑫）\n"
                "ルメール,Ｃ．ルメール,技術,高\n川田将雅,川田将雅,支配,高\n武豊,武豊,技術,中\n戸崎圭太,戸崎圭太,悠々自適,中\n"
@@ -67,12 +68,17 @@ def make_horses(r, rng, cancel=0.04, dnf=0.02, no_c4=0.05):
             h["finish"] = h["state"]
         h.setdefault("c4", "")
         h["waku"] = min(8, (h["uma"] - 1) * 8 // n + 1)
+    # 人気（出走した馬に 1〜頭数。3% は人気なし）。乱数はほかの値のあとで引く（前からある値を変えない）
+    for h, p in zip(started, rng.sample(range(1, len(started) + 1), len(started))):
+        h["pop"] = "" if rng.random() < 0.03 else str(p)
+    for h in out:
+        h.setdefault("pop", "")
     return out
 
 
-def horse(uma, finish, c4="", waku=None, jockey="無名太郎", sire="サンデー系", bms="その他"):
+def horse(uma, finish, c4="", waku=None, jockey="無名太郎", sire="サンデー系", bms="その他", pop=""):
     return {"uma": uma, "finish": str(finish), "c4": str(c4), "waku": waku if waku is not None else min(8, uma),
-            "jockey": jockey, "sire": sire, "bms": bms,
+            "jockey": jockey, "sire": sire, "bms": bms, "pop": str(pop),
             "state": "run" if str(finish).isdigit() else str(finish)}
 
 
@@ -102,7 +108,8 @@ def base_rows(races, fence_col=True, c4_name="4角"):
         for h in r["horses"]:
             rec = {"日付S": r["date"], "開催": r["kaisai"], "馬名": f"馬{r['rid16'][-6:]}{h['uma']:02d}", "場所": r["place"],
                    "Ｒ": str(r["R"]), "クラス名": r["cls"], "騎手": h["jockey"], "頭数": str(r["heads"]), "枠番": str(h["waku"]),
-                   "馬番": str(h["uma"]), "着順": h["finish"], "距離": f"{r['surface']}{r['dist']}", "馬場状態": r["going"],
+                   "馬番": str(h["uma"]), "着順": h["finish"], "人気": h.get("pop", ""), "距離": f"{r['surface']}{r['dist']}",
+                   "馬場状態": r["going"],
                    c4_name: h["c4"], "コース区分": r["fence"] if r["surface"] == "芝" else "", "父タイプ名": h["sire"],
                    "母父タイプ名": h["bms"], "レースID(新)": f"{r['rid16']}{h['uma']:02d}", "トラックコード(JV)": r["track"],
                    "指数": str(50 + h["uma"]), "指数順位": str(h["uma"]), "単勝オッズ": "5.0"}
@@ -308,6 +315,35 @@ def n_match(r, q, has_fence=True):
     return True
 
 
+def n_fin(text):
+    """確定着順（数で始まる表記の先頭の数。取消・除外・失格・中止は None）。"""
+    m = re.match(r"^(\d+)", str(text))
+    return int(m.group(1)) if m and int(m.group(1)) >= 1 else None
+
+
+def n_bias_hits(hs):
+    """バイアス好走（素朴に1頭ずつ）。hs = 1レースの出走馬の値（fin・pop・c4）。人気なしは None。"""
+    rear = sum(1 for t in hs if t["c4"] is not None and t["c4"] >= 10 and t["fin"] is not None and t["fin"] <= 5)
+    out = []
+    for t in hs:
+        f, p, c = t["fin"], t["pop"], t["c4"]
+        if p is None:
+            out.append(None)
+            continue
+        if f is None:
+            hit = False
+        elif p == 1:
+            hit = f <= 2
+        elif p == 2:
+            hit = f <= 3
+        else:
+            hit = f <= 5 and f <= p
+        if hit and p >= 3 and 3 <= f <= 5 and c is not None and c >= 10 and rear == 1:
+            hit = False
+        out.append(hit)
+    return out
+
+
 def truth_horses(world, ranks=None):
     """出走した馬（取消・除外・障害を除く）の、素朴な計算に使う値。"""
     out = []
@@ -315,13 +351,19 @@ def truth_horses(world, ranks=None):
         if r["surface"] == "障":
             continue
         st = world.started(r)
+        mine = []
         for h in st:
             rid = f"{r['rid16']}{h['uma']:02d}"
             quad, vert = MATRIX.get(h["jockey"], ("", ""))
-            out.append({"race": r, "rid": rid, "n": len(st), "p3": h["finish"].isdigit() and int(h["finish"]) <= 3,
-                        "c4": int(h["c4"]) if h["c4"] not in ("", "0") else None, "waku": h["waku"], "quad": quad, "vert": vert,
-                        "sire": h["sire"], "bms": h["bms"], "tier": N_TIER[r["cls"]],
-                        "ranks": {k: v.get(rid) for k, v in (ranks or {}).items()}})
+            fin = n_fin(h["finish"]) if h["state"] not in ("止", "中", "失", "中止", "失格") else None
+            pop = int(h["pop"]) if str(h.get("pop", "")).isdigit() and int(h["pop"]) >= 1 else None
+            mine.append({"race": r, "rid": rid, "n": len(st), "p3": h["finish"].isdigit() and int(h["finish"]) <= 3,
+                         "c4": int(h["c4"]) if h["c4"] not in ("", "0") else None, "waku": h["waku"], "quad": quad, "vert": vert,
+                         "sire": h["sire"], "bms": h["bms"], "tier": N_TIER[r["cls"]], "fin": fin, "pop": pop,
+                         "ranks": {k: v.get(rid) for k, v in (ranks or {}).items()}})
+        for t, hit in zip(mine, n_bias_hits(mine)):
+            t["hit"] = hit
+        out += mine
     return out
 
 
@@ -348,27 +390,129 @@ def t_top(t, ind):
     return t["ranks"].get(ind) is not None and t["ranks"][ind] <= 3
 
 
-def n_oe(horses, weights, pred):
-    """(対象頭数, O, E, 重みなしの E)。"""
-    cnt, o, e, e_raw = 0, 0.0, 0.0, 0.0
+def n_valid(t, hit):
+    return True if hit == "top3" else t["pop"] is not None
+
+
+def n_y(t, hit):
+    return (1 if t["p3"] else 0) if hit == "top3" else (1 if t["hit"] else 0)
+
+
+def n_hb(t):
+    return 0 if t["n"] <= 10 else 1 if t["n"] <= 14 else 2
+
+
+N_LABEL = {"pos3": t_pos3, "pos2": t_pos2, "waku": t_waku, "quad": lambda t: t["quad"] or None,
+           "vert": lambda t: t["vert"] or None, "sire": lambda t: t["sire"] or None, "bms": lambda t: t["bms"] or None}
+N_LEVELS = {"pos3": [("pl", "s", "hb", "lab"), ("s", "hb", "lab"), ("s", "lab"), ("s",)],
+            "pos2": [("pl", "s", "hb", "lab"), ("s", "hb", "lab"), ("s", "lab"), ("s",)],
+            "waku": [("pl", "s", "lab"), ("s", "lab"), ("s",)],
+            "quad": [("s", "hb", "lab"), ("s", "lab"), ("s",)], "vert": [("s", "hb", "lab"), ("s", "lab"), ("s",)],
+            "sire": [("s", "lab"), ("s",)], "bms": [("s", "lab"), ("s",)]}
+N_TOP_LEVELS = [("s", "hb", "lab"), ("s", "lab"), ("s",)]
+
+
+class NBase:
+    """普段の好走率（別に書いた素朴な計算: 1頭ずつ・辞書で数える）。truth = 全期間の馬（truth_horses）。"""
+
+    def __init__(self, truth, hit, include_shinba=False, min_n=100):
+        self.hit, self.min_n = hit, min_n
+        self.pop = [t for t in truth if n_valid(t, hit) and (include_shinba or t["race"]["cls"] != "新馬")]
+        self.cnt = {}
+        for t in self.pop:
+            for axis in list(N_LEVELS) + [f"top:{k}" for k in t["ranks"]]:
+                for lv in self.levels(axis):
+                    key = self.key(t, axis, lv)
+                    if key is not None:
+                        c = self.cnt.setdefault(key, [0, 0])
+                        c[0] += 1
+                        c[1] += n_y(t, hit)
+            c = self.cnt.setdefault(("pall", t["race"]["surface"], n_hb(t)), [0, 0])
+            c[0] += 1
+            c[1] += n_y(t, hit)
+        self.cross_cnt = {}
+
+    @staticmethod
+    def levels(axis):
+        return N_TOP_LEVELS if axis.startswith("top:") else N_LEVELS[axis]
+
+    @staticmethod
+    def label(t, axis):
+        if axis.startswith("top:"):
+            return True if t_top(t, axis[4:]) else None
+        return N_LABEL[axis](t)
+
+    def key(self, t, axis, lv):
+        lab = self.label(t, axis)
+        if "lab" in lv and lab is None:
+            return None
+        vals = {"pl": t["race"]["place"], "s": t["race"]["surface"], "hb": n_hb(t), "lab": lab}
+        return (axis, lv) + tuple(vals[x] for x in lv)
+
+    def b(self, t, axis):
+        if self.label(t, axis) is None:
+            return None
+        lvs = self.levels(axis)
+        for i, lv in enumerate(lvs):
+            n, h = self.cnt.get(self.key(t, axis, lv), (0, 0))
+            if n > 0 and (n >= self.min_n or i == len(lvs) - 1):
+                return h / n
+        return None
+
+    def p_all(self, t):
+        n, h = self.cnt.get(("pall", t["race"]["surface"], n_hb(t)), (0, 0))
+        return h / n if n else None
+
+    def cross_b(self, t, label, parts, ctx_kind):
+        """parts = [(述語, 単一軸の名前)]。全期間の (文脈, 組) の頭数が min_n 以上ならその率、足りなければ独立近似。"""
+        ctx = (lambda u: (u["race"]["place"], u["race"]["surface"])) if ctx_kind == "ps" else (lambda u: (u["race"]["surface"],))
+        if label not in self.cross_cnt:
+            tab = {}
+            for u in self.pop:
+                if all(pred(u) for pred, _k in parts):
+                    c = tab.setdefault(ctx(u), [0, 0])
+                    c[0] += 1
+                    c[1] += n_y(u, self.hit)
+            self.cross_cnt[label] = tab
+        n, h = self.cross_cnt[label].get(ctx(t), (0, 0))
+        if n > 0 and n >= self.min_n:
+            return h / n
+        pa = self.p_all(t)
+        if not pa:
+            return 0.0
+        v = pa
+        for _pred, k in parts:
+            v = v * (self.b(t, k) / pa)
+        return min(1.0, v)
+
+
+def n_oe(horses, weights, pred, bfun, hit="bias"):
+    """(対象頭数, O, E, 重みなしの E, 重みの合計)。対象 = pred かつ その好走の定義の対象。bfun(t) = 普段の好走率。"""
+    cnt, o, e, e_raw, sw = 0, 0.0, 0.0, 0.0, 0.0
     for t in horses:
-        if pred(t):
+        if pred(t) and n_valid(t, hit):
             w = weights[t["race"]["date"]]
+            b = bfun(t)
             cnt += 1
-            o += w * (1 if t["p3"] else 0)
-            e += w * min(3, t["n"]) / t["n"]
-            e_raw += min(3, t["n"]) / t["n"]
-    return cnt, o, e, e_raw
+            o += w * n_y(t, hit)
+            e += w * b
+            e_raw += b
+            sw += w
+    return cnt, o, e, e_raw, sw
 
 
 def same(row, expected):
-    cnt, o, e, _raw = expected
+    cnt, o, e, e_raw, sw = expected
     assert row["n"] == cnt, (row, expected)
-    assert row["o"] == pytest.approx(o) and row["e"] == pytest.approx(e), (row, expected)
+    assert row["o"] == pytest.approx(o) and row["e"] == pytest.approx(e) and row["e_raw"] == pytest.approx(e_raw), (row, expected)
     if e > 0:
         assert row["oe"] == pytest.approx(o / e), row
     else:
         assert row["oe"] is None, row
+    if sw > 0:
+        assert row["base_rate"] == pytest.approx(e / sw) and row["actual_rate"] == pytest.approx(o / sw), row
+    else:
+        assert row["base_rate"] is None and row["actual_rate"] is None, row
 
 
 # ---------------------------------------------------------------------------
@@ -571,9 +715,17 @@ def test_cancelled_horses_are_not_counted_and_column_name_variants(tmp_path):
     r = d.races.iloc[0]
     assert (r["kaisai"], r["kai"], r["day"], r["R"], r["going"], r["fence"], r["band"], r["tier"]) == ("1東1", 1, 1, 1, "稍", "B", "マイル", "下級")
     assert (r["cushion"], r["moist"], r["temp"], r["wind"], r["precip"], r["wind_dir"]) == (9.5, 12.0, 10.0, 3.0, 0.0, "横風等")
+    assert d.df["fin"].tolist()[:10] == list(range(1, 11)) and d.df["fin"].isna().tolist()[10] and d.df["fin"].tolist()[11] == 3
+    an = bias.analyze(d, bias.Query(place="東京", surface="芝", goings=("稍",), min_n=0, min_e=0, hit_mode="top3"))
+    # 普段の好走率: 全期間がこの1レース（12頭・3着内4頭（3(降) を含む））なので、どのセルも広いセル（芝の全馬 4/12）に落ちる
+    assert an.result["n_horses"] == 12 and sum(x["e"] for x in an.result["pos"]["rows"]) == pytest.approx(11 * 4 / 12)
+    assert sum(x["e"] for x in an.result["waku"]["rows"]) == pytest.approx(12 * 4 / 12)
+    assert all(x["base_rate"] == pytest.approx(4 / 12) for x in an.result["pos"]["rows"] if x["n"])
+    # 人気の列が空 → バイアス好走（既定）では対象が0頭: 行は母数不足、Markdown に注意
     an = bias.analyze(d, bias.Query(place="東京", surface="芝", goings=("稍",), min_n=0, min_e=0))
-    assert an.result["n_horses"] == 12 and sum(x["e"] for x in an.result["pos"]["rows"]) == pytest.approx(11 * 3 / 12)
-    assert sum(x["e"] for x in an.result["waku"]["rows"]) == pytest.approx(3.0)            # 期待値の合計 = 3（12頭）
+    assert an.result["hit_mode"] == "bias" and an.result["n_subject"] == 0
+    assert all(x["n"] == 0 and x["verdict"] == "母数不足" for x in an.result["pos"]["rows"] + an.result["waku"]["rows"])
+    assert "人気の分かる馬がいないので、バイアス好走では集計できません" in bias.to_markdown(an)
     # 列名のゆれ: ４角・仮柵・芝・ダ の列が別・馬場状態 の表記・レース単位（16桁）のレースID・開催 の列なし
     head, rows = base_rows(w.races)
     df = pd.DataFrame(rows, columns=head).rename(columns={"4角": "４角", "コース区分": "仮柵"}).drop(columns=["開催"])
@@ -631,7 +783,9 @@ def test_relaxed_candidates_appear_only_when_few_exact_days(tmp_path):
     assert {x.date: x.weight for x in an.res.days if x.checked} == {"20260301": 1.0, "20260303": 0.5, "20260304": 0.5}
     truth = truth_horses(World(tmp_path, [race(**{**s, "date": f"202603{i + 1:02d}", "R": i + 1}) for i, s in enumerate(RELAX_SPECS)]))
     weights = {"20260301": 1.0, "20260303": 0.5, "20260304": 0.5}
-    same(an.result["pos"]["rows"][0], n_oe(truth, weights, lambda t: t["race"]["date"] in weights and t_pos3(t) == "前"))
+    nb = NBase(truth, "bias")
+    same(an.result["pos"]["rows"][0], n_oe(truth, weights, lambda t: t["race"]["date"] in weights and t_pos3(t) == "前",
+                                           lambda t: nb.b(t, "pos3")))
     md = bias.to_markdown(an)
     assert "緩和: 開催日目 6（4±1 から +1）" in md and "| 0.5 |" in md and "## 採用した開催日（3日）" in md
     # 緩和した検索の中身（幅 +1・+0.5・含水率 芝 +1.5・気温 ±2.0・風速 ±1.0・降水量は隣の区分も）
@@ -706,39 +860,39 @@ PARITY_QUERIES = [
 ]
 
 
-@pytest.mark.parametrize("mode", ["match", "all"])
-@pytest.mark.parametrize("qi", range(len(PARITY_QUERIES)))
-def test_oe_matches_a_naive_calculation(big, qi, mode):
-    w, d, truth = big
-    q = bias.Query(**PARITY_QUERIES[qi], min_n=0, min_e=0, top_n=50)
+def check_parity(w, d, truth, qd, mode, hit, min_n=100):
+    """1つの検索条件で、一致レース・開催日・各表の O/E を、別に書いた素朴な計算（NBase・n_oe）と突き合わせる。"""
+    q = bias.Query(**qd, min_n=0, min_e=0, top_n=50, hit_mode=hit)
     res = bias.search(d, q)
     # 一致レース・開催日の一覧が、素朴な条件判定と同じ
     in_scope = [r for r in w.races if n_scope(r, q)]
-    hit = [r for r in in_scope if n_match(r, q)]
-    assert sorted(x.date for x in res.exact_days) == sorted({r["date"] for r in hit})
+    hits_ = [r for r in in_scope if n_match(r, q)]
+    assert sorted(x.date for x in res.exact_days) == sorted({r["date"] for r in hits_})
     for x in res.exact_days:
-        assert (x.n_match, x.n_all) == (sum(r["date"] == x.date for r in hit), sum(r["date"] == x.date for r in in_scope))
-    if not hit:
-        return
-    dates = sorted({r["date"] for r in hit})
+        assert (x.n_match, x.n_all) == (sum(r["date"] == x.date for r in hits_), sum(r["date"] == x.date for r in in_scope))
+    if not hits_:
+        return None
+    dates = sorted({r["date"] for r in hits_})
     weights = {dt: (1.0 if i % 2 == 0 else 0.5) for i, dt in enumerate(dates)}
     an = bias.analyze(d, q, picked=dates, weights=weights, mode=mode)
     r = an.result
-    chosen = {x["rid16"] for x in (in_scope if mode == "all" else hit) if x["date"] in weights}
+    chosen = {x["rid16"] for x in (in_scope if mode == "all" else hits_) if x["date"] in weights}
     sel = [t for t in truth if t["race"]["rid16"] in chosen]
     assert (r["n_horses"], r["n_races"], r["n_days"]) == (len(sel), len(chosen), len(dates))
-    oe = lambda pred: n_oe(sel, weights, pred)                               # noqa: E731
-    races_of = lambda pred: len({t["race"]["rid16"] for t in sel if pred(t)})   # noqa: E731
+    assert r["hit_mode"] == hit and r["n_subject"] == sum(n_valid(t, hit) for t in sel)
+    nb = NBase(truth, hit, include_shinba=q.shinba and not q.tier, min_n=min_n)
+    oe = lambda pred, axis: n_oe(sel, weights, pred, lambda t: nb.b(t, axis), hit)     # noqa: E731
+    races_of = lambda pred: len({t["race"]["rid16"] for t in sel if pred(t)})            # noqa: E731
     # 1. 脚質・枠
     for row in r["pos"]["rows"]:
-        same(row, oe(lambda t, k=row["label"]: t_pos3(t) == k))
+        same(row, oe(lambda t, k=row["label"]: t_pos3(t) == k, "pos3"))
     assert r["pos"]["cover"] == (races_of(lambda t: t_pos2(t) is not None), len(chosen))
     for row, k in zip(r["waku"]["rows"], "内中外"):
         assert row["label"].startswith(k)
-        same(row, oe(lambda t, k=k: t_waku(t) == k))
+        same(row, oe(lambda t, k=k: t_waku(t) == k, "waku"))
     assert r["waku"]["cover"] == (races_of(lambda t: t["n"] >= 12), len(chosen))
     for x, tier in zip(r["rule7"], ("", "下級", "上級")):
-        placed = [t for t in sel if t["p3"] and t_pos2(t) and (not tier or t["tier"] == tier)]
+        placed = [t for t in sel if n_valid(t, hit) and n_y(t, hit) and t_pos2(t) and (not tier or t["tier"] == tier)]
         total = sum(weights[t["race"]["date"]] for t in placed)
         front = sum(weights[t["race"]["date"]] for t in placed if t_pos2(t) == "前")
         assert x["n"] == len(placed) and x["total"] == pytest.approx(total) and x["front"] == pytest.approx(front)
@@ -756,40 +910,44 @@ def test_oe_matches_a_naive_calculation(big, qi, mode):
         cover = races_of(lambda t: t["ranks"][ind] is not None)
         assert row["cover"] == (cover, len(chosen)) and row["main"] == (ind != "安井_体力")
         if cover:
-            same(row, oe(lambda t: t_top(t, ind)))
+            same(row, oe(lambda t: t_top(t, ind), "top:" + ind))
     # 4. 騎手
     for row in r["jockey"]["quad"]:
-        same(row, oe(lambda t, k=row["label"]: t["quad"] == k))
+        same(row, oe(lambda t, k=row["label"]: t["quad"] == k, "quad"))
     assert [x["label"] for x in r["jockey"]["quad"]] == ["技術", "支配", "悠々自適", "脳筋"]
     assert sorted(x["label"] for x in r["jockey"]["vert"]) == sorted({t["vert"] for t in sel if t["vert"]})
     for row in r["jockey"]["vert"]:
-        same(row, oe(lambda t, k=row["label"]: t["vert"] == k))
+        same(row, oe(lambda t, k=row["label"]: t["vert"] == k, "vert"))
     assert r["jockey"]["cover"] == (races_of(lambda t: t["quad"] != ""), len(chosen))
-    # 5. 血統
+    # 5. 血統（対象（人気のある馬）の値で並ぶ。行が出るのは、その系統の馬がいるとき）
     for key in ("sire", "bms"):
         assert sorted(x["label"] for x in r[key]) == sorted({t[key] for t in sel})
         for row in r[key]:
-            same(row, oe(lambda t, k=row["label"]: t[key] == k))
-        assert [x["oe"] for x in r[key]] == sorted((x["oe"] for x in r[key]), reverse=True)
-    # 6. 掛け合わせ（2軸・3軸）
-    waku = {f"枠:{k}": (lambda t, k=k: t_waku(t) == k) for k in "内中外"}
-    pos = {f"脚質:{k}": (lambda t, k=k: t_pos2(t) == k) for k in "前後"}
-    stride = {f"{k}1〜3位": (lambda t, k=k: t_top(t, k)) for k in ("先行", "瞬発")}
-    yasui = {"安井_スピード1〜3位": lambda t: t_top(t, "安井_スピード")}
-    quad = {f"騎手:{k}": (lambda t, k=k: t["quad"] == k) for k in ("技術", "支配", "悠々自適", "脳筋")}
-    sire = {f"父:{k}": (lambda t, k=k: t["sire"] == k) for k in SIRES}
+            same(row, oe(lambda t, k=row["label"]: t[key] == k, key))
+        assert [x["oe"] if x["oe"] is not None else -1 for x in r[key]] == sorted(
+            (x["oe"] if x["oe"] is not None else -1 for x in r[key]), reverse=True)
+    # 6. 掛け合わせ（2軸・3軸）: 全期間の (文脈, 組) の率（足りなければ各軸の率からの独立近似）
+    waku = {f"枠:{k}": ((lambda t, k=k: t_waku(t) == k), "waku") for k in "内中外"}
+    pos = {f"脚質:{k}": ((lambda t, k=k: t_pos2(t) == k), "pos2") for k in "前後"}
+    stride = {f"{k}1〜3位": ((lambda t, k=k: t_top(t, k)), "top:" + k) for k in ("先行", "瞬発")}
+    yasui = {"安井_スピード1〜3位": ((lambda t: t_top(t, "安井_スピード")), "top:安井_スピード")}
+    quad = {f"騎手:{k}": ((lambda t, k=k: t["quad"] == k), "quad") for k in ("技術", "支配", "悠々自適", "脳筋")}
+    sire = {f"父:{k}": ((lambda t, k=k: t["sire"] == k), "sire") for k in SIRES}
 
-    def expect(*axes):
+    def expect(*axes, kind="s"):
         out = {}
         for combo in itertools.product(*(a.items() for a in axes)):
-            got = oe(lambda t: all(p(t) for _l, p in combo))
+            label = " × ".join(lbl for lbl, _p in combo)
+            parts = [pk for _l, pk in combo]
+            got = n_oe(sel, weights, lambda t: all(pred(t) for pred, _k in parts),
+                       lambda t: nb.cross_b(t, label, parts, kind), hit)
             if got[0] and got[2] > 0:
-                out[" × ".join(l for l, _p in combo)] = got
+                out[label] = got
         return out
     want2 = {}
     for axes in ((waku, pos), (waku, stride), (pos, stride), (waku, yasui), (pos, yasui), (waku, quad), (pos, quad), (pos, sire),
                  (waku, sire)):
-        want2.update(expect(*axes))
+        want2.update(expect(*axes, kind="ps" if axes == (waku, pos) else "s"))
     c2 = r["cross2"]
     rows2 = {x["label"]: x for x in c2["top"] + c2["bottom"]}
     assert len(rows2) == len(c2["top"]) + len(c2["bottom"]) == c2["n_ok"] and set(rows2) == set(want2)
@@ -803,6 +961,25 @@ def test_oe_matches_a_naive_calculation(big, qi, mode):
         same(rows3[label], got)
     for rows in (c2["top"], c3["top"]):
         assert [x["oe"] for x in rows] == sorted((x["oe"] for x in rows), reverse=True)
+    return an
+
+
+@pytest.mark.parametrize("hit", ["bias", "top3"])
+@pytest.mark.parametrize("mode", ["match", "all"])
+@pytest.mark.parametrize("qi", range(len(PARITY_QUERIES)))
+def test_oe_matches_a_naive_calculation(big, qi, mode, hit):
+    w, d, truth = big
+    check_parity(w, d, truth, PARITY_QUERIES[qi], mode, hit)
+
+
+@pytest.mark.parametrize("min_n", [1, 15, 40])
+def test_oe_matches_with_other_baseline_minimums(big, monkeypatch, min_n):
+    """普段の好走率のセルの最低頭数を変えても（狭いセル・中間・広いセルへの落ち方が変わる）、素朴な計算と同じ。"""
+    w, d, truth = big
+    monkeypatch.setattr(bias, "BASELINE_MIN_N", min_n)
+    for qi in (0, 1, 4):
+        for hit in ("bias", "top3"):
+            check_parity(w, d, truth, PARITY_QUERIES[qi], "all", hit, min_n=min_n)
 
 
 def test_table_rows_agree_with_the_source_data(big):
@@ -876,8 +1053,10 @@ def test_weights_mode_guard_and_cross_limits(big):
     sel = bias.select(d, res)
     base = bias.aggregate(sel, 0, 0)
     row = base["pos"]["rows"][0]
-    e_raw = sum(min(3, t["n"]) / t["n"] for t in truth
-                if t["race"]["rid16"] in set(sel["rid16"]) and t_pos3(t) == "前")
+    nb = NBase(truth, "bias")
+    e_raw = sum(nb.b(t, "pos3") for t in truth
+                if t["race"]["rid16"] in set(sel["rid16"]) and t_pos3(t) == "前" and n_valid(t, "bias"))
+    assert row["e_raw"] == pytest.approx(e_raw)
     for min_n, min_e, ok in ((row["n"], 0, True), (row["n"] + 1, 0, False), (0, e_raw, True), (0, e_raw + 0.001, False)):
         got = bias.aggregate(sel, min_n, min_e)["pos"]["rows"][0]
         assert got["ok"] is ok and (got["verdict"] == "母数不足") is (not ok) and got["n"] == row["n"]
@@ -901,8 +1080,10 @@ def test_weights_mode_guard_and_cross_limits(big):
 def test_front_limit_by_field_size_and_frames_need_twelve_runners(tmp_path):
     sizes = [5, 6, 8, 9, 10, 11, 12, 14, 15, 18]
     specs = [dict(heads=n, horses=[horse(u, u, c4=u, waku=min(8, (u - 1) * 8 // n + 1)) for u in range(1, n + 1)]) for n in sizes]
-    d = day_of(tmp_path, specs).load()
-    q = bias.Query(**Q, min_n=0, min_e=0)
+    w = day_of(tmp_path, specs)
+    d = w.load()
+    q = bias.Query(**Q, min_n=0, min_e=0, hit_mode="top3")
+    nb = NBase(truth_horses(w), "top3")
     for i, n in enumerate(sizes):
         r = bias.analyze(d, q, picked=[f"202603{i + 1:02d}"]).result
         front = {5: 0, 6: 2, 8: 2, 9: 3, 10: 4, 11: 4, 12: 4, 14: 4, 15: 5, 18: 5}[n]
@@ -919,7 +1100,8 @@ def test_front_limit_by_field_size_and_frames_need_twelve_runners(tmp_path):
             ws = [min(8, (u - 1) * 8 // n + 1) for u in range(1, n + 1)]
             assert waku == [sum(x <= 3 for x in ws), sum(4 <= x <= 6 for x in ws), sum(x >= 7 for x in ws)]
             assert sum(waku) == n and r["waku"]["cover"] == (1, 1)
-            assert sum(x["e"] for x in r["waku"]["rows"]) == pytest.approx(3.0)
+            mine = [t for t in truth_horses(w) if t["race"]["date"] == f"202603{i + 1:02d}"]
+            assert sum(x["e"] for x in r["waku"]["rows"]) == pytest.approx(sum(nb.b(t, "waku") for t in mine))
         assert r["rule7"][0]["ratio"] == ({6: 2 / 3, 8: 2 / 3}.get(n, 1.0) if front else None)
 
 
@@ -932,7 +1114,7 @@ def test_seventy_percent_rule_boundaries(tmp_path):
     specs = [field((1, 2, 3), cls="未勝利"), field((1, 2, 3)), field((F, B, 11)), field((B, U, U)), field((B, 11, 12)),
              field((1, 2, B))]
     d = day_of(tmp_path, specs).load()
-    q = bias.Query(**Q, min_n=0, min_e=0)
+    q = bias.Query(**Q, min_n=0, min_e=0, hit_mode="top3")
 
     def rule(picked, weights=None):
         r = bias.analyze(d, q, picked=[f"2026030{i}" for i in picked],
@@ -1299,7 +1481,7 @@ def test_page_search_reaggregate_and_markdown(client, site):
     for head in ("1. 脚質・枠", "2. StridePlus", "3. 安井式", "4. 騎手", "5. 血統", "6. 掛け合わせ", "Markdownをコピー", ".md ダウンロード"):
         assert head in text, head
     assert f"データあり {r['stride'][0]['cover'][0]} R / 全 {r['n_races']} R" in text
-    assert "類似度 = 100 × 該当R数/全R数" in text and "E = Σ(重み × min(3, 頭数) / 頭数)" in text
+    assert "類似度 = 100 × 該当R数/全R数" in text and "E = Σ(重み × 普段の好走率)" in text
     # Markdown: textarea の中身 = /bias.md の中身 = 集計の Markdown
     md = html.unescape(re.search(r'<textarea id="mdtext"[^>]*>(.*?)</textarea>', text, re.S).group(1))
     assert md == bias.to_markdown(an) and md.startswith("# 馬場バイアス調査: 東京 芝（良・稍重・重・不良）")
@@ -1411,3 +1593,294 @@ def test_page_reports_a_build_failure_and_markdown_while_preparing(client, site,
     gate.set()
     assert bias.STORE.snapshot(wait=True).state == "ready"
     assert page(client, "/bias.md?place=東京&sd=芝&going=良").startswith("# 馬場バイアス調査: 東京 芝（良）")
+
+
+# ---------------------------------------------------------------------------
+# 好走の定義（バイアス好走）と普段の好走率（2026-12-03〜）
+# ---------------------------------------------------------------------------
+def test_bias_hit_boundaries_by_popularity():
+    """1人気は2着内・2人気は3着内・3人気以下は 5着内かつ 着順≦人気（3人気は3着内・4人気は4着内・5人気以下は5着内）。"""
+    fin, pop, want = [], [], []
+    for p in range(1, 9):
+        for f in range(1, 8):
+            fin.append(f)
+            pop.append(p)
+            want.append(1.0 if (p == 1 and f <= 2) or (p == 2 and f <= 3) or (p >= 3 and f <= min(5, p)) else 0.0)
+    got = bias.bias_hits(fin, pop, [float("nan")] * len(fin), list(range(len(fin))))
+    assert got.tolist() == want
+    # 境目を並べて（1人気1〜3着・2人気1〜4着・3人気1〜4着・4人気1〜5着・5人気以上1〜6着）
+    table = {(1, 1): 1, (1, 2): 1, (1, 3): 0, (2, 1): 1, (2, 3): 1, (2, 4): 0, (3, 1): 1, (3, 3): 1, (3, 4): 0,
+             (4, 4): 1, (4, 5): 0, (5, 5): 1, (5, 6): 0, (12, 5): 1, (12, 6): 0}
+    keys = list(table)
+    got = bias.bias_hits([f for _p, f in keys], [p for p, _f in keys], [float("nan")] * len(keys), list(range(len(keys))))
+    assert dict(zip(keys, got.tolist())) == {k: float(v) for k, v in table.items()}
+    # 人気なし（NaN・0）は対象外（NaN）。人気があって着順なし（失格・中止）は対象で好走でない
+    nan = float("nan")
+    got = bias.bias_hits([1, 1, nan, nan], [nan, 0, 3, nan], [nan] * 4, [0, 1, 2, 3])
+    assert pd.isna(got[0]) and pd.isna(got[1]) and got[2] == 0.0 and pd.isna(got[3])
+
+
+def rear_race(rows):
+    """rows = [(着順, 4角, 人気)]。1レース。戻り値: bias_hits の結果（行の順）。"""
+    nan = float("nan")
+    fin = [f if f is not None else nan for f, _c, _p in rows]
+    c4 = [c if c is not None else nan for _f, c, _p in rows]
+    pop = [p for _f, _c, p in rows]
+    return bias.bias_hits(fin, pop, c4, [0] * len(rows)).tolist()
+
+
+def test_extreme_rear_single_late_charge_is_not_counted():
+    """4角10番手以下から3〜5着に来た3人気以下の馬は、同じレースで4角10番手以下から5着内が その1頭だけなら好走にしない。"""
+    # 後方（4角10番手以下）で5着内は 4着の1頭だけ → その馬（6人気・4着）は除外。前で4着（5人気）は残る
+    base = [(1, 1, 1), (2, 2, 2), (3, 3, 4), (4, 11, 6), (5, 4, 5), (6, 12, 3), (7, 5, 7)]
+    assert rear_race(base) == [1, 1, 1, 0, 1, 0, 0]
+    # 3人気・3着・4角12番手の単独 → 除外
+    assert rear_race([(1, 1, 1), (2, 2, 2), (3, 12, 3), (4, 3, 9)]) == [1, 1, 0, 1]
+    # 4角10番手以下で3〜5着が2頭 → 両方とも好走のまま
+    assert rear_race([(1, 1, 1), (2, 2, 2), (3, 10, 5), (4, 14, 6), (5, 3, 7)]) == [1, 1, 1, 1, 1]
+    # 4角10番手以下が1〜2着に1頭 ＋ 3〜5着に1頭 → 3〜5着の馬も残る（後方から5着内が2頭）
+    assert rear_race([(1, 10, 7), (2, 1, 1), (4, 11, 5), (3, 2, 2)]) == [1, 1, 1, 1]
+    # 4角10番手以下で1〜2着の馬・2番人気3着の馬は、1頭だけでも除外しない
+    assert rear_race([(2, 12, 6), (1, 1, 1), (3, 3, 4)]) == [1, 1, 1]
+    assert rear_race([(1, 1, 1), (3, 13, 2), (2, 2, 3)]) == [1, 1, 1]
+    # 4角が分からない馬は除外しない・4角9番手は後方でない・6着以下の後方の馬は数に入らない
+    assert rear_race([(1, 1, 1), (2, 2, 2), (4, None, 5), (5, 9, 6), (6, 15, 8), (3, 16, 9)]) == [1, 1, 1, 1, 0, 0]
+    # 人気の分からない後方の馬も「後方から5着内」の数には入る（その馬自身は対象外）
+    got = rear_race([(1, 1, 1), (3, 11, None), (4, 12, 5)])
+    assert got[0] == 1 and pd.isna(got[1]) and got[2] == 1
+
+
+def test_bias_hits_through_the_table_and_cache_version(tmp_path):
+    """基本CSVの 着順・人気 から fin・pop を作り、Prepared がレースごとに好走を決める。キャッシュの版は 2（版 1 は作り直す）。"""
+    hs = [horse(1, 1, c4=1, pop="１"), horse(2, 2, c4=2, pop=2), horse(3, 3, c4=11, pop=3), horse(4, 4, c4=3, pop=4),
+          horse(5, "止", c4=5, pop=5), horse(6, 6, c4=12, pop=""), horse(7, "3(降)", c4=4, pop="abc"), horse(8, "消", pop=8),
+          horse(9, 5, c4=13, pop=0)]
+    w = write_world(tmp_path, [race("20260301", heads=9, horses=hs)])
+    d = w.load()
+    assert d.df["uma"].tolist() == [1, 2, 3, 4, 5, 6, 7, 9]
+    fin = [None if v != v else int(v) for v in d.df["fin"]]
+    pop = [None if v != v else int(v) for v in d.df["pop"]]
+    assert fin == [1, 2, 3, 4, None, 6, 3, 5] and pop == [1, 2, 3, 4, 5, None, None, None]
+    assert d.valid["bias"].tolist() == [True] * 5 + [False] * 3 and d.y["top3"].tolist() == [1, 1, 1, 0, 0, 0, 1, 0]
+    # 3番人気・3着・4角11番手: 後方から5着内は その馬と 9番（5着・4角13番手）の2頭 → 除外しない
+    assert d.y["bias"].tolist()[:5] == [1, 1, 1, 1, 0] and d.info["pop"] == 5
+    meta = json.loads((tmp_path / "master_csv" / bias.CACHE_META).read_text(encoding="utf-8"))
+    assert bias.VERSION == 2 and meta["version"] == 2
+    assert w.load().origin == "cache"
+    meta["version"] = 1                                       # 前の版（fin・pop の無い表）のキャッシュは使わない
+    (tmp_path / "master_csv" / bias.CACHE_META).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    assert w.load().origin == "built"
+    # 人気の列が無い基本CSV: 注意を出し、バイアス好走の対象は0頭
+    head, rows = base_rows(w.races)
+    i = head.index("人気")
+    write_csv(tmp_path / "b" / "csv_files" / "全場_タイムM.csv", head[:i] + head[i + 1:], [r[:i] + r[i + 1:] for r in rows])
+    d2 = bias.load(csv_dir=tmp_path / "b" / "csv_files", marks_dir=tmp_path / "x", ext_dir=tmp_path / "x",
+                   matrix_path=tmp_path / "x.csv", master_dir=tmp_path / "b" / "master_csv")
+    assert any("人気 の列がありません" in n for n in d2.info["notes"]) and d2.info["pop"] == 0 and not d2.valid["bias"].any()
+
+
+def scripted_world(root, specs, ext=True):
+    """手で決めたレース。spec = dict(date, going, heads, placed（1〜3着の馬番の並び）, sen（先行の1〜3位）, shun（瞬発の1〜3位）)。
+    着順 = placed の順のあと残りの馬番順・4角 = 馬番・人気 = 馬番。指数の順位は 1〜3位の馬に 1・2・3、残りは 4位〜。"""
+    races, files = [], {"先行": [], "瞬発": []}
+    for i, sp in enumerate(specs):
+        n = sp.get("heads", 12)
+        order = list(sp["placed"]) + [u for u in range(1, n + 1) if u not in sp["placed"]]
+        hs = [horse(u, order.index(u) + 1, c4=u, waku=min(8, (u - 1) * 8 // n + 1), pop=u) for u in range(1, n + 1)]
+        r = race(sp["date"], R=1 + i % 12, kai=1, day=1, going=sp.get("going", "良"), heads=n, horses=hs)
+        races.append(r)
+        for ind, key in (("先行", "sen"), ("瞬発", "shun")):
+            top = list(sp.get(key, ()))
+            rest = [u for u in range(1, n + 1) if u not in top]
+            for rank, u in enumerate(top + rest, 1):
+                rid = f"{r['rid16']}{u:02d}"
+                files[ind].append([ext_indices.old_id_from_new(rid), str(100 - rank), str(rank)])
+    w = write_world(root, races)
+    if ext:
+        write_csv(w.root / "ext_indices" / "StridePlus" / "senko_x.csv", None, files["先行"])
+        write_csv(w.root / "ext_indices" / "StridePlus" / "shunpatsu_x.csv", None, files["瞬発"])
+    return w
+
+
+def day_list(k, start=0):
+    """2026-01-01 から1日ずつ k 日（同じ日に2レースを置かない。レース印は場所・回・日・R で引くので R も変える）。"""
+    import datetime
+    d0 = datetime.date(2026, 1, 1)
+    return [(d0 + datetime.timedelta(days=start + i)).strftime("%Y%m%d") for i in range(k)]
+
+
+def stride_row(result, name):
+    return next(x for x in result["stride"] if x["label"] == name)
+
+
+def test_strong_index_is_normal_against_its_own_usual_rate(tmp_path):
+    """もともと好走しやすい指数（全期間で1〜3位の半分が3着内）は、全期間と同じ傾向の開催日を集めても O/E は 1.00（平常）。
+    ランダムの基準（3/頭数 = 0.25）なら O/E 2.0 の「有利」に見えていた。"""
+    days = day_list(40)
+    specs = [dict(date=dt, placed=(1, 2, 6) if i % 2 == 0 else (1, 6, 7), sen=(1, 2, 3), shun=(1, 4, 5)) for i, dt in enumerate(days)]
+    d = scripted_world(tmp_path, specs).load()
+    q = bias.Query(**Q, hit_mode="top3")
+    an = bias.analyze(d, q, picked=days[:20])                         # 前半20日（全期間と同じ 2頭・1頭 の交互）
+    sen = stride_row(an.result, "先行")
+    assert sen["n"] == 60 and sen["o"] == 30 and sen["base_rate"] == pytest.approx(0.5) and sen["actual_rate"] == pytest.approx(0.5)
+    assert sen["oe"] == pytest.approx(1.0) and sen["verdict"] == "平常"
+    assert sen["o"] / (60 * 3 / 12) == pytest.approx(2.0)          # ランダムの基準なら 2.0
+    shun = stride_row(an.result, "瞬発")
+    assert shun["oe"] == pytest.approx(1.0) and shun["base_rate"] == pytest.approx(1 / 3) and shun["verdict"] == "平常"
+
+
+def test_only_the_index_that_fits_the_going_turns_favorable_or_unfavorable(tmp_path):
+    """先行の1〜3位は 重 の日に3頭とも3着内・良 の日は 2頭/1頭 の交互（全期間 0.625）。瞬発の1〜3位は毎回1頭（1/3）。
+    → 重 の日だけを集めると 先行は 有利（1.6）・良 の日だけなら 不利（0.8）。瞬発は どちらも 平常（1.0）。"""
+    days = day_list(40)
+    specs = []
+    for i, dt in enumerate(days):
+        if i < 10:
+            specs.append(dict(date=dt, going="重", placed=(1, 2, 3), sen=(1, 2, 3), shun=(1, 4, 5)))
+        else:
+            specs.append(dict(date=dt, going="良", placed=(1, 2, 6) if i % 2 == 0 else (1, 6, 7), sen=(1, 2, 3), shun=(1, 4, 5)))
+    d = scripted_world(tmp_path, specs).load()
+    heavy = bias.analyze(d, bias.Query(place="東京", surface="芝", goings=("重",), hit_mode="top3")).result
+    good = bias.analyze(d, bias.Query(place="東京", surface="芝", goings=("良",), hit_mode="top3")).result
+    base = 75 / 120                                                     # 全期間の 先行1〜3位の3着内率（120頭 ≥ 100: 芝・11〜14頭のセル）
+    s_h, s_g = stride_row(heavy, "先行"), stride_row(good, "先行")
+    assert s_h["base_rate"] == pytest.approx(base) and s_h["actual_rate"] == pytest.approx(1.0)
+    assert s_h["oe"] == pytest.approx(1.0 / base) and s_h["verdict"] == "有利"
+    assert s_g["oe"] == pytest.approx(0.5 / base) and s_g["verdict"] == "不利"
+    for r in (heavy, good):
+        sh = stride_row(r, "瞬発")
+        assert sh["oe"] == pytest.approx(1.0) and sh["verdict"] == "平常"
+    # Markdown・画面の列: 普段の率 → 今回率
+    md = bias.to_markdown(bias.analyze(d, bias.Query(place="東京", surface="芝", goings=("重",), hit_mode="top3")))
+    assert "| 対象頭数 | 3着内 | 期待値 | 普段の率 | 今回率 | O/E | 判定 |" in md and "| 62.5% | 100.0% | 1.60 | 有利 |" in md
+    assert "- 好走の定義: 3着以内（従来）" in md
+
+
+def test_baseline_falls_back_to_wider_cells_below_the_minimum(tmp_path, monkeypatch):
+    """普段の好走率のセルが BASELINE_MIN_N 頭に満たなければ広いセルへ: (芝ダ, 頭数帯)×1〜3位 → 芝ダ×1〜3位 → 芝ダの全馬。"""
+    days = day_list(40)
+    specs = [dict(date=dt, heads=12, placed=(1, 2, 3), sen=(1, 2, 3)) for dt in days[:20]]          # 11〜14頭: 1〜3位は全部3着内
+    specs += [dict(date=dt, heads=16, placed=(1, 9, 10), sen=(1, 2, 3)) for dt in days[20:]]         # 15頭〜: 1〜3位は1頭だけ
+    d = scripted_world(tmp_path, specs).load()
+    q = bias.Query(**Q, hit_mode="top3", min_n=0, min_e=0)
+    # 既定（100頭）: 頭数帯のセルは60頭ずつで足りない → 芝×1〜3位（120頭）= 80/120
+    r = bias.analyze(d, q, picked=days[:20]).result
+    assert stride_row(r, "先行")["base_rate"] == pytest.approx(80 / 120)
+    # 50頭なら 頭数帯のセル（11〜14頭 = 1.0）
+    monkeypatch.setattr(bias, "BASELINE_MIN_N", 50)
+    r = bias.analyze(d, q, picked=days[:20]).result
+    assert stride_row(r, "先行")["base_rate"] == pytest.approx(1.0) and stride_row(r, "先行")["oe"] == pytest.approx(1.0)
+    # 200頭なら 芝の全馬（3着内 120 / 560頭）
+    monkeypatch.setattr(bias, "BASELINE_MIN_N", 200)
+    r = bias.analyze(d, q, picked=days[:20]).result
+    assert stride_row(r, "先行")["base_rate"] == pytest.approx(120 / 560)
+    # 掛け合わせ: 全期間でも頭数の足りない組は、各軸の率からの独立近似 min(1, p_all × Π(p_k / p_all))
+    monkeypatch.setattr(bias, "BASELINE_MIN_N", 100)
+    sel = bias.select(d, bias.search(d, q))
+    base = d.baselines("top3", False)
+    row = bias.aggregate(sel, 0, 0, top_n=100, base=base)
+    x = next(c for c in row["cross2"]["top"] + row["cross2"]["bottom"] if c["label"] == "脚質:前 × 先行1〜3位")
+    m = (sel["c4"].to_numpy() <= sel["n"].map(lambda n: 4 if n <= 14 else 5).to_numpy()) & (sel["r_先行"].to_numpy() <= 3)
+    pa, b2, bt = sel["p_all"].to_numpy()[m], sel["b_pos2"].to_numpy()[m], sel["b_top:先行"].to_numpy()[m]
+    kind, rate, cnt = base.cross["脚質:前 × 先行1〜3位"]
+    assert kind == "s" and cnt[0] == 120                               # 120頭 ≥ 100 → その組の率
+    assert x["e"] == pytest.approx(len(pa) * rate[0])
+    # 121頭なら その組（120頭）は足りない → 近似。脚質:前 は 芝×前（180頭: 80/180）、先行1〜3位 は 芝の全馬（120/560）、
+    # p_all は (芝, 頭数帯) の全馬（12頭: 60/240・16頭: 60/320）
+    monkeypatch.setattr(bias, "BASELINE_MIN_N", 121)
+    base = d.baselines("top3", False)
+    sel = bias.select(d, bias.search(d, q))
+    row = bias.aggregate(sel, 0, 0, top_n=100, base=base)
+    x = next(c for c in row["cross2"]["top"] + row["cross2"]["bottom"] if c["label"] == "脚質:前 × 先行1〜3位")
+    pa, b2, bt = sel["p_all"].to_numpy()[m], sel["b_pos2"].to_numpy()[m], sel["b_top:先行"].to_numpy()[m]
+    assert set(np.round(pa, 6)) == {0.25, 0.1875} and set(np.round(b2, 6)) == {round(80 / 180, 6)}
+    assert set(np.round(bt, 6)) == {round(120 / 560, 6)}
+    want = 60 * min(1.0, (80 / 180) * (120 / 560) / 0.25) + 60 * min(1.0, (80 / 180) * (120 / 560) / 0.1875)
+    assert x["e"] == pytest.approx(want) == pytest.approx(float(np.minimum(1.0, pa * (b2 / pa) * (bt / pa)).sum()))
+    assert x["n"] == 120 and x["o"] == 80 and x["base_rate"] == pytest.approx(want / 120)
+    # 普段の率が1を超える近似は 1 で頭打ち（BASELINE_MIN_N を大きくして、どの軸も芝の全馬の率に落とすと Π が p_all を上回らない）
+    monkeypatch.setattr(bias, "BASELINE_MIN_N", 10_000)
+    sel = bias.select(d, bias.search(d, q))
+    row = bias.aggregate(sel, 0, 0, top_n=100, base=d.baselines("top3", False))
+    x = next(c for c in row["cross2"]["top"] + row["cross2"]["bottom"] if c["label"] == "脚質:前 × 先行1〜3位")
+    assert x["e"] == pytest.approx(60 * min(1.0, (120 / 560) ** 2 / 0.25) + 60 * min(1.0, (120 / 560) ** 2 / 0.1875))
+
+
+def test_seventy_percent_rule_follows_the_hit_definition(tmp_path):
+    """7割ルール: バイアス好走では「好走した馬」の前の割合、3着以内では「3着内の馬」の前の割合。"""
+    # 12頭: 1着 5人気・4角11番手（後方）・2着 1人気・4角1・3着 8人気・4角2・4着 3人気・4角3（3人気4着は好走でない）・
+    #       5着 9人気・4角4（前）
+    rows = [(1, 11, 5), (2, 1, 1), (3, 2, 8), (4, 3, 3), (5, 4, 9)] + [(f, f, f + 4) for f in range(6, 13)]
+    hs = [horse(u, f, c4=c, pop=p, waku=min(8, (u - 1) * 8 // 12 + 1)) for u, (f, c, p) in enumerate(rows, 1)]
+    d = write_world(tmp_path, [race("20260301", heads=12, horses=hs)]).load()
+    top3 = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0, hit_mode="top3")).result["rule7"][0]
+    hit = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0)).result["rule7"][0]
+    assert (top3["n"], top3["n_front"], top3["ratio"]) == (3, 2, pytest.approx(2 / 3))     # 3着内: 後方1・前2
+    assert (hit["n"], hit["n_front"], hit["ratio"]) == (4, 3, pytest.approx(3 / 4))        # 好走: 1・2・3・5着
+    md = bias.to_markdown(bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0)))
+    assert "## 脚質・枠（好走の定義: バイアス好走）" in md and "7割ルール（好走数の馬のうち4角「前」の割合" in md
+    assert "（前 75%・好走数 4頭）" in md and "| 対象頭数 | 好走数 | 期待値 | 普段の率 | 今回率 | O/E | 判定 |" in md
+
+
+def test_local_racing_rows_in_weather_files_are_skipped_without_warnings(tmp_path):
+    """気象3種のファイルの地方競馬の行（場所コード 01〜10 以外・開催回2桁などで RX の形が違う）は、読めない行に数えない。"""
+    text = ('"2026年1回東京1日目01R",RX05261101,"0810.0"\n'
+            '"門別",RX30261101,"0812.0"\n"大井（開催回2桁）",RX4426111201,"0813.0"\n"川崎",rx45261101,"0814.0"\n'
+            '"JRA の壊れた行",RX05XX,"0811.0"\n"JRA の桁違い",RX0526110,"0811.0"\n"中京",RX07261102,"0815.5"\n')
+    rows, bad = bias.parse_weather_text("temp", text)
+    assert [(rx, v) for rx, v, _d in rows] == [("RX05261101", 10.0), ("RX07261102", 15.5)] and bad == 2
+    # 地方の行だけのファイルは警告なし。JRA の壊れた行があれば、その数だけ
+    marks = tmp_path / "race_marks"
+    marks.mkdir()
+    (marks / "temperature_local.csv").write_text('"門別",RX30261101,"0812.0"\n"大井",RX4426111201,"0813.0"\n', encoding="utf-8")
+    (marks / "precipitation.csv").write_text(text.replace('"08', '"00'), encoding="utf-8")
+    logs = []
+    table = bias.load_weather(marks, logs.append)
+    assert not any("temperature_local.csv" in m for m in logs)
+    assert [m for m in logs if "precipitation.csv" in m] == ["[WARN] 気象の印（24H降水量）: precipitation.csv の読めない行 2 件を飛ばしました"]
+    assert set(table) == {"RX05261101", "RX07261102"} and table["RX05261101"]["precip"] == 10.0
+
+
+def test_page_switches_the_hit_definition_and_shows_usual_rates_and_the_guide(client, site):
+    w = big_world(site)
+    write_ext(w)
+    ready(client)
+    data = bias.STORE.snapshot().data
+    # 既定 = バイアス好走（選択肢は2つ・既定が選ばれている）。列は 好走数・普段の率・今回率
+    text = page(client, SEARCH)
+    assert '<select name="hit" style="width:auto">' in text
+    assert '<option value="bias" selected>バイアス好走（既定：5着内&amp;着順≦人気・1人気2着/2人気3着・後方単独3-5着除外）</option>' in text
+    assert '<option value="top3" >3着以内（従来）</option>' in text
+    assert '<th class="num">好走数</th>' in text and '<th class="num">普段の率</th>' in text and '<th class="num">今回率</th>' in text
+    assert "1. 脚質・枠（好走の定義: バイアス好走）" in text and "7割ルール（バイアス好走）" in text
+    assert "最低母数: 期待好走数" in text and "最低母数: 期待3着内数" not in text
+    assert "バイアス好走の対象（人気の分かる馬）:" in text
+    # 数値の見方のガイド（開閉できる）
+    for word in ('<details class="bias-guide"><summary>数値の見方・使い方の目安</summary>', "O/E（好走数 ÷ 期待値）",
+                 "1.15 以上 = 有利", "0.85 以下 = 不利", "ランダムの基準（3/頭数）ではない", "着狙いの紛れ",
+                 "最低母数（対象頭数／期待好走数）", "15〜30R 以上", "上位 N 件・下位 N 件だけを抜き出す表示の上限"):
+        assert word in text, word
+    an = bias.analyze(data, bias.Query(place="東京", surface="芝", goings=bias.GOINGS))
+    x = an.result["pos"]["rows"][0]
+    assert f'<td class="num muted">{bias.pct(x["base_rate"])}</td><td class="num">{bias.pct(x["actual_rate"])}</td>' in text
+    md = html.unescape(re.search(r'<textarea id="mdtext"[^>]*>(.*?)</textarea>', text, re.S).group(1))
+    assert md == bias.to_markdown(an) and "- 好走の定義: バイアス好走（既定：5着内&着順≦人気・1人気2着/2人気3着・後方単独3-5着除外）" in md
+    # 3着以内に切り替える: 列名・7割ルール・Markdown・再集計のフォーム・.md のリンクに引き継ぐ
+    text = page(client, SEARCH + "&hit=top3")
+    assert '<option value="top3" selected>' in text and '<th class="num">3着内</th>' in text and '<th class="num">好走数</th>' not in text
+    assert "7割ルール（3着以内）" in text and '<input type="hidden" name="hit" value="top3">' in text
+    an3 = bias.analyze(data, bias.Query(place="東京", surface="芝", goings=bias.GOINGS, hit_mode="top3"))
+    md3 = html.unescape(re.search(r'<textarea id="mdtext"[^>]*>(.*?)</textarea>', text, re.S).group(1))
+    assert md3 == bias.to_markdown(an3) and md3 != md and "| 対象頭数 | 3着内 |" in md3
+    href = html.unescape(re.search(r'<a href="(/bias\.md\?[^"]+)">\.md ダウンロード</a>', text).group(1))
+    assert "hit=top3" in href and client.get(href).get_data(as_text=True) == md3
+    assert client.get(SEARCH.replace("/bias?", "/bias.md?") + "&hit=top3").get_data(as_text=True) == md3
+    # 再集計（採用日・重み）でも定義は残る
+    days = sorted(x.date for x in an3.res.days)
+    text = page(client, SEARCH + f"&hit=top3&picked=1&d={days[0]}&w_{days[0]}=0.5")
+    an4 = bias.analyze(data, bias.Query(place="東京", surface="芝", goings=bias.GOINGS, hit_mode="top3"), picked=[days[0]],
+                       weights={days[0]: 0.5})
+    assert html.unescape(re.search(r'<textarea id="mdtext"[^>]*>(.*?)</textarea>', text, re.S).group(1)) == bias.to_markdown(an4)
+    # 知らない値はバイアス好走として扱い、警告
+    text = page(client, SEARCH + "&hit=なにか")
+    assert '<option value="bias" selected>' in text and "好走の定義は「バイアス好走」か「3着以内」です" in text

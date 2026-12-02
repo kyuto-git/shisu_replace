@@ -25,11 +25,11 @@ LIMITS = {"day": ("開催日目", 1, 20), "day_tol": ("開催日目の幅", 0, 1
           "cushion_tol": ("クッション値の幅", 0, 10), "moist": ("含水率", 0, 100), "moist_tol": ("含水率の幅", 0, 50),
           "temp_lo": ("気温の最低", -40, 60), "temp_hi": ("気温の最高", -40, 60), "wind_lo": ("風速の最低", 0, 60),
           "wind_hi": ("風速の最高", 0, 60), "min_n": ("最低母数（対象頭数）", 0, 100000),
-          "min_e": ("最低母数（期待3着内数）", 0, 10000), "top_n": ("掛け合わせの表示件数", 1, 50)}
+          "min_e": ("最低母数（期待好走数）", 0, 10000), "top_n": ("掛け合わせの表示件数", 1, 50)}
 
 
 ARG_NAMES = frozenset({"place", "sd", "going", "fence", "precip", "wind_dir", "band", "tier", "shinba", "sort", "mode", "picked",
-                       "d"} | set(LIMITS))
+                       "d", "hit"} | set(LIMITS))
 
 
 def kept_pairs(args) -> list[tuple[str, str]]:
@@ -86,6 +86,9 @@ def parse_query(args) -> tuple[bias.Query, list[str]]:
             precip.add(int(t))
     dirs = {_text(v) for v in args.getlist("wind_dir")[:20]}
     band, tier = _text(args.get("band")), _text(args.get("tier"))
+    hit = _text(args.get("hit"))
+    if hit and hit not in bias.HIT_MODES:
+        w.append("好走の定義は「バイアス好走」か「3着以内」です（バイアス好走として扱いました）")
     num = {k: read_number(args, k, w, integer=k in ("day", "day_tol", "top_n")) for k in LIMITS}
     q = bias.Query(
         place=place, surface=surface, goings=tuple(g for g in bias.GOINGS if g in goings),
@@ -96,7 +99,8 @@ def parse_query(args) -> tuple[bias.Query, list[str]]:
         wind_lo=num["wind_lo"], wind_hi=num["wind_hi"], wind_dirs=tuple(d for d in bias.WIND_DIRS if d in dirs),
         band=band if band in bias.BANDS else "", tier=tier if tier in bias.TIERS else "",
         shinba="1" in args.getlist("shinba")[:5], min_n=bias.MIN_N if num["min_n"] is None else num["min_n"],
-        min_e=bias.MIN_E if num["min_e"] is None else num["min_e"], top_n=bias.TOP_N if num["top_n"] is None else num["top_n"])
+        min_e=bias.MIN_E if num["min_e"] is None else num["min_e"], top_n=bias.TOP_N if num["top_n"] is None else num["top_n"],
+        hit_mode=hit if hit in bias.HIT_MODES else "bias")
     return q, w
 
 
@@ -124,7 +128,7 @@ def parse_state(args) -> tuple[set[str] | None, dict[str, float], str, str]:
 def query_pairs(q: bias.Query, sort: str = "sim") -> list[tuple[str, str]]:
     """検索条件を引数の (名前, 値) に戻す（再集計のフォームの hidden・Markdown のリンク用）。"""
     g = bias.fmt_g
-    out = [("place", q.place), ("sd", q.surface)]
+    out = [("hit", q.mode_hit), ("place", q.place), ("sd", q.surface)]
     out += [("going", v) for v in q.goings] + [("fence", v) for v in q.fences]
     for name, v in (("day", q.day), ("day_tol", q.day_tol), ("cushion", q.cushion), ("cushion_tol", q.cushion_tol),
                     ("moist", q.moist), ("moist_tol", q.moist_tol), ("temp_lo", q.temp_lo), ("temp_hi", q.temp_hi),
@@ -166,6 +170,7 @@ STYLE = """
 tr.relaxed td{color:#6b7280;background:#f3f4f6}
 .bias-in{width:5.5em} .bias-sec{margin-top:10px}
 .bias-two{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px}
+.bias-guide{margin-top:10px} .bias-guide summary{cursor:pointer;font-weight:700} .bias-guide li{margin:3px 0}
 </style>
 """
 
@@ -184,10 +189,10 @@ EMPTY_BODY = STYLE + """
 """
 
 BODY = STYLE + """
-{% macro oe_head(first) %}<thead><tr><th>{{ first }}</th><th class="num">対象頭数</th><th class="num">3着内</th><th class="num">期待値</th><th class="num">O/E</th><th>判定</th></tr></thead>{% endmacro %}
-{% macro oe_cells(r) %}<td class="num">{{ r.n }}</td><td class="num">{{ fmt(r.o) }}</td><td class="num">{{ fmt(r.e, 2) }}</td><td class="num">{{ fmt(r.oe, 2) }}</td><td class="{{ vclass(r.verdict) }}">{{ r.verdict }}</td>{% endmacro %}
+{% macro oe_head(first, extra='') %}<thead><tr><th>{{ first }}</th><th class="num">対象頭数</th><th class="num">{{ hit_word }}</th><th class="num">期待値</th><th class="num">普段の率</th><th class="num">今回率</th><th class="num">O/E</th><th>判定</th>{% if extra %}<th>{{ extra }}</th>{% endif %}</tr></thead>{% endmacro %}
+{% macro oe_cells(r) %}<td class="num">{{ r.n }}</td><td class="num">{{ fmt(r.o) }}</td><td class="num">{{ fmt(r.e, 2) }}</td><td class="num muted">{{ pct(r.base_rate) }}</td><td class="num">{{ pct(r.actual_rate) }}</td><td class="num">{{ fmt(r.oe, 2) }}</td><td class="{{ vclass(r.verdict) }}">{{ r.verdict }}</td>{% endmacro %}
 <div class="card"><h1>データ</h1>
-<div class="muted">基本CSV {{ info.bases|join('・') }}：{{ info.rows }} 頭・{{ info.races }} レース（{{ info.dates[0] }}〜{{ info.dates[1] }}。取消・除外・障害を除く）
+<div class="muted">基本CSV {{ info.bases|join('・') }}：{{ info.rows }} 頭・{{ info.races }} レース（{{ info.dates[0] }}〜{{ info.dates[1] }}。取消・除外・障害を除く。人気の分かる馬 {{ info.pop if info.pop is defined else 0 }} 頭）
 ／クッション値 {{ info.marks.cushion }}R・含水率 {{ info.marks.moist }}R・風速 {{ info.weather.wind }}R・気温 {{ info.weather.temp }}R・降水量 {{ info.weather.precip }}R</div>
 <div class="muted">外部指数（順位のあるレース数）: {% for i in indicators %}{{ i }} {% if i in info.indicators %}{{ info.indicators[i] }}R{% else %}<span class="v-none">データなし</span>{% endif %}{{ '／' if not loop.last else '' }}{% endfor %}</div>
 <div class="muted">騎手マトリクス: {% if info.matrix.placed %}{{ info.matrix.path }}（照合できた馬 {{ info.matrix.matched }} 頭）{% else %}<span class="warn">{{ info.matrix.note or '騎手マトリクス未配置' }}</span>{% endif %}
@@ -200,6 +205,9 @@ BODY = STYLE + """
 
 <div class="card"><h1>検索条件（今日の馬場に似た過去の開催日を探す）</h1>
 <form method="get" action="{{ url_for('bias.index') }}">
+<div class="bias-sec" style="margin-top:0"><label>好走の定義</label><br><select name="hit" style="width:auto">
+{% for h in hit_modes %}<option value="{{ h }}" {{ 'selected' if h == q.mode_hit else '' }}>{{ hit_descriptions[h] }}</option>{% endfor %}</select>
+{% if q.mode_hit == 'bias' and not info.pop %}<span class="warn">基本CSVに人気の分かる馬がいないので、バイアス好走では集計できません（「3着以内」を選んでください）</span>{% endif %}</div>
 <div class="grid">
   <div><label>場所（必須）</label><select name="place"><option value="">（選ぶ）</option>{% for p in places %}<option value="{{ p }}" {{ 'selected' if p == q.place else '' }}>{{ p }}</option>{% endfor %}</select></div>
   <div><label>芝・ダ（必須）</label><select name="sd"><option value="">（選ぶ）</option>{% for s in surfaces %}<option value="{{ s }}" {{ 'selected' if s == q.surface else '' }}>{{ s }}</option>{% endfor %}</select></div>
@@ -225,7 +233,7 @@ BODY = STYLE + """
   {% for d in wind_dirs %}<label class="cb"><input type="checkbox" name="wind_dir" value="{{ d }}" {{ 'checked' if d in q.wind_dirs else '' }}>{{ d }}</label>{% endfor %}</div></div>
 <div class="grid bias-sec">
   <div><label>最低母数: 対象頭数</label><br><input class="bias-in" name="min_n" value="{{ g(q.min_n) }}" inputmode="numeric"></div>
-  <div><label>最低母数: 期待3着内数</label><br><input class="bias-in" name="min_e" value="{{ g(q.min_e) }}" inputmode="decimal"></div>
+  <div><label>最低母数: 期待好走数</label><br><input class="bias-in" name="min_e" value="{{ g(q.min_e) }}" inputmode="decimal"></div>
   <div><label>掛け合わせ（2軸）の上位・下位の件数</label><br><input class="bias-in" name="top_n" value="{{ g(q.top_n) }}" inputmode="numeric"></div>
 </div>
 <input type="hidden" name="sort" value="{{ sort }}">
@@ -233,7 +241,21 @@ BODY = STYLE + """
 {% if submitted and not q.ready %}<div class="warn" style="margin-top:6px">場所・芝ダ・馬場状態（1つ以上）を選んでください</div>{% endif %}
 <div style="margin-top:12px"><button type="submit">検索</button>
 <span class="muted">一致はレース単位。指定した条件の値がそのレースに無ければ不一致。距離帯・クラス層・新馬は集計の範囲、それ以外が「似ているか」の条件です</span></div>
-</form></div>
+</form>
+<details class="bias-guide"><summary>数値の見方・使い方の目安</summary>
+<ul>
+<li><b>O/E（好走数 ÷ 期待値）</b>: <code>1.00</code> がその条件の普段どおり。<b>{{ oe_high }} 以上 = 有利</b>（普段以上に好走。高いほど強い）、<b>{{ oe_low }} 以下 = 不利</b>（普段より不振。低いほど消し寄り）。</li>
+<li><b>期待値・普段の率</b>: 過去全期間（同じ芝ダ・頭数帯。枠・4角は同じ場所）で、その条件の馬が普段どれくらい好走するかの実績から出します（各馬の普段の好走率の合計 = 期待値）。
+ランダムの基準（3/頭数）ではないので、もともと好走しやすい強い指数どうしでも、馬場との相性の差だけが出ます。「普段 38.4% → 今回 49.5%」なら、普段より好走している条件です。
+頭数帯は 〜10頭・11〜14頭・15頭〜。全期間でも {{ base_min }} 頭に満たない条件は、広い条件（芝ダだけ など）の実績で代わりにします。掛け合わせで {{ base_min }} 頭に満たない組は、各軸の普段の率を掛け合わせた近似です。</li>
+<li><b>好走の定義「バイアス好走」（既定）</b>: 1番人気は2着内、2番人気は3着内、3〜4番人気は人気以内の着順、5番人気以下は5着内。
+ただし3番人気以下で4角{{ rear_c4 }}番手以下から3〜5着に入った馬は、同じレースで4角{{ rear_c4 }}番手以下から5着内に入った馬がその1頭だけのとき「着狙いの紛れ」として好走に数えません（2頭以上なら数えます）。
+人気の分からない馬は対象外です。「3着以内」は人気を問わず3着以内（従来の定義）。7割ルールも選んだ定義の好走馬で数えます。</li>
+<li><b>最低母数（対象頭数／期待好走数）</b>: サンプルが少ないことによる偶然のブレを防ぐ足切り。高くするほど信頼度が上がり、表示される組は減ります。
+該当レースが少ない（数R程度）と掛け合わせや血統は足切りで少なくなるので、距離帯を「全体」にするか条件を緩めて 15〜30R 以上集めるのが目安です。</li>
+<li><b>掛け合わせ（2軸）の上位・下位の件数</b>: 最低母数を満たした組が多いとき、O/E の上位 N 件・下位 N 件だけを抜き出す表示の上限です（集計そのものには影響しません）。</li>
+</ul></details>
+</div>
 
 {% if an %}
 {% for n in an.res.notes %}<div class="card warn">{{ n }}</div>{% endfor %}
@@ -266,7 +288,8 @@ BODY = STYLE + """
 {% if an.result %}{% set r = an.result %}
 <div class="card"><h1>集計結果（{{ r.n_days }} 日・{{ r.n_races }} R・{{ r.n_horses }} 頭／{{ '採用日の全レース' if an.mode == 'all' else '条件一致レースのみ' }}）</h1>
 <div><button type="button" id="mdcopy">Markdownをコピー</button> <a href="{{ md_url }}">.md ダウンロード</a>
-<span class="muted">E = Σ(重み × min(3, 頭数) / 頭数)、O = Σ(重み × 3着以内)、O/E = O ÷ E。{{ oe_high }} 以上 = 有利・{{ oe_low }} 以下 = 不利。対象頭数 {{ g(q.min_n) }} 未満・期待3着内数（重みなし）{{ g(q.min_e) }} 未満は 母数不足</span></div>
+<span class="muted">好走の定義: {{ hit_descriptions[r.hit_mode] }}。O = Σ(重み × 好走)、E = Σ(重み × 普段の好走率)、O/E = O ÷ E（1.00 = 普段どおり）。{{ oe_high }} 以上 = 有利・{{ oe_low }} 以下 = 不利。対象頭数 {{ g(q.min_n) }} 未満・期待好走数（重みなし）{{ g(q.min_e) }} 未満は 母数不足</span></div>
+{% if r.hit_mode == 'bias' %}<div class="muted">バイアス好走の対象（人気の分かる馬）: {{ r.n_subject }} 頭{% if r.n_subject == 0 %} <span class="warn">— 人気の分かる馬がいないので集計できません。好走の定義を「3着以内」にしてください</span>{% endif %}</div>{% endif %}
 <textarea id="mdtext" class="ids" readonly style="margin-top:8px">{{ md }}</textarea>
 <script>
 document.getElementById('mdcopy').addEventListener('click', function () {
@@ -277,10 +300,10 @@ document.getElementById('mdcopy').addEventListener('click', function () {
 });
 </script></div>
 
-<div class="card"><h1>1. 脚質・枠</h1>
+<div class="card"><h1>1. 脚質・枠（好走の定義: {{ hit_labels[r.hit_mode] }}）</h1>
 <div class="muted">4角の位置「前」= 15〜18頭は5番手まで・10〜14頭は4番手まで・9頭は3番手まで・6〜8頭は2番手まで（それ以外の頭数・4角不明は対象外）。
-7割ルール = 3着内の馬（4角の分かる馬・重みつき）のうち「前」の割合が 70% 以上なら前有利・30% 以下なら差し有利・その間はフラット</div>
-<table style="margin-top:6px"><thead><tr><th>7割ルール</th><th>判定</th><th class="num">前の割合</th><th class="num">3着内（4角あり）</th><th class="num">うち前</th></tr></thead><tbody>
+7割ルール = {{ hit_word }}の馬（4角の分かる馬・重みつき）のうち「前」の割合が 70% 以上なら前有利・30% 以下なら差し有利・その間はフラット</div>
+<table style="margin-top:6px"><thead><tr><th>7割ルール（{{ hit_labels[r.hit_mode] }}）</th><th>判定</th><th class="num">前の割合</th><th class="num">{{ hit_word }}（4角あり）</th><th class="num">うち前</th></tr></thead><tbody>
 {% for x in r.rule7 %}<tr><td>{{ x.label }}</td><td class="{{ vclass(x.verdict) }}">{{ x.verdict }}</td><td class="num">{% if x.ratio is not none %}{{ fmt(x.ratio * 100) }}%{% endif %}</td><td class="num">{{ x.n }}</td><td class="num">{{ x.n_front }}</td></tr>{% endfor %}</tbody></table>
 <div class="bias-two">
 <div><h2>4角位置帯（データあり {{ r.pos.cover[0] }} R / 全 {{ r.pos.cover[1] }} R）</h2>
@@ -292,9 +315,9 @@ document.getElementById('mdcopy').addEventListener('click', function () {
 
 {% for title, key in (('2. StridePlus（各指数の順位1〜3位の馬）', 'stride'), ('3. 安井式（各指数の順位1〜3位の馬）', 'yasui')) %}
 <div class="card"><h1>{{ title }}</h1>
-<table><thead><tr><th>指数</th><th class="num">対象頭数</th><th class="num">3着内</th><th class="num">期待値</th><th class="num">O/E</th><th>判定</th><th>データ</th></tr></thead><tbody>
+<table>{{ oe_head('指数', 'データ') }}<tbody>
 {% for x in r[key] %}<tr><td>{{ x.label }}{% if not x.main %}<span class="tag">参考</span>{% endif %}</td>
-{% if x.nodata %}<td colspan="5" class="v-none">データなし</td>{% else %}{{ oe_cells(x) }}{% endif %}
+{% if x.nodata %}<td colspan="7" class="v-none">データなし</td>{% else %}{{ oe_cells(x) }}{% endif %}
 <td class="muted">データあり {{ x.cover[0] }} R / 全 {{ x.cover[1] }} R</td></tr>{% endfor %}</tbody></table></div>
 {% endfor %}
 
@@ -303,13 +326,13 @@ document.getElementById('mdcopy').addEventListener('click', function () {
 {% if r.jockey.cover[0] %}<div class="muted">データあり {{ r.jockey.cover[0] }} R / 全 {{ r.jockey.cover[1] }} R</div>
 <div class="bias-two">
 <div><table>{{ oe_head('象限') }}<tbody>{% for x in r.jockey.quad %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% endfor %}</tbody></table></div>
-<div><table>{{ oe_head('縦軸3値') }}<tbody>{% for x in r.jockey.vert %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% else %}<tr><td colspan="6" class="v-none">データなし</td></tr>{% endfor %}</tbody></table></div>
+<div><table>{{ oe_head('縦軸3値') }}<tbody>{% for x in r.jockey.vert %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% else %}<tr><td colspan="8" class="v-none">データなし</td></tr>{% endfor %}</tbody></table></div>
 </div>{% elif not r.jockey.note %}<div class="v-none">データなし（騎手マトリクスと照合できた騎手がいません）</div>{% endif %}</div>
 
 <div class="card"><h1>5. 血統（最低母数を満たす系統・O/E の高い順）</h1>
 <div class="bias-two">
 {% for title, key in (('父タイプ名', 'sire'), ('母父タイプ名', 'bms')) %}
-<div><h2>{{ title }}</h2><div class="scroll"><table>{{ oe_head('系統') }}<tbody>{% for x in r[key] %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% else %}<tr><td colspan="6" class="v-none">データなし</td></tr>{% endfor %}</tbody></table></div></div>
+<div><h2>{{ title }}</h2><div class="scroll"><table>{{ oe_head('系統') }}<tbody>{% for x in r[key] %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% else %}<tr><td colspan="8" class="v-none">データなし</td></tr>{% endfor %}</tbody></table></div></div>
 {% endfor %}</div></div>
 
 <div class="card"><h1>6. 掛け合わせ</h1>
@@ -317,7 +340,7 @@ document.getElementById('mdcopy').addEventListener('click', function () {
 {% for title, key in (('2軸', 'cross2'), ('3軸（枠×脚質×指数1〜3位）', 'cross3')) %}{% set c = r[key] %}
 <h2>{{ title }}：最低母数を満たす {{ c.n_ok }} 組 / {{ c.n_tried }} 組{% if c.bottom %}（O/E の上位 {{ c.top|length }}・下位 {{ c.bottom|length }}）{% endif %}</h2>
 <div class="bias-two">
-<div><table>{{ oe_head('組み合わせ（O/E 上位）' if c.bottom else '組み合わせ') }}<tbody>{% for x in c.top %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% else %}<tr><td colspan="6" class="v-none">データなし</td></tr>{% endfor %}</tbody></table></div>
+<div><table>{{ oe_head('組み合わせ（O/E 上位）' if c.bottom else '組み合わせ') }}<tbody>{% for x in c.top %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% else %}<tr><td colspan="8" class="v-none">データなし</td></tr>{% endfor %}</tbody></table></div>
 {% if c.bottom %}<div><table>{{ oe_head('組み合わせ（O/E 下位）') }}<tbody>{% for x in c.bottom %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% endfor %}</tbody></table></div>{% endif %}
 </div>{% endfor %}</div>
 {% elif an.res.days %}<div class="card warn">採用した開催日がありません。一覧でチェックを入れて「再集計」を押してください。</div>{% endif %}
@@ -373,7 +396,10 @@ def make_blueprint(render) -> Blueprint:
                       going_labels=bias.GOING_LABELS, fences=bias.FENCES, precip_bins=bias.PRECIP_BINS,
                       wind_dirs=bias.WIND_DIRS, has_fence=data.has_fence, fmt=bias.fmt, g=bias.fmt_g, rng=rng, vclass=vclass,
                       refresh_url=refresh_url(), check_interval=int(bias.CHECK_INTERVAL), store_error=snap.error, store_busy=snap.busy,
-                      relax_max=bias.RELAX_MAX_DAYS, oe_high=bias.OE_HIGH, oe_low=bias.OE_LOW,
+                      relax_max=bias.RELAX_MAX_DAYS, oe_high=bias.OE_HIGH, oe_low=bias.OE_LOW, pct=bias.pct,
+                      hit_modes=bias.HIT_MODES, hit_labels=bias.HIT_LABELS, hit_descriptions=bias.HIT_DESCRIPTIONS,
+                      hit_word=bias.hit_word(an.result["hit_mode"] if an is not None and an.result else q.mode_hit),
+                      base_min=int(bias.BASELINE_MIN_N), rear_c4=bias.EXTREME_REAR_C4,
                       defaults={"day_tol": bias.DAY_TOL, "cushion_tol": bias.CUSHION_TOL, "moist_turf": bias.MOIST_TOL["芝"],
                                 "moist_dirt": bias.MOIST_TOL["ダ"], "temp": bias.TEMP_MARGIN, "wind": bias.WIND_MARGIN,
                                 "calm": bias.CALM_WIND})

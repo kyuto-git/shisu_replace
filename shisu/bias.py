@@ -1,7 +1,13 @@
 """馬場バイアス調査（/bias）のデータ・検索・集計・Markdown。Flask に依らない（画面は shisu/bias_web.py）。
 
-「今日の馬場に似た過去の開催日」を気象・馬場の値で探し、その日のレースで 3着内に来た馬の偏り（O/E）を、
+「今日の馬場に似た過去の開催日」を気象・馬場の値で探し、その日のレースで好走した馬の偏り（O/E）を、
 脚質・枠・外部指数の上位・騎手の象限・血統と、その掛け合わせで出す。
+
+好走の定義（Query.hit_mode。2026-12-03〜）:
+  bias（既定・バイアス好走）: 人気の分かる馬だけが対象。1番人気は2着以内・2番人気は3着以内・3番人気以下は 5着以内かつ
+        着順 ≦ 人気。ただし 3番人気以下で4角10番手以下（EXTREME_REAR_C4）から3〜5着に来た馬は、同じレースで4角10番手以下から
+        5着内に来た馬が その1頭だけなら「着狙いの紛れ」として好走にしない（2頭以上なら好走のまま）
+  top3（従来）: 人気を問わず3着以内
 
 入力（どれも無くても落ちない。無いものは info に残して画面に出す）:
   基本CSV        csv_files/全場_タイムM.csv など（選び方は past_perf_indices.base_csv_paths と同じ）。1行 = 1頭
@@ -16,7 +22,10 @@
 1頭1行の表（出走した馬だけ。取消・除外・障害は入れない）を master_csv/__bias_cache__.csv.gz に置き、元のファイルの
 (相対パス, 大きさ, 更新時刻) が同じあいだは読み直すだけにする（STORE）。検索・集計はメモリの表に numpy/pandas で掛ける。
 
-集計: E = Σ(w × min(3, n) / n)、O = Σ(w × 3着以内)、O/E = O / E（n = そのレースの出走頭数・w = その開催日の重み）。
+集計（2026-12-03〜）: O = Σ(w × 好走)、E = Σ(w × b)、O/E = O / E（w = その開催日の重み）。b = その馬の「普段の好走率」
+= 過去全期間（この表の全部のレース）で、同じ条件のセル（軸ごとに 芝ダ・頭数帯・場所 などとその軸の値）の馬が好走した割合
+（Baselines。セルの頭数が BASELINE_MIN_N 未満なら広いセルへ）。ランダムの基準（min(3, 頭数)/頭数）ではないので、もともと
+好走しやすい馬群（指数の上位など）でも O/E は普段との差だけを表す。
 """
 from __future__ import annotations
 
@@ -46,7 +55,7 @@ from . import config
 from . import ext_indices
 from . import race_marks
 from .csvio import norm_series, norm_text
-from .finish import parse_finish
+from .finish import DNF_PATTERN, parse_finish
 from .hensachi import compute_indicator
 from .indicators import spec_for
 from .normalize import (distance_series, horse_race_id, race_id_without_horse, shinba_mask,
@@ -55,7 +64,7 @@ from .past_perf_indices import JRA_PLACES, PLACE_OF_CODE, base_csv_paths
 
 Logger = Callable[[str], None]
 
-VERSION = 1
+VERSION = 2                    # 2026-12-03: 着順（fin）・人気（pop）の列を足した
 CACHE_FILE = "__bias_cache__.csv.gz"
 CACHE_META = "__bias_cache__.json"
 CHECK_INTERVAL = 60.0          # 元のファイルの確認（フォルダの走査）をこの秒数より頻繁にはしない
@@ -120,14 +129,27 @@ WAKU_MIN_HEADS = 12
 WEIGHTS = (1.0, 0.5)
 MODES = ("match", "all")
 
+# 好走の定義（集計モード）
+HIT_MODES = ("bias", "top3")
+HIT_LABELS = {"bias": "バイアス好走", "top3": "3着以内"}
+HIT_DESCRIPTIONS = {             # 画面の選択肢・Markdown の「好走の定義」の文言
+    "bias": "バイアス好走（既定：5着内&着順≦人気・1人気2着/2人気3着・後方単独3-5着除外）",
+    "top3": "3着以内（従来）",
+}
+EXTREME_REAR_C4 = 10           # 4角でこの番手以下（10番手以降）を「極端な後方脚質」とする
+# 普段の好走率（ベースライン）
+BASELINE_MIN_N = 100           # セルの頭数がこれ未満なら、広いセルへ
+HEAD_BANDS = ("〜10頭", "11〜14頭", "15頭〜")
+
 STR_COLS = ("rid16", "date", "place", "kaisai", "surface", "band", "fence", "going", "cls", "tier", "jockey", "sire", "bms",
             "wind_dir", "quad", "vert")
-INT_COLS = ("kai", "day", "R", "dist", "n", "p3", "waku", "uma", "c4")
+INT_COLS = ("kai", "day", "R", "dist", "n", "p3", "waku", "uma", "c4", "fin", "pop")
 FLOAT_COLS = ("cushion", "moist", "precip", "temp", "wind")
 RACE_COLS = ("rid16", "date", "place", "kaisai", "kai", "day", "R", "surface", "dist", "band", "fence", "going", "cls", "tier",
              "n", "cushion", "moist", "precip", "temp", "wind", "wind_dir")
 BASE_WANTED = frozenset({RID, "レースID(旧)", "レースID(新/馬番無)", "日付S", "開催", "場所", "距離", "芝・ダ", "芝ダ", "馬場状態", "馬場",
-                         "クラス名", "クラス", "着順", "枠番", "枠", "馬番", "騎手", "4角", "4角通過", "通過4", "コース区分", "仮柵",
+                         "クラス名", "クラス", "着順", "人気", "単勝人気", "枠番", "枠", "馬番", "騎手", "4角", "4角通過", "通過4",
+                         "コース区分", "仮柵",
                          "父タイプ名", "母父タイプ名", "トラックコード(JV)"})
 
 
@@ -325,14 +347,23 @@ def find_weather_files(root: Path | str | None = None, log: Logger | None = None
     return out
 
 
+_RX_PLACE_RE = re.compile(r"^RX(\d{2})")
+JRA_RX_PLACES = frozenset(f"{i:02d}" for i in range(1, 11))     # JRA の10場の場所コード（RX01〜RX10）
+
+
 def parse_weather_text(kind: str, text: str) -> tuple[list[tuple[str, float | None, str]], int]:
-    """「開催名, RX…, カラーコード+値」→ ([(RX, 値, 風向き)], 読めなかった行数)。"""
+    """「開催名, RX…, カラーコード+値」→ ([(RX, 値, 風向き)], 読めなかった行数)。
+    気象3種のファイルには地方競馬の行（場所コードが01〜10以外・開催回が2桁などで RX の形も違う）がたくさん入っているので、
+    JRA 以外の場所コードの行は読み飛ばし、「読めなかった行」にも数えない（警告は JRA の行が壊れているときだけ）。"""
     rows: list[tuple[str, float | None, str]] = []
     bad = 0
     for i, row in enumerate(csv.reader(io.StringIO(text))):
         if not row or not any(c.strip() for c in row):
             continue
         rx = unicodedata.normalize("NFKC", row[1]).strip().upper() if len(row) > 1 else ""
+        m = _RX_PLACE_RE.match(rx)
+        if m and m.group(1) not in JRA_RX_PLACES:              # 地方競馬など JRA 以外（形が合っていても使わない）
+            continue
         if not race_marks._RX_RE.match(rx):
             if not (i == 0 and not re.search(r"\d{4,}", rx)):        # 1行目の見出しは数えない
                 bad += 1
@@ -594,12 +625,21 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
     out["dist"] = d
     out["n"] = out.groupby("rid16")["rid16"].transform("size")            # 出走頭数（取消・除外を除いて数える）
     out["p3"] = fin["place"][use].astype(int)
+    # 確定着順（1以上）。取消・除外・失格・中止・読めない値は NaN（parse_finish は失格・中止を頭数に置き換えるので、ここで外す）
+    dnf = norm_series(_col(raw, "着順")).str.contains(DNF_PATTERN, regex=True, na=False)
+    fin_num = fin["finish_num"]
+    out["fin"] = fin_num.where(fin["denom"] & ~dnf & (fin_num >= 1))[use]
+    # 人気（1以上の整数。無い・読めない値は NaN）
+    has_pop_col = any(c in raw.columns for c in ("人気", "単勝人気"))
+    pop = pd.to_numeric(norm_series(_col(raw, "人気", "単勝人気")).str.extract(r"^(\d+)$", expand=False), errors="coerce")
+    out["pop"] = pop.where(pop >= 1)[use]
     waku = pd.to_numeric(norm_series(_col(raw, "枠番", "枠"))[use], errors="coerce")
     out["waku"] = waku.where((waku >= 1) & (waku <= 8))
     out["uma"] = pd.to_numeric(rid18[use].str.slice(16, 18), errors="coerce")
     c4 = pd.to_numeric(norm_series(_col(raw, "4角", "4角通過", "通過4"))[use].str.extract(r"^(\d+)", expand=False), errors="coerce")
     out["c4"] = c4.where(c4 > 0)
     del rid18, rid16, place, surface, dist_txt, dist, track, jump, fin, kai, day, kaisai, made, d, code, band, fence, waku, c4
+    del dnf, fin_num, pop
 
     # レース印（クッション値・含水率）と気象（レース単位。RX… で引く）
     race_ids = pd.unique(out["rid16"])
@@ -665,6 +705,8 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
         notes.append("基本CSVに コース区分（仮柵）の列がありません（仮柵の条件は使えません）")
     if not has_c4_col:
         notes.append("基本CSVに 4角 の列がありません（脚質の集計はできません）")
+    if not has_pop_col:
+        notes.append("基本CSVに 人気 の列がありません（好走の定義「バイアス好走」では集計できません。「3着以内」を選んでください）")
     notes += warned
     if len(notes) > MAX_NOTES:
         notes = notes[:MAX_NOTES] + [f"…ほか {len(notes) - MAX_NOTES} 件"]
@@ -678,6 +720,7 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
             "dates": [str(out["date"].astype(object).min()), str(out["date"].astype(object).max())] if len(out) else ["", ""],
             "indicators": {i: int(out.loc[out[rank_col(i)].notna(), "rid16"].nunique()) for i in have},
             "has_fence": bool(has_fence_col and (out["fence"] != "").any()),
+            "pop": int(out["pop"].notna().sum()),
             "matrix": {"placed": matrix.placed, "note": matrix.note, "path": _matrix_label(src.matrix_path),
                        "matched": int((out["quad"] != "").sum())},
             "marks": {"cushion": int(races["cushion"].notna().sum()), "moist": int(races["moist"].notna().sum())},
@@ -685,6 +728,96 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
             "missing": missing, "notes": notes}
     return out, info
 
+
+# ---------------------------------------------------------------------------
+# 好走の判定（バイアス好走）と普段の好走率（ベースライン）
+# ---------------------------------------------------------------------------
+def bias_hits(fin, pop, c4, race_code) -> np.ndarray:
+    """バイアス好走（モードA）の好走フラグ（1.0 / 0.0。人気の分からない馬は NaN = 対象外）。レース内の馬だけで決まる。
+    fin = 確定着順（取消・除外・失格・中止は NaN）・pop = 人気・c4 = 4角の番手・race_code = レースの番号（0〜）。
+      1番人気: 2着以内／2番人気: 3着以内／3番人気以下: 5着以内かつ 着順 ≦ 人気
+      除外: 3番人気以下・3〜5着・4角 EXTREME_REAR_C4 番手以下の馬は、同じレースで「4角 EXTREME_REAR_C4 番手以下 かつ 1〜5着」の
+            馬がその1頭だけなら好走にしない（後方の単独の着狙いの紛れ）。2頭以上なら残す。4角が分からない馬は除外しない"""
+    fin = np.asarray(fin, dtype=float)
+    pop = np.asarray(pop, dtype=float)
+    c4 = np.asarray(c4, dtype=float)
+    race_code = np.asarray(race_code, dtype=np.int64)
+    with np.errstate(invalid="ignore"):
+        valid = pop >= 1
+        placed = fin >= 1
+        raw = valid & placed & (((pop == 1) & (fin <= 2)) | ((pop == 2) & (fin <= 3))
+                                | ((pop >= 3) & (fin <= 5) & (fin <= pop)))
+        rear = c4 >= EXTREME_REAR_C4
+        rear_top5 = rear & placed & (fin <= 5)
+        size = int(race_code.max()) + 1 if len(race_code) else 0
+        cnt = np.bincount(race_code[rear_top5], minlength=size)[race_code] if size else np.zeros(0, dtype=np.int64)
+        drop = raw & (pop >= 3) & (fin >= 3) & (fin <= 5) & rear & (cnt == 1)
+    return np.where(valid, (raw & ~drop).astype(float), np.nan)
+
+
+def head_band_codes(n) -> np.ndarray:
+    """頭数帯の番号（0: 〜10頭・1: 11〜14頭・2: 15頭〜。分からなければ −1）。"""
+    n = np.asarray(n, dtype=float)
+    with np.errstate(invalid="ignore"):
+        return np.where(np.isnan(n), -1, np.where(n <= 10, 0, np.where(n <= 14, 1, 2))).astype(np.int64)
+
+
+def _cc(*parts: tuple[np.ndarray, int]) -> np.ndarray:
+    """いくつかの番号（0〜K−1、分からなければ −1）を1つの番号に（どれかが −1 なら −1）。"""
+    code = np.zeros(len(parts[0][0]), dtype=np.int64)
+    ok = np.ones(len(parts[0][0]), dtype=bool)
+    for arr, k in parts:
+        ok &= arr >= 0
+        code = code * k + np.where(arr >= 0, arr, 0)
+    return np.where(ok, code, -1)
+
+
+def _counts(codes: np.ndarray, y: np.ndarray, pop: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """セルごとの (頭数, 好走数)。pop = 母集団に入る馬。"""
+    ok = pop & (codes >= 0)
+    size = int(codes.max()) + 1 if len(codes) and codes.max() >= 0 else 1
+    return (np.bincount(codes[ok], minlength=size).astype(float),
+            np.bincount(codes[ok], weights=y[ok], minlength=size))
+
+
+def _chain_rates(levels: list[np.ndarray], y: np.ndarray, pop: np.ndarray, defined: np.ndarray, min_n: float) -> np.ndarray:
+    """各馬の普段の好走率: levels（狭いセル → 広いセル）の順に、頭数が min_n 以上の最初のセルの好走率（最後のセルは頭数1以上なら
+    そのまま使う）。defined でない馬（その軸の値が無い馬）は NaN。"""
+    out = np.full(len(y), np.nan)
+    done = ~defined
+    for i, codes in enumerate(levels):
+        last = i == len(levels) - 1
+        cnt, hit = _counts(codes, y, pop)
+        idx = np.where(codes >= 0, codes, 0)
+        n_i = cnt[idx]
+        take = ~done & (codes >= 0) & (n_i > 0) & ((n_i >= min_n) | last)
+        out[take] = hit[idx][take] / n_i[take]
+        done = done | take
+    return out
+
+
+@dataclass
+class Baselines:
+    """好走の定義（mode）と母集団（新馬を含めるか）ごとの普段の好走率。Prepared が1回だけ作って持つ。
+    b[軸] = 各馬の、その馬の軸の値のセルの普段の好走率（全行ぶん。軸の値が無い馬は NaN）。軸 = pos3（4角位置帯 前/中/後）・pos2
+    （掛け合わせの脚質 前/後）・waku・quad・vert・sire・bms・top:{指数}（その指数の1〜3位）。p_all = 同じ芝ダ・頭数帯の全馬の好走率。
+    cross[組の名前] = (文脈の種類 "s"（芝ダ）/ "ps"（場所 × 芝ダ）, 文脈ごとの好走率, 文脈ごとの頭数)。"""
+    mode: str
+    include_shinba: bool
+    min_n: float
+    b: dict[str, np.ndarray]
+    p_all: np.ndarray
+    cross: dict[str, tuple[str, np.ndarray, np.ndarray]]
+
+
+# 掛け合わせ（2軸・3軸）の組。文脈は 芝ダ（"s"）、枠×脚質（2軸）だけ 場所 × 芝ダ（"ps"）
+CROSS2 = (("waku", "pos"), ("waku", "stride"), ("pos", "stride"), ("waku", "yasui"), ("pos", "yasui"), ("waku", "quad"),
+          ("pos", "quad"), ("pos", "sire"), ("waku", "sire"))
+CROSS3 = (("waku", "pos", "stride"), ("waku", "pos", "yasui"))
+
+
+def cross_context(axes: tuple[str, ...]) -> str:
+    return "ps" if tuple(axes) == ("waku", "pos") else "s"
 
 # ---------------------------------------------------------------------------
 # キャッシュ（master_csv/__bias_cache__.csv.gz ＋ .json）
@@ -767,10 +900,126 @@ class Prepared:
         self.r_fence = r["fence"].to_numpy(dtype=object)
         self.r_wind_dir = r["wind_dir"].to_numpy(dtype=object)
         self.r_num = {c: r[c].to_numpy(dtype=float) for c in ("day", "cushion", "moist", "precip", "temp", "wind")}
+        self._prepare_codes()
+        self._base_lock = threading.Lock()
+        self._base_cache: dict[tuple, Baselines] = {}
+        for hm in HIT_MODES:                    # 既定の母集団（新馬を除く）の普段の好走率は、ここで1回だけ作る
+            self.baselines(hm, False)
 
     @property
     def has_fence(self) -> bool:
         return bool(self.info.get("has_fence"))
+
+    def _prepare_codes(self) -> None:
+        """全行の番号（芝ダ・頭数帯・場所・各軸の値）と、好走の定義ごとの好走フラグ（y）・対象（valid）。"""
+        df = self.df
+        n = df["n"].to_numpy(dtype=float)
+        self.c_s = np.where(df["surface"].astype(object).to_numpy() == "芝", 0, 1).astype(np.int64)
+        self.c_hb = head_band_codes(n)
+        self.c_pl = pd.Series(df["place"].astype(object)).map({p: i for i, p in enumerate(JRA_PLACES)}) \
+            .fillna(-1).to_numpy(dtype=np.int64)
+        self.c_ps = np.where(self.c_pl >= 0, self.c_pl * 2 + self.c_s, -1).astype(np.int64)
+        c4 = df["c4"].to_numpy(dtype=float)
+        limit = np.select([(n >= 15) & (n <= 18), (n >= 10) & (n <= 14), n == 9, (n >= 6) & (n <= 8)], [5.0, 4.0, 3.0, 2.0],
+                          default=np.nan)
+        with np.errstate(invalid="ignore"):
+            known = ~np.isnan(c4) & ~np.isnan(limit)
+            front = known & (c4 <= limit)
+            back = known & (c4 > n - np.floor(n / 3.0))
+            waku = df["waku"].to_numpy(dtype=float)
+            wok = (n >= WAKU_MIN_HEADS) & ~np.isnan(waku)
+            self.code = {
+                "pos3": np.where(front, 0, np.where(back, 2, np.where(known, 1, -1))).astype(np.int64),
+                "pos2": np.where(front, 0, np.where(known, 1, -1)).astype(np.int64),
+                "waku": np.where(wok & (waku >= 1) & (waku <= 3), 0, np.where(wok & (waku >= 4) & (waku <= 6), 1,
+                                 np.where(wok & (waku >= 7) & (waku <= 8), 2, -1))).astype(np.int64),
+            }
+        self.labels: dict[str, list[str]] = {"pos3": ["前", "中", "後"], "pos2": ["前", "後"], "waku": ["内", "中", "外"]}
+        for key, col, fixed in (("quad", "quad", QUADRANTS), ("vert", "vert", None), ("sire", "sire", None), ("bms", "bms", None)):
+            vals = df[col].astype(object).to_numpy()
+            names = list(fixed) if fixed is not None else sorted({v for v in vals if v})
+            pos = {v: i for i, v in enumerate(names)}
+            self.code[key] = np.array([pos.get(v, -1) for v in vals], dtype=np.int64) if len(vals) else np.zeros(0, np.int64)
+            self.labels[key] = names
+        with np.errstate(invalid="ignore"):
+            self.top = {ind: df[rank_col(ind)].to_numpy(dtype=float) <= TOP_RANK for ind in INDICATORS}
+        self.shinba = df["cls"].astype(object).to_numpy() == "新馬"
+        p3 = df["p3"].to_numpy(dtype=float)
+        hit_bias = bias_hits(df["fin"].to_numpy(dtype=float), df["pop"].to_numpy(dtype=float), c4, self.horse_race)
+        self.y = {"top3": np.nan_to_num(p3), "bias": np.nan_to_num(hit_bias)}
+        self.valid = {"top3": np.ones(len(df), dtype=bool), "bias": ~np.isnan(hit_bias)}
+
+    def baselines(self, hit_mode: str = "bias", include_shinba: bool = False) -> Baselines:
+        """普段の好走率（好走の定義・母集団ごとに1回だけ作って持つ。BASELINE_MIN_N を変えたら作り直す）。"""
+        hit_mode = hit_mode if hit_mode in HIT_MODES else "bias"
+        key = (hit_mode, bool(include_shinba), float(BASELINE_MIN_N))
+        with self._base_lock:
+            got = self._base_cache.get(key)
+            if got is None:
+                got = self._base_cache[key] = self._build_baselines(hit_mode, bool(include_shinba), float(BASELINE_MIN_N))
+            return got
+
+    def _build_baselines(self, hit_mode: str, include_shinba: bool, min_n: float) -> Baselines:
+        """全期間のデータから、軸ごとのセルの好走率を数える（np.bincount。全行で数回ずつ）。
+        母集団 = その定義の対象の馬（バイアス好走は人気の分かる馬）。新馬は include_shinba のときだけ入れる。
+        セル（狭い → 広い。頭数が min_n 未満なら次へ。最後のセルはそのまま）:
+          4角位置帯（前/中/後）: (場所, 芝ダ, 頭数帯) → (芝ダ, 頭数帯) → 芝ダ（その位置帯） → 芝ダの全馬
+          枠（内/中/外。12頭立て以上）: (場所, 芝ダ) → 芝ダ（その枠帯） → 芝ダの全馬
+          指数の1〜3位・騎手の象限・縦軸3値: (芝ダ, 頭数帯) → 芝ダ（その区分） → 芝ダの全馬
+          父タイプ名・母父タイプ名: 芝ダ（その系統） → 芝ダの全馬
+          掛け合わせ: 文脈（芝ダ。枠×脚質の2軸は 場所 × 芝ダ）× その組。頭数の足りない組は、集計のときに各馬の単一軸の率から
+          独立近似 min(1, p_all × Π(p_k / p_all))（p_all = 同じ芝ダ・頭数帯の全馬の好走率）"""
+        y, pop = self.y[hit_mode], self.valid[hit_mode] & (include_shinba | ~self.shinba)
+        s, hb, pl = (self.c_s, 2), (self.c_hb, 3), (self.c_pl, len(JRA_PLACES))
+        all_s = self.c_s
+        b: dict[str, np.ndarray] = {}
+        for key in ("pos3", "pos2"):
+            c = (self.code[key], len(self.labels[key]))
+            b[key] = _chain_rates([_cc(pl, s, hb, c), _cc(s, hb, c), _cc(s, c), all_s], y, pop, c[0] >= 0, min_n)
+        c = (self.code["waku"], 3)
+        b["waku"] = _chain_rates([_cc(pl, s, c), _cc(s, c), all_s], y, pop, c[0] >= 0, min_n)
+        for key in ("quad", "vert"):
+            c = (self.code[key], max(1, len(self.labels[key])))
+            b[key] = _chain_rates([_cc(s, hb, c), _cc(s, c), all_s], y, pop, c[0] >= 0, min_n)
+        for key in ("sire", "bms"):
+            c = (self.code[key], max(1, len(self.labels[key])))
+            b[key] = _chain_rates([_cc(s, c), all_s], y, pop, c[0] >= 0, min_n)
+        for ind in INDICATORS:
+            t = (np.where(self.top[ind], 0, -1).astype(np.int64), 1)
+            b["top:" + ind] = _chain_rates([_cc(s, hb, t), _cc(s, t), all_s], y, pop, self.top[ind], min_n)
+        p_all = _chain_rates([_cc(s, hb)], y, pop, self.c_hb >= 0, 0)
+        return Baselines(hit_mode, include_shinba, min_n, b, p_all, self._cross_tables(y, pop))
+
+    def cross_dims(self) -> dict[str, list[tuple[list[str], np.ndarray]]]:
+        """掛け合わせの軸 → 次元のリスト（[(ラベルの並び, 番号の配列)]）。指数の軸は指数ごとに1つの次元（ラベル1つ）。"""
+        dims = {"waku": [([f"枠:{v}" for v in self.labels["waku"]], self.code["waku"])],
+                "pos": [([f"脚質:{v}" for v in self.labels["pos2"]], self.code["pos2"])],
+                "quad": [([f"騎手:{v}" for v in self.labels["quad"]], self.code["quad"])],
+                "sire": [([f"父:{v}" for v in self.labels["sire"]], self.code["sire"])]}
+        for axis, names in (("stride", STRIDE_MAIN), ("yasui", YASUI_MAIN)):
+            dims[axis] = [([f"{k}1〜3位"], np.where(self.top[k], 0, -1).astype(np.int64)) for k in names]
+        return dims
+
+    def _cross_tables(self, y: np.ndarray, pop: np.ndarray) -> dict[str, tuple[str, np.ndarray, np.ndarray]]:
+        out: dict[str, tuple[str, np.ndarray, np.ndarray]] = {}
+        dims = self.cross_dims()
+        for axes in CROSS2 + CROSS3:
+            kind = cross_context(axes)
+            ctx, kctx = (self.c_ps, 2 * len(JRA_PLACES)) if kind == "ps" else (self.c_s, 2)
+            for members in itertools.product(*(dims[a] for a in axes)):
+                ks = [max(1, len(labels)) for labels, _codes in members]
+                code = _cc((ctx, kctx), *((codes, k) for (_labels, codes), k in zip(members, ks)))
+                ok = pop & (code >= 0)
+                size = kctx * int(np.prod(ks))
+                cnt = np.bincount(code[ok], minlength=size).astype(float).reshape([kctx] + ks)
+                hit = np.bincount(code[ok], weights=y[ok], minlength=size).reshape([kctx] + ks)
+                for idx in itertools.product(*(range(len(labels)) for labels, _codes in members)):
+                    label = " × ".join(members[j][0][i] for j, i in enumerate(idx))
+                    n_c = cnt[(slice(None),) + idx]
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        rate = np.where(n_c > 0, hit[(slice(None),) + idx] / np.where(n_c > 0, n_c, 1), np.nan)
+                    out[label] = (kind, rate, n_c)
+        return out
 
 
 def load(csv_dir=None, marks_dir=None, ext_dir=None, matrix_path=None, master_dir=None, log: Logger | None = None,
@@ -933,6 +1182,7 @@ class Query:
     min_n: float = MIN_N
     min_e: float = MIN_E
     top_n: int = TOP_N
+    hit_mode: str = "bias"                     # 好走の定義: bias（バイアス好走・既定）/ top3（3着以内）
 
     @property
     def ready(self) -> bool:
@@ -950,6 +1200,15 @@ class Query:
     @property
     def wind_range(self) -> tuple[float, float] | None:
         return _pair(self.wind_lo, self.wind_hi)
+
+    @property
+    def include_shinba(self) -> bool:
+        """集計の範囲に新馬戦が入るか（scope_mask と同じ: 新馬を含めるにチェックがあり、クラス層が「全体」）。"""
+        return bool(self.shinba and not self.tier)
+
+    @property
+    def mode_hit(self) -> str:
+        return self.hit_mode if self.hit_mode in HIT_MODES else "bias"
 
     @property
     def calm(self) -> bool:
@@ -1236,7 +1495,9 @@ def apply_picks(res: SearchResult, picked: Iterable[str] | None = None, weights:
 
 def select(data: Prepared, res: SearchResult, mode: str = "match") -> pd.DataFrame:
     """採用した開催日の集計対象の馬（表の行に、その日の重み w を足したもの）。
-    mode "match" = 条件一致レースのみ（緩和候補の日は緩和した条件での一致）／"all" = 採用日の全レース（集計の範囲の中）。"""
+    mode "match" = 条件一致レースのみ（緩和候補の日は緩和した条件での一致）／"all" = 採用日の全レース（集計の範囲の中）。
+    検索条件の好走の定義（res.q.hit_mode）の列も足す: y（好走 1/0）・valid（対象。バイアス好走は人気の分かる馬）・
+    b_{軸}（普段の好走率。Baselines.b）・p_all・ctx_s・ctx_ps（掛け合わせの文脈）・hit_mode。"""
     weight = np.zeros(len(data.races))
     dates = data.r_date[res.scope]
     for d in res.days:
@@ -1248,8 +1509,15 @@ def select(data: Prepared, res: SearchResult, mode: str = "match") -> pd.DataFra
         weight[res.scope[m]] = d.weight
     w = weight[data.horse_race]
     keep = w > 0
-    sel = data.df[keep].copy()
-    sel["w"] = w[keep]
+    pos = np.flatnonzero(keep)
+    hm = res.q.mode_hit
+    base = data.baselines(hm, res.q.include_shinba)
+    extra = {"w": w[keep], "y": data.y[hm][pos], "valid": data.valid[hm][pos], "p_all": base.p_all[pos],
+             "ctx_s": data.c_s[pos], "ctx_ps": data.c_ps[pos]}
+    extra.update({"b_" + k: v[pos] for k, v in base.b.items()})
+    sel = data.df[keep]
+    sel = pd.concat([sel, pd.DataFrame(extra, index=sel.index)], axis=1)
+    sel["hit_mode"] = hm
     return sel
 
 
@@ -1267,19 +1535,27 @@ def verdict(oe: float | None) -> str:
 
 
 class _Arrays:
-    """集計に使う配列（選んだ馬ごと）。"""
+    """集計に使う配列（選んだ馬ごと）。select が足した列（y・valid・b_…）があればそれを使い、無ければ（その列の無い表）
+    従来どおり 3着以内・全馬が対象・ランダムの基準 min(3, 頭数)/頭数 で数える。"""
 
-    def __init__(self, sel: pd.DataFrame, min_n: float, min_e: float):
+    def __init__(self, sel: pd.DataFrame, min_n: float, min_e: float, base: Baselines | None = None):
         self.sel = sel
+        self.base = base
         self.min_n, self.min_e = min_n, min_e
         self.w = sel["w"].to_numpy(dtype=float)
         n = sel["n"].to_numpy(dtype=float)
         self.n = n
         with np.errstate(divide="ignore", invalid="ignore"):
-            self.e = np.where(n > 0, np.minimum(3.0, n) / n, 0.0)
-        self.p = sel["p3"].to_numpy(dtype=float)
-        self.wp = self.w * self.p
-        self.we = self.w * self.e
+            self.e_rand = np.where(n > 0, np.minimum(3.0, n) / n, 0.0)
+        if "y" in sel.columns:
+            self.y = sel["y"].to_numpy(dtype=float)
+            self.valid = sel["valid"].to_numpy(dtype=bool)
+            self.hit_mode = str(sel["hit_mode"].iloc[0]) if len(sel) and "hit_mode" in sel.columns else "bias"
+        else:
+            self.y = sel["p3"].to_numpy(dtype=float)
+            self.valid = np.ones(len(sel), dtype=bool)
+            self.hit_mode = "top3"
+        self.wy = self.w * self.y
         self.race = sel["rid16"].to_numpy(dtype=object)
         c4 = sel["c4"].to_numpy(dtype=float)
         limit = np.select([(n >= 15) & (n <= 18), (n >= 10) & (n <= 14), n == 9, (n >= 6) & (n <= 8)], [5.0, 4.0, 3.0, 2.0],
@@ -1301,17 +1577,30 @@ class _Arrays:
         self.sire = sel["sire"].to_numpy(dtype=object)
         self.bms = sel["bms"].to_numpy(dtype=object)
         self.n_races = int(pd.unique(self.race).size)
+        self.p_all = sel["p_all"].to_numpy(dtype=float) if "p_all" in sel.columns else self.e_rand
+        self.ctx = {"s": sel["ctx_s"].to_numpy(dtype=np.int64) if "ctx_s" in sel.columns else None,
+                    "ps": sel["ctx_ps"].to_numpy(dtype=np.int64) if "ctx_ps" in sel.columns else None}
+
+    def bcol(self, key: str) -> np.ndarray:
+        """軸の普段の好走率（各馬）。select の列が無ければランダムの基準。"""
+        name = "b_" + key
+        return self.sel[name].to_numpy(dtype=float) if name in self.sel.columns else self.e_rand
 
     def races_of(self, mask: np.ndarray) -> int:
         return int(pd.unique(self.race[mask]).size)
 
-    def row(self, label: str, mask: np.ndarray) -> dict:
-        cnt = int(mask.sum())
-        e_raw = float(self.e[mask].sum())
-        o, e = float(self.wp[mask].sum()), float(self.we[mask].sum())
+    def row(self, label: str, mask: np.ndarray, b: np.ndarray) -> dict:
+        """1行の O/E。対象 = mask かつ その好走の定義の対象（valid）。b = 各馬の普段の好走率。"""
+        m = mask & self.valid
+        cnt = int(m.sum())
+        w, bb = self.w[m], b[m]
+        sw = float(w.sum())
+        o, e = float(self.wy[m].sum()), float((w * bb).sum())
+        e_raw = float(bb.sum())
         ok = cnt >= self.min_n and e_raw >= self.min_e - EPS and e > 0
         oe = o / e if e > 0 else None
-        return {"label": label, "n": cnt, "o": o, "e": e, "oe": oe, "ok": bool(ok),
+        return {"label": label, "n": cnt, "o": o, "e": e, "e_raw": e_raw, "oe": oe, "ok": bool(ok),
+                "base_rate": e / sw if sw > 0 else None, "actual_rate": o / sw if sw > 0 else None,
                 "verdict": verdict(oe) if ok else "母数不足"}
 
     def top(self, indicator: str) -> np.ndarray:
@@ -1322,12 +1611,33 @@ class _Arrays:
     def has_rank(self, indicator: str) -> np.ndarray:
         return ~np.isnan(self.sel[rank_col(indicator)].to_numpy(dtype=float))
 
+    def cross_b(self, label: str, parts: list[tuple[str, np.ndarray, str]]) -> np.ndarray:
+        """掛け合わせの組の、各馬の普段の好走率: 全期間の (文脈, その組) の頭数が BASELINE_MIN_N 以上ならその率、足りなければ
+        各馬の単一軸の率からの独立近似 min(1, p_all × Π(p_k / p_all))。"""
+        p_all = self.p_all
+        with np.errstate(invalid="ignore", divide="ignore"):
+            approx = p_all.copy()
+            for _label, _mask, key in parts:
+                approx = approx * np.where(p_all > 0, self.bcol(key) / np.where(p_all > 0, p_all, 1), 0.0)
+            approx = np.minimum(1.0, np.where(p_all > 0, approx, 0.0))
+        got = self.base.cross.get(label) if self.base is not None else None
+        if got is None:
+            return approx
+        kind, rate, cnt = got
+        ctx = self.ctx[kind]
+        if ctx is None:
+            return approx
+        idx = np.where(ctx >= 0, ctx, 0)
+        enough = (ctx >= 0) & (cnt[idx] >= self.base.min_n) & ~np.isnan(rate[idx])
+        return np.where(enough, rate[idx], approx)
+
 
 def _rule7(a: _Arrays) -> list[dict]:
-    """7割ルール: 3着内の馬（4角の位置が分かる馬・重みつき）のうち「前」の割合。70% 以上 = 前有利・30% 以下 = 差し有利。"""
+    """7割ルール: 好走した馬（4角の位置が分かる馬・重みつき）のうち「前」の割合。70% 以上 = 前有利・30% 以下 = 差し有利。
+    好走 = 選んだ好走の定義（バイアス好走 / 3着以内）。"""
     out = []
     for label, m in (("全体", np.ones(len(a.w), dtype=bool)), ("下級", a.tier == "下級"), ("上級", a.tier == "上級")):
-        placed = m & a.pos_known & (a.p > 0)
+        placed = m & a.valid & a.pos_known & (a.y > 0)
         total = float(a.w[placed].sum())
         front = float(a.w[placed & a.front].sum())
         ratio = front / total if total > 0 else None
@@ -1344,13 +1654,16 @@ def _rule7(a: _Arrays) -> list[dict]:
     return out
 
 
-def _groups(a: _Arrays, labels: np.ndarray, prefix: str = "", only_ok: bool = True, order: Iterable[str] = ()) -> list[dict]:
-    """labels の値ごとの O/E（空の値は入れない）。only_ok = 最低母数を満たすものだけ。order の値は、無くても行を出す。"""
+def _groups(a: _Arrays, labels: np.ndarray, key: str, prefix: str = "", only_ok: bool = True,
+            order: Iterable[str] = ()) -> list[dict]:
+    """labels の値ごとの O/E（空の値は入れない）。key = 普段の好走率の軸。only_ok = 最低母数を満たすものだけ。
+    order の値は、無くても行を出す。"""
     values = [v for v in pd.unique(labels) if v]
     fixed = list(order)
+    b = a.bcol(key)
     rows = []
     for v in fixed + sorted(set(values) - set(fixed)):
-        r = a.row(prefix + v, labels == v)
+        r = a.row(prefix + v, labels == v, b)
         if r["ok"] or not only_ok or v in fixed:
             rows.append(r)
     return rows
@@ -1360,16 +1673,18 @@ def _by_oe(rows: list[dict]) -> list[dict]:
     return sorted(rows, key=lambda r: (-(r["oe"] if r["oe"] is not None else -1.0), r["label"]))
 
 
-def _cross(a: _Arrays, axes: list[list[list[tuple[str, np.ndarray]]]]) -> tuple[list[dict], int]:
-    """軸の組（axes の各要素 = 掛け合わせる軸のリスト）の全部の組み合わせの O/E。戻り値: (最低母数を満たす行, 調べた組の数)。"""
+def _cross(a: _Arrays, axes: list[list[list[tuple[str, np.ndarray, str]]]]) -> tuple[list[dict], int]:
+    """軸の組（axes の各要素 = 掛け合わせる軸のリスト。軸 = [(ラベル, 馬の mask, 普段の好走率の軸)]）の全部の組み合わせの O/E。
+    戻り値: (最低母数を満たす行, 調べた組の数)。"""
     rows, tried = [], 0
     for combo in axes:
         for parts in itertools.product(*combo):
             mask = parts[0][1]
-            for _label, m in parts[1:]:
+            for _label, m, _key in parts[1:]:
                 mask = mask & m
             tried += 1
-            r = a.row(" × ".join(p[0] for p in parts), mask)
+            label = " × ".join(p[0] for p in parts)
+            r = a.row(label, mask, a.cross_b(label, list(parts)))
             if r["ok"]:
                 rows.append(r)
     return _by_oe(rows), tried
@@ -1383,16 +1698,21 @@ def _ends(rows: list[dict], side: int) -> tuple[list[dict], list[dict]]:
 
 
 def aggregate(sel: pd.DataFrame, min_n: float = MIN_N, min_e: float = MIN_E, top_n: int = TOP_N,
-              indicators: Iterable[str] | None = None, matrix_note: str = "") -> dict:
-    """選んだ馬（select の結果）の O/E。indicators = データのある指数（None なら列に値のあるもの）。"""
-    a = _Arrays(sel, min_n, min_e)
+              indicators: Iterable[str] | None = None, matrix_note: str = "", base: Baselines | None = None) -> dict:
+    """選んだ馬（select の結果）の O/E。indicators = データのある指数（None なら列に値のあるもの）。
+    base = 普段の好走率（Prepared.baselines。掛け合わせの組の率に使う。無ければ掛け合わせは単一軸からの独立近似）。
+    各行: n（対象頭数）・o（重みつきの好走数）・e（重みつきの期待値 Σ w×b）・e_raw（Σ b。最低母数の判定用）・oe・
+    base_rate（普段の率 Σ w×b / Σ w）・actual_rate（今回率 Σ w×好走 / Σ w）・ok・verdict。"""
+    a = _Arrays(sel, min_n, min_e, base)
     have = set(INDICATORS if indicators is None else indicators)
     out: dict = {"n_horses": int(len(sel)), "n_races": a.n_races, "n_days": int(sel["date"].nunique()), "min_n": min_n,
-                 "min_e": min_e}
+                 "min_e": min_e, "hit_mode": a.hit_mode, "n_subject": int(a.valid.sum())}
     out["rule7"] = _rule7(a)
-    out["pos"] = {"rows": [a.row("前", a.front), a.row("中", a.mid), a.row("後", a.back)],
+    b3 = a.bcol("pos3")
+    out["pos"] = {"rows": [a.row("前", a.front, b3), a.row("中", a.mid, b3), a.row("後", a.back, b3)],
                   "cover": (a.races_of(a.pos_known), a.n_races)}
-    out["waku"] = {"rows": [a.row(f"{k}（{r}）", a.waku[k]) for k, r in (("内", "1〜3枠"), ("中", "4〜6枠"), ("外", "7〜8枠"))],
+    bw = a.bcol("waku")
+    out["waku"] = {"rows": [a.row(f"{k}（{r}）", a.waku[k], bw) for k, r in (("内", "1〜3枠"), ("中", "4〜6枠"), ("外", "7〜8枠"))],
                    "cover": (a.races_of(a.waku_ok), a.n_races)}
 
     def ind_rows(names: Iterable[str], main: bool) -> list[dict]:
@@ -1402,25 +1722,27 @@ def aggregate(sel: pd.DataFrame, min_n: float = MIN_N, min_e: float = MIN_E, top
             cover = (a.races_of(has), a.n_races)
             if cover[0] == 0:
                 rows.append({"label": name, "main": main, "nodata": True, "cover": cover, "n": 0, "o": 0.0, "e": 0.0,
-                             "oe": None, "ok": False, "verdict": "データなし"})
+                             "e_raw": 0.0, "oe": None, "ok": False, "base_rate": None, "actual_rate": None,
+                             "verdict": "データなし"})
                 continue
-            r = a.row(name, a.top(name))
+            r = a.row(name, a.top(name), a.bcol("top:" + name))
             r.update(main=main, nodata=False, cover=cover)
             rows.append(r)
         return rows
     out["stride"] = ind_rows(STRIDE_MAIN, True) + ind_rows(STRIDE_REF, False)
     out["yasui"] = ind_rows(YASUI_MAIN, True) + ind_rows(YASUI_REF, False)
-    out["jockey"] = {"quad": _groups(a, a.quad, only_ok=False, order=QUADRANTS), "vert": _groups(a, a.vert, only_ok=False),
+    out["jockey"] = {"quad": _groups(a, a.quad, "quad", only_ok=False, order=QUADRANTS),
+                     "vert": _groups(a, a.vert, "vert", only_ok=False),
                      "cover": (a.races_of(a.quad != ""), a.n_races), "note": matrix_note}
-    out["sire"] = _by_oe(_groups(a, a.sire))
-    out["bms"] = _by_oe(_groups(a, a.bms))
+    out["sire"] = _by_oe(_groups(a, a.sire, "sire"))
+    out["bms"] = _by_oe(_groups(a, a.bms, "bms"))
 
-    waku = [(f"枠:{k}", a.waku[k]) for k in ("内", "中", "外")]
-    pos = [("脚質:前", a.front), ("脚質:後", a.rear)]
-    stride = [(f"{n}1〜3位", a.top(n)) for n in STRIDE_MAIN if n in have]
-    yasui = [(f"{n}1〜3位", a.top(n)) for n in YASUI_MAIN if n in have]
-    quad = [(f"騎手:{v}", a.quad == v) for v in QUADRANTS]
-    sire = [(f"父:{v}", a.sire == v) for v in sorted(v for v in pd.unique(a.sire) if v)]
+    waku = [(f"枠:{k}", a.waku[k], "waku") for k in ("内", "中", "外")]
+    pos = [("脚質:前", a.front, "pos2"), ("脚質:後", a.rear, "pos2")]
+    stride = [(f"{n}1〜3位", a.top(n), "top:" + n) for n in STRIDE_MAIN if n in have]
+    yasui = [(f"{n}1〜3位", a.top(n), "top:" + n) for n in YASUI_MAIN if n in have]
+    quad = [(f"騎手:{v}", a.quad == v, "quad") for v in QUADRANTS]
+    sire = [(f"父:{v}", a.sire == v, "sire") for v in sorted(v for v in pd.unique(a.sire) if v)]
     rows2, tried2 = _cross(a, [[waku, pos], [waku, stride], [pos, stride], [waku, yasui], [pos, yasui], [waku, quad],
                                [pos, quad], [pos, sire], [waku, sire]])
     top, bottom = _ends(rows2, max(1, int(top_n)))
@@ -1453,7 +1775,8 @@ def analyze(data: Prepared, q: Query, picked: Iterable[str] | None = None, weigh
     if len(sel):
         matrix = data.info.get("matrix") or {}
         result = aggregate(sel, q.min_n, q.min_e, q.top_n, indicators=list(data.info.get("indicators") or {}),
-                           matrix_note="" if matrix.get("placed") else (matrix.get("note") or "騎手マトリクス未配置"))
+                           matrix_note="" if matrix.get("placed") else (matrix.get("note") or "騎手マトリクス未配置"),
+                           base=data.baselines(q.mode_hit, q.include_shinba))
     return Analysis(q, res, mode, result)
 
 
@@ -1494,11 +1817,32 @@ def _md_table(head: list[str], rows: list[list]) -> list[str]:
     return out
 
 
+def pct(v) -> str:
+    """割合の表示（0.384 → 38.4%。None は ""）。"""
+    if v is None:
+        return ""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return ""
+    return f"{f * 100:.1f}%" if math.isfinite(f) else ""
+
+
+def hit_word(hit_mode: str) -> str:
+    """表の「好走数」の列の見出し（3着以内の定義では 3着内）。"""
+    return "3着内" if hit_mode == "top3" else "好走数"
+
+
+def oe_head(hit_mode: str) -> list[str]:
+    return ["対象頭数", hit_word(hit_mode), "期待値", "普段の率", "今回率", "O/E", "判定"]
+
+
 def _oe_cells(r: dict) -> list[str]:
-    return [str(r["n"]), fmt(r["o"]), fmt(r["e"], 2), fmt(r["oe"], 2), r["verdict"]]
+    return [str(r["n"]), fmt(r["o"]), fmt(r["e"], 2), pct(r.get("base_rate")), pct(r.get("actual_rate")), fmt(r["oe"], 2),
+            r["verdict"]]
 
 
-OE_HEAD = ["対象頭数", "3着内", "期待値", "O/E", "判定"]
+OE_HEAD = oe_head("bias")
 MD_MAX_DAYS = 30               # Markdown に並べる採用日の数の上限（超えたぶんは日数とレース数だけ）
 
 
@@ -1518,8 +1862,10 @@ def to_markdown(an: Analysis) -> str:
     L.append("- 任意条件: " + ("、".join(conds) if conds else "なし"))
     L.append(f"- 集計の範囲: 距離帯 {q.band or '全体'}・クラス層 {q.tier or '全体'}・新馬 {'含める' if q.shinba and not q.tier else '除外'}"
              f"／{'採用日の全レース' if an.mode == 'all' else '条件一致レースのみ'}を集計")
-    L.append(f"- O/E = Σ(重み×3着以内) ÷ Σ(重み×min(3,頭数)/頭数)。{OE_HIGH} 以上 = 有利・{OE_LOW} 以下 = 不利。"
-             f"最低母数: 対象頭数 {fmt_g(q.min_n)}・期待3着内数 {fmt_g(q.min_e)}（満たさない行は 母数不足）")
+    L.append(f"- 好走の定義: {HIT_DESCRIPTIONS[q.mode_hit]}")
+    L.append(f"- O/E = Σ(重み×好走) ÷ Σ(重み×普段の好走率)。普段の好走率 = 過去全期間の同じ条件（同じ芝ダ・頭数帯、枠・4角は同じ場所）"
+             f"の実績。1.00 = 普段どおり・{OE_HIGH} 以上 = 有利・{OE_LOW} 以下 = 不利。"
+             f"最低母数: 対象頭数 {fmt_g(q.min_n)}・期待好走数 {fmt_g(q.min_e)}（満たさない行は 母数不足）")
     for n in res.notes:
         L.append(f"- 注意: {n}")
     picked = [d for d in res.days if d.checked]
@@ -1542,13 +1888,18 @@ def to_markdown(an: Analysis) -> str:
     if r is None:
         L += ["", "## 集計", "データなし（採用した開催日がありません）"]
         return "\n".join(L) + "\n"
-    L.append(f"\n集計対象: {r['n_days']}日・{r['n_races']}R・{r['n_horses']}頭")
+    hm = r.get("hit_mode", q.mode_hit)
+    head, word = oe_head(hm), hit_word(hm)
+    L.append(f"\n集計対象: {r['n_days']}日・{r['n_races']}R・{r['n_horses']}頭"
+             + (f"（バイアス好走の対象 = 人気の分かる馬 {r['n_subject']}頭）" if hm == "bias" else ""))
+    if hm == "bias" and r["n_subject"] == 0:
+        L.append("- 注意: 人気の分かる馬がいないので、バイアス好走では集計できません（好走の定義を「3着以内」にしてください）")
 
-    L += ["", "## 脚質・枠"]
-    L.append("- 7割ルール（3着内の馬のうち4角「前」の割合。70%以上 = 前有利・30%以下 = 差し有利）: " + "／".join(
-        f"{x['label']} {x['verdict']}" + ("" if x["ratio"] is None else f"（前 {x['ratio'] * 100:.0f}%・3着内 {x['n']}頭）")
+    L += ["", f"## 脚質・枠（好走の定義: {HIT_LABELS[hm]}）"]
+    L.append(f"- 7割ルール（{word}の馬のうち4角「前」の割合。70%以上 = 前有利・30%以下 = 差し有利）: " + "／".join(
+        f"{x['label']} {x['verdict']}" + ("" if x["ratio"] is None else f"（前 {x['ratio'] * 100:.0f}%・{word} {x['n']}頭）")
         for x in r["rule7"]))
-    L += _md_table(["区分"] + OE_HEAD, [[f"4角 {x['label']}"] + _oe_cells(x) for x in r["pos"]["rows"]]
+    L += _md_table(["区分"] + head, [[f"4角 {x['label']}"] + _oe_cells(x) for x in r["pos"]["rows"]]
                    + [[f"枠 {x['label']}"] + _oe_cells(x) for x in r["waku"]["rows"]])
     L.append(f"（4角: データあり {r['pos']['cover'][0]}R / 全 {r['pos']['cover'][1]}R。枠は12頭立て以上 {r['waku']['cover'][0]}R）")
 
@@ -1558,7 +1909,7 @@ def to_markdown(an: Analysis) -> str:
         if not rows:
             L.append("データなし")
             continue
-        L += _md_table(["指数"] + OE_HEAD + ["データ"],
+        L += _md_table(["指数"] + head + ["データ"],
                        [[x["label"] + ("" if x["main"] else "（参考）")] + _oe_cells(x) + [f"{x['cover'][0]}/{x['cover'][1]}R"]
                         for x in rows])
         none = [x["label"] for x in r[key] if x["nodata"]]
@@ -1572,13 +1923,13 @@ def to_markdown(an: Analysis) -> str:
     elif j["cover"][0] == 0:
         L.append("データなし")
     else:
-        L += _md_table(["区分"] + OE_HEAD, [[f"象限 {x['label']}"] + _oe_cells(x) for x in j["quad"]]
+        L += _md_table(["区分"] + head, [[f"象限 {x['label']}"] + _oe_cells(x) for x in j["quad"]]
                        + [[f"縦軸 {x['label']}"] + _oe_cells(x) for x in j["vert"]])
         L.append(f"（データあり {j['cover'][0]}R / 全 {j['cover'][1]}R）")
 
     for title, key in (("血統: 父タイプ", "sire"), ("血統: 母父タイプ", "bms")):
         L += ["", f"## {title}（最低母数を満たすもの・O/E の高い順）"]
-        L += _md_table(["系統"] + OE_HEAD, [[x["label"]] + _oe_cells(x) for x in r[key]]) if r[key] else ["データなし"]
+        L += _md_table(["系統"] + head, [[x["label"]] + _oe_cells(x) for x in r[key]]) if r[key] else ["データなし"]
 
     for title, key in (("掛け合わせ 2軸", "cross2"), ("掛け合わせ 3軸（枠×脚質×指数1〜3位）", "cross3")):
         c = r[key]
@@ -1587,7 +1938,7 @@ def to_markdown(an: Analysis) -> str:
             L.append("データなし")
             continue
         both = bool(c["bottom"])
-        L += _md_table(["組み合わせ"] + OE_HEAD, [[("▲ " if both else "") + x["label"]] + _oe_cells(x) for x in c["top"]]
+        L += _md_table(["組み合わせ"] + head, [[("▲ " if both else "") + x["label"]] + _oe_cells(x) for x in c["top"]]
                        + [["▼ " + x["label"]] + _oe_cells(x) for x in c["bottom"]])
         if both:
             L.append("（▲ = O/E 上位・▼ = O/E 下位）")
@@ -1600,4 +1951,6 @@ __all__ = ["VERSION", "CACHE_FILE", "CACHE_META", "INDICATORS", "STRIDE_MAIN", "
            "analyze", "apply_picks", "relaxed", "conditions", "scope_mask", "to_markdown", "condition_lines", "class_kind",
            "class_tier", "dist_band", "front_limit", "precip_bin", "measure", "load_weather", "find_weather_files",
            "parse_weather_value", "parse_weather_text", "split_color", "weather_kind_of", "load_jockey_matrix", "verdict",
-           "similarity", "wind_limits", "rank_col", "all_columns", "fmt", "fmt_g"]
+           "similarity", "wind_limits", "rank_col", "all_columns", "fmt", "fmt_g", "pct", "HIT_MODES", "HIT_LABELS",
+           "HIT_DESCRIPTIONS", "EXTREME_REAR_C4", "BASELINE_MIN_N", "HEAD_BANDS", "Baselines", "bias_hits", "head_band_codes",
+           "oe_head", "hit_word", "CROSS2", "CROSS3", "cross_context"]
