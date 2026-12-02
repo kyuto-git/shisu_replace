@@ -30,6 +30,9 @@ TARGET frontier JV で出力した過去レースCSVに外部指数を付け、�
 - **近5走の要約条件（2026-11-17〜）**: 馬ごとの過去走の履歴（§3.11 と同じもの）から、600日以内の直近5走のうち「同じ芝・ダ・距離差200以内」「同じ場所・同じ芝・ダ」の走の最高着順を `近5走同条件`・`近5走同場`（連対あり / 3着あり / 4着以下）にする。過去側は replace、出馬表側は build_db（§3.13）
 - **指数を使わない family（条件のみ。2026-11-17〜）**: `tail="NONE"` の family は、末尾に指数の部品を付けず部品の値だけでキーを作る。指数に依らないので、集計・採点・照合・逆引きは地域ごとの基準の master 1本（タイムM → 対戦M → 先頭）で1回だけ行い、指数の名前は「条件のみ」（`indicators.CONDITION_ONLY`）で出す。成績表は `agg_csv/agg_master_{地域}_条件のみ.csv.gz`（§3.14）
 - **SP・ST の3着内基準値と基準比の条件（2026-11-18〜）**: 条件（芝ダ × クラス13区分 × 馬場区分 × 場所区分 × 距離帯）ごとの「3着馬の SP指数・ST指数の水準」を基準値マスタ `shisu/data/index_baseline_SP.csv`・`index_baseline_ST.csv` に持ち、前走の指数と前走の条件の基準値の差（`前走SP基準比`・`前走ST基準比`）、過去SP・ST の8指数と今走の条件の基準値の比較（`過去SP今走基準比`・`過去ST今走基準比`）、`過去SP_3走平均`・`過去ST_3走平均` のレース内順位（`過去SP3走順`・`過去ST3走順`。キーでは帯 `SP3走1~5位` など）の6条件にする。基準値マスタは replace が結果指数から直近の年を重く（年度減衰 0.65）作り直す。過去側は replace、出馬表側は build_db が同じ関数で付ける（§3.15・§3.16・§4.11）
+- **想定の馬場状態は4区分で保存（2026-12-02〜）**: `past_perf_settings.json`・`entries_out/past_perf_baba.json` は 良 / 稍 / 重 / 不（と auto・前の形の 稍・重）で持つ。過去SP・ST の計算（段階①）は計算の直前に3区分（良 / 稍・重 / 不）へ丸め、3着内基準値（build_db）は4区分のまま 芝 = 良 / 良以外・ダ = 良稍（良・稍）/ 重不良（重・不）で引く。calc に「ダ=重」と1回書けば、引数なしの build_db が 重不良 の側で引く（§3.3・§3.11・§3.16・§4.9）
+- **照合（xjoin）の一括照合と区分の列（2026-12-02〜）**: build_db は、候補 (結合データ, family, 指数) をまとまりごとに一時テーブルへ入れて成績表と1回の JOIN で引く（成績表が大きいときは、先に「要る行だけの写し」を作る）。照合結果は (レース, 馬番, 指数, family, キー, 集計表) で一意にし、事前に計算した区分 `hit_cat`・`low_tail_cat` と索引を持つ。行は1行も削らない。画面は、条件ヒット馬を区分のある行だけの SQL で、WEDGE 一覧を GROUP BY・ORDER BY … LIMIT で、CSV を逐次に返す（§3.4・§3.5・§4.6）
+- **馬場バイアス調査 /bias（2026-12-02〜）**: 基本CSV・レース印（気象3種を含む）・外部指数の順位・騎手マトリクスから1頭1行の表（`master_csv/__bias_cache__.csv.gz`）を作り、当日の条件に似た過去の開催日を探して、脚質・枠・指数上位・騎手・血統・掛け合わせの O/E を出す。DB・master・成績表は使わない（§3.17・§4.12）
 - **成績表の持ち方（2026-11-10〜）**: aggregate は master 1本（地域×指数）につき1ファイル `agg_csv/agg_master_{地域}_{指数名}.csv.gz` に、family・スキーム・オッズ帯の成績表を縦に並べて書く（旧版は1表1ファイルで、数千 family × 33指数で数十万ファイル・140GB 超になった）。既定でコンパクト化（区分・WEDGE の上位・layer A・件数30以上の行だけ）。build_db は1表ずつのテーブルを作らず unified_all に直接入れる（§3.2・§3.4）
 - **キーの型 = family**: 部品（コース・重量種別・クラス名・枠番グループ・騎手・芝・ダ・場所・距離・芝(内・外) と 22条件・外部レース印の前走条件4種・近5走の要約2種・基準比と過去SP/ST 3走順の6種）＋末尾の指数の部品（指数順位 / 指数順位帯 s1・s2 / 偏差値帯 / なし（条件のみ））。初期セットは 49 の型（83 family・スキーム込み 129 通り。§5.3）。`screen_families.py` で全掛け合わせ候補を採点して選んだ `selected_families.json` があれば、初期セットの代わりにそれを使う（集計・DB・照合・画面）
 - 順位帯（指数順位・前走着順・前走人気・前走上がり3F順で共通）は **s1 = 1 / 2~3 / 4~5 / 6~9 / 10~（排他）、s2 = 1~3 / 1~5 / 6~（重なりあり。2位は 1~3 と 1~5 の両方）**
@@ -62,7 +65,7 @@ shisu_replace/
 ├─ racing.db    SQLite                            ├─ selected_families.json / screening_report.csv（screen_families の出力）
 ├─ condition_notes.json  危険条件メモ（/entries/drill で書く。DB の外。`NOTES_PATH` で場所を変えられる。§4.8）
 ├─ result_indices/  入力: 結果指数（SP指数 SP*.csv・speed*.zip／ST指数 st_se*.csv・st_se*.zip。`RESULT_INDICES_DIR`。§4.9）
-├─ race_marks/  入力: TARGET の外部レース印CSV 5種（member*.csv・time*.csv・pace*.csv・cushion*.csv・moistureG*.csv。`RACE_MARKS_DIR`。§4.10）
+├─ race_marks/  入力: TARGET の外部レース印CSV 5種（member*.csv・time*.csv・pace*.csv・cushion*.csv・moistureG*.csv。`RACE_MARKS_DIR`。§4.10）＋ 気象3種（avg_wind_speed*.csv・temperature*.csv・precipitation*.csv。/bias だけが読む。§4.12）
 ├─ past_perf_settings.json  過去SP・ST指数の想定馬場状態（/ingest で選んだ値。`PAST_PERF_SETTINGS`。§4.9。calc が実際に使った想定は entries_out/past_perf_baba.json）
 ├─ replace_csv/ processed_*（normal family のキーの確認用。--processed のときだけ）
 ├─ ingest_in/ ingest_out/  指数の取得の入力・出力（§3.6）
@@ -127,6 +130,7 @@ entries_in/*.csv（マイニング値だけの出馬表1本でよい） ＋ ext_
   /entries/wedge レース別 WEDGE 一覧（全馬 × 該当する全キー。CSV ダウンロード /entries/wedge.csv）
   /entries/drill 逆引き（条件に当たった過去の馬を master_csv から。CSV は /entries/drill.csv）・危険条件メモ（POST /entries/note）
   /ingest        外部指数の取得（[D]）・raw_csv の統合（§3.9）
+  /bias          馬場バイアス調査（DB を使わない。基本CSV・race_marks/・ext_indices/・騎手マトリクス → master_csv/__bias_cache__.csv.gz。Markdown は /bias.md。§3.17）
 
 [D] 外部指数の取得（ingest.py / /ingest）
 ベースCSV（TARGET: レースID(新), 日付S, 枠番, 馬番, ワーク1）
@@ -224,7 +228,10 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entrie
 | `past_perf_indices.py` | 結果指数（SP指数・ST指数）→ 過去3走／5走の平均・最高の8指数。結果ファイルの探索と読み込み（`find_result_files`・`load_results`）・計算に使う列（`target_frame`）・履歴（`history_rows`・`History`）・対象の走の決め方（`select_runs`）・値（`aggregate`）・`compute`・履歴のキャッシュ（`get_history`）・想定馬場状態の設定（`load_settings`・`save_settings`）・近5走の要約条件（`recent_form`。`History.all_runs`・`form_runs`）・前走の走を引く `History.run_at`・履歴の表 `history_frame`（§3.11・§3.13・§3.16・§4.9） |
 | `baselines.py` | SP指数・ST指数の3着内基準値。セルの部品（`race_class`・`generation`・`lookup_class`・`track_of`・`place_group`・`dist_band`・`cell_keys`）・表と引き方（`Baseline.lookup`: L1 → L2 → L3。`parse_csv`・`load`・`load_tables`）・master_csv/ への写しと記録（`snapshot`・`save_meta`・`load_meta`・`load_for_master`）・生成（`samples_from_history`・`build_rows`: 上位1/3カット・年度減衰・縮約。`to_csv_text`・`update_from_history`）・条件（`prev_label`・`now_label`・`today_parts`・`conditions`）・CLI（`python -m shisu.baselines [--update]`）（§3.15・§3.16・§4.11） |
 | `wedge.py` | WIN・EDGE・WEDGE・年度加重 adjusted_WEDGE |
+| `bias.py`・`bias_web.py` | 馬場バイアス調査（/bias。§3.17）。`bias.py` = 気象3種のローダ（`load_weather`・`parse_weather_value`）・騎手マトリクス（`load_jockey_matrix`）・1頭1行の表の構築とキャッシュ（`build_frame`・`save_cache`・`load_cache`・`Store`）・検索（`Query`・`search`・`relaxed`）・集計（`aggregate`・`analyze`）・Markdown（`to_markdown`）。Flask に依らない。`bias_web.py` = Blueprint `bias`（`GET /bias`・`GET /bias.md`） |
 | `ingest/`・`yasui_extractor.py` | 外部指数の取得（§3.6・§3.7） |
+
+`matching.py` の追加（2026-12-02〜）: `entry_candidates(row, bases, families)`（1頭の照合の候補 (指数, family, キー) を照合の順に返す。その場照合 `iter_hit_rows` と build_db の一括照合で共通。同じ (順位, 偏差値帯) の指数どうしではキーを作り直さない）・`XJOIN_COLUMNS`（= `HIT_COLUMNS` + `hit_cat`・`low_tail_cat`）・`hit_record`・`hit_cats`（画面の `hit_category`・`low_tail_category` と同じ判定）・`hit_cats_many`・`rules_digest`（区分の規則 `classify.rule_settings()` のハッシュ）・`horse_values`。`config.py` の追加: `jockey_matrix_path()`（`SHISU_JOCKEY_MATRIX`）・`bias_cache_dir()`（= `master_dir()`）
 
 ---
 
@@ -311,7 +318,7 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entrie
   - `--ext-dir`（既定 `ext_indices/`。`SHISU_EXT_DIR`）、`--no-ext`（結合しない＝従来の動き）。出馬表が複数ファイルでも、同じ ext を各ファイルに付けてから従来どおり横結合する
 - **過去SP・ST の8指数（2026-11-17〜。§3.11）**: `past_perf_lookups` が、entries_in の全ファイルの各馬について `past_perf_indices.compute` で値を計算し、形式A の `ExtLookup`（レースID(新) → 値）にして ext の指数と同じ `attach_ext` に渡す（末尾に `過去SP_3走平均` などの列が足され、偏差値・順位・帯が付く。順位は値から）。計算した値は `ext_indices/past_sp_st/` のファイルより優先。ログは「外部指数 過去SP_3走平均 を 過去走の結果指数から計算して付けました（値のある馬 a/b）」
   - 履歴は `past_perf_indices.get_history`: `master_csv/__horse_perf_history__.csv.gz`（replace が書く）の印が、今の基本CSV・結果指数のファイル（名前と大きさ）と同じならそれを読む。違えば作り直して書き直す（`[INFO] …作り直します`）。基本CSV・結果指数が無く履歴のファイルだけあれば、それを使う。どちらも無ければ8指数は付けない（ほかの処理はそのまま）。2026-11-17 から履歴は結果指数が無くても作られる（近5走の条件用）ので、8指数を付けるのは履歴に結果指数のある走があるとき（`History.has_results`）だけ
-  - **想定の馬場状態**: `--baba-turf`・`--baba-dirt`（`auto`／`良`／`稍・重`／`不`。`稍重`・`不良`・`自動` も受ける。知らない値は終了コード2）。`auto` は出馬表の `馬場状態`（`馬場`）の列（無ければ指定なし＝段階②から）。値を指定すると、その芝・ダのレースは列より指定を優先する。省いたほうは設定ファイル `past_perf_settings.json`（/ingest の画面で選んだ値）、それも無ければ `auto`（`resolve_baba`。ログに「想定の馬場状態は 引数／設定ファイル／既定 から」）
+  - **想定の馬場状態**: `--baba-turf`・`--baba-dirt`（`auto`／`良`／`稍`／`重`／`不`。`稍重`（→ 稍）・`不良`（→ 不）・`自動`・前の形の `稍・重` も受ける。知らない値は終了コード2）。**指定は4区分のまま持つ（2026-12-02〜。`PP.norm_baba_choice`）**: 8指数の計算（`PP.resolve_baba`）は計算の直前に3区分（`PP.choice3`: 稍・重・稍・重 → 稍・重）へ丸めるので値は前と同じ。記録（`past_perf_baba.json`）・設定ファイルには 稍 と 重 を分けて残し、build_db がダートの基準値を 良稍／重不良 に引き分ける（前は 稍・重 に丸めて残したので、ダ=重 でも build_db は 良稍 の側で引いていた）。`auto` は出馬表の `馬場状態`（`馬場`）の列（無ければ指定なし＝段階②から）。値を指定すると、その芝・ダのレースは列より指定を優先する。省いたほうは設定ファイル `past_perf_settings.json`（/ingest の画面で選んだ値）、それも無ければ `auto`（`resolve_baba`。ログに「想定の馬場状態は 引数／設定ファイル／既定 から」）
   - **場所別の想定（2026-11-30〜。`--baba-place`・`resolve_baba_place`）**: `--baba-place 場所:芝=値,ダ=値`（`action="append"`。何回でも。片方だけ `東京:芝=良` も可。全角の ：＝，、・`ダート`・`turf`／`dirt` も受ける。値は `norm_baba_choice` = `良`／`稍・重`／`不`／`自動`（稍重・重・稍 は 稍・重、不良 は 不）。場所は JRA の10場（`PP.JRA_PLACES`）。書式・場所・値が違えば、何も書かずに終了コード2。`PP.parse_baba_place` は1組（`芝=値`）ずつ確かめて入れる: 同じ芝・ダを何回書いても（`ダ`・`ダート`・`dirt`・大文字も同じもの）最後の値で、途中の1組でも値・書式が違えば誤り）
     - 優先（各馬の 場所 と 芝・ダ。`PP.resolve_baba`）: ① 場所別の指定（auto 以外）→ ② 全体の指定（`--baba-turf`／`--baba-dirt`。auto 以外）→ ③ 出馬表の `馬場状態` の列（無ければ指定なし ＝ 段階②から）
     - 書かなかった (場所, 芝・ダ) は設定ファイル `past_perf_settings.json` の `by_place`（/ingest の画面で保存した値）。`京都:芝=自動` と書けば、保存してある値を外して全体に従う（`PP.merge_baba_place`）。一部の指数だけの差し替え（`--indicators`）では、設定ファイルではなく前の計算の記録（`entries_out/past_perf_baba.json` の `by_place`）に重ねる
@@ -319,7 +326,7 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entrie
   - **raw_csv/ の自動統合（2026-11-30〜）**: 過去SP・ST を計算する実行（`past_perf_lookups(…, raw_dir=)`）は、履歴（`PP.get_history`）を読む直前に `raw_merge.auto_merge(raw_dir, csv_dir)` を呼ぶ（§3.9。未統合のファイルが無ければ何もしない。統合すると基本CSVが変わるので、`get_history` が履歴を作り直す）。`--raw-dir`（既定は `--csv-dir` の隣の `raw_csv`。試しの `--csv-dir` で本物の raw_csv/ を取り込まない）、`--no-raw-merge`（統合しない）。`--mining-only`・過去SP・ST を含まない `--indicators`・`--no-past-perf` は履歴を読まないので統合もしない。**過去SP・ST の一部の指数だけの差し替え（`--indicators 過去SP_5走最高` など）も統合しない**（検証の指摘: 統合すると履歴が変わり、差し替えた指数だけが新しい履歴・ほかの指数は前の履歴の値になって、1つの統合ファイルの中で混ざる。未統合のファイルがあれば `[INFO] raw_csv/ に未統合のファイルが n 本ありますが、過去SP・ST の一部の指数だけの差し替えでは統合しません…` を出す）。8指数とも `--indicators` に書いた差し替え・全部の計算は統合する
   - `--result-dir`・`--csv-dir`・`--master-dir`（履歴の元と置き場所）、`--no-past-perf`（結果指数から計算しない。`ext_indices/past_sp_st/` にファイルがあれば、ほかの外部指数と同じにそこから付く。それも付けないなら `--no-ext` か、そのフォルダを消す）。`--indicators 過去SP_3走平均,…` の差し替えでも計算する。`--mining-only`（タイムM・対戦M だけ）は履歴も結果指数も読まない
   - 計算に失敗しても（読めない基本CSV など）ほかの指数の処理は続け、終了コード1
-  - **使った想定の記録（2026-11-18〜。場所別は 2026-11-30〜）**: 過去SP・ST を計算したら、その想定（全体の 芝・ダ と場所別）を `entries_out/past_perf_baba.json`（`PP.save_used_baba`。`{"baba_turf": …, "baba_dirt": …, "by_place": {場所: {"turf": …, "dirt": …}}}`。§4.9）に残す。build_db が今走の基準値を引くときの既定になる（§3.4）。過去SP・ST を計算しなかった全部の計算（`--no-past-perf`・履歴なし）では消す。`--mining-only` など 過去SP・ST を計算し直さない差し替えでは触らない。一部の指数だけの差し替え（`--indicators 過去SP_5走最高` など）では、省いた想定はこの記録（前の計算の想定）→ 設定ファイル → auto の順（差し替えない指数は前の想定の値のままなので、想定を混ぜない）。8指数の一部だけを前と違う想定（全体か場所別のどちらかが違う。`by_place` も比べる）で計算し直したときは `[WARN]` を出して記録は前のまま（8指数とも指定したとき・記録が無いときは書く）
+  - **使った想定の記録（2026-11-18〜。場所別は 2026-11-30〜）**: 過去SP・ST を計算したら、その想定（全体の 芝・ダ と場所別）を `entries_out/past_perf_baba.json`（`PP.save_used_baba`。`{"baba_turf": …, "baba_dirt": …, "by_place": {場所: {"turf": …, "dirt": …}}}`。§4.9）に残す。build_db が今走の基準値を引くときの既定になる（§3.4）。過去SP・ST を計算しなかった全部の計算（`--no-past-perf`・履歴なし）では消す。`--mining-only` など 過去SP・ST を計算し直さない差し替えでは触らない。一部の指数だけの差し替え（`--indicators 過去SP_5走最高` など）では、省いた想定はこの記録（前の計算の想定）→ 設定ファイル → auto の順（差し替えない指数は前の想定の値のままなので、想定を混ぜない）。8指数の一部だけを前と違う想定（全体か場所別のどちらかが違う。`by_place` も比べる。比べるのは 過去SP・ST の値に効く3区分 `PP.baba_record3`: 稍 と 重・前の形の 稍・重 の違いは値に効かないので「違う想定」に数えず、記録を新しい値に書き換える。2026-12-02〜）で計算し直したときは `[WARN]` を出して記録は前のまま（8指数とも指定したとき・記録が無いときは書く）
 - 指数列は台帳で検出し正式名にする（`GoldAirplane→Gold`、`マイニング値→タイムM`、`対戦型マイニング値→対戦M`、`先行力→先行` など）
 - 各指数列の直後に `X_偏差値, X_偏差値帯, X_順位, X_順位帯_s1, X_順位帯_s2` を挿入。計算は過去側と同じ `compute_indicator`。`X_順位帯_s2` は重なる帯を「・」でつないだ表示用（例 `1~3位・1~5位`。キーは帯ごとに作る）
 - 順位は元ファイルの順位列を優先する。対応の付け方: ①明示列（`マイニング順位`・`対戦型マイニング順位`・`{列}順位`）→ ②指数列の**すぐ右**にある `指数順位N`（TARGET の並び）→ ③N 番目の枠（指数を読み込んでいない枠の見出し `指数N` も1枠と数える）→ ④指数が1種類なら無印 `指数順位`。どれも無ければ同値同順位で計算し `[INFO]` を出す
@@ -364,13 +371,22 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entrie
   - **基準比・過去SP/ST 3走順（2026-11-18〜。§3.16）**: `entries_baselines()` が (基準値の表, 芝の想定, ダの想定) を用意し、`normalize_entries_df(raw, inner, marks, history, tables, baba_turf, baba_dirt)` が過去側と同じ `baselines.conditions` で6列を付ける。基準値は `baselines.load_for_master`（replace の記録 `__index_baseline__.json` があれば master_csv/ の写しだけ、無ければ基準値マスタ）。過去SP・ST の値と順位は、出馬表の列（calc_entry_hensachi が付けた `過去SP_3走平均`・`過去SP_5走平均`・`過去SP_3走最高`・`過去SP_5走最高`・`過去SP_3走平均_順位` と ST の同じ列。`entry_perf_values`。空・0 は値なし）から取る。今走の部品（芝ダ・距離・クラス・年限定・馬場状態・場所・馬）は、列を正規化で書き換える前の元の列から（`baselines.today_parts`）。想定の馬場は 引数 → calc_entry_hensachi が 過去SP・ST の計算に使った想定（`entries_out/past_perf_baba.json`。§3.3）→ `past_perf_settings.json` → `auto` の順（ログに `[INFO] 3着内基準値: SP n セル・ST n セル／今走の馬場の想定 …`。**場所別の想定（2026-11-30〜）も同じ順**: `--baba-place` で書いた (場所, 芝・ダ) はその値、書かなかったものは calc の記録の `by_place`（記録があれば。前の形の記録は場所別なし）→ 記録が無ければ設定ファイルの `by_place`。`entries_baselines(…, baba_place=)` が (表, 芝, ダ, use_perf, 場所別) を返し、`normalize_entries_df(…, baba_by_place=)` → `baselines.conditions(…, baba_by_place=)`。ログの末尾に `／場所別: 東京(芝 不・ダ 重), 京都(芝 良)`（calc の記録から来たものが残っていれば `（calc_entry_hensachi が使った想定）`）。calc と同じ想定で引くので、calc にだけ `--baba-turf` を付けても、過去SP・ST の値の選び方と基準値の馬場区分が食い違わない）。replace を `--no-past-perf` で回した master（記録の `past_perf` が false）のときは、出馬表の 過去SP・ST の列があっても 今走基準比・3走順 を付けない（master と同じ。`[INFO] …出馬表にも 今走基準比・過去SP/ST 3走順 は付けません`）
   - 照合する指数の名前は `match_bases`（出馬表の指数 ＋ 条件のみの family があれば「条件のみ」）。条件のみの family は base = 「条件のみ」で1頭につき1回だけ照合する（指数の数だけ同じ行を作らない）。`--mining-only`／`--indicators` の一部の作り直しは指定した指数の行だけを入れ替えるので、条件のみの行はそのまま残る（キーの部品・条件が変わっていれば `plain` の違いで全部の照合になる）
   - unified_all が無い・旧形式なら xjoin を作らず終了コード1
-  - **照合（xjoin）のメモリ（2026-11-14〜）**: 全部の照合（`build_xjoin`）も一部の作り直し（`refresh_xjoin`）も `insert_hits` を通る。メモリに持つのは、INSERT 待ちの行（`XJOIN_BATCH` 5,000行まで）と照合のキャッシュ（`HitCache`: `XJOIN_CACHE_LIMIT` 20,000件・`XJOIN_CACHE_ROWS` 50,000行まで）だけで、family・指数・馬の数に依らない
-    - `shisu.matching.iter_hit_rows` がヒット行を `HIT_COLUMNS` の順のタプルで1行ずつ返し、`insert_hits` が 5,000行たまるごとに `executemany` する（旧版は `match_entry_row` で1頭ぶんを dict のリストにしてから INSERT していた。数千 family × 34指数だと1頭で数十万回の照合・数十万行）
-    - キャッシュの上限は `HitCache.put` が**照合1回ごと**に見る（件数が上限に達した・行数が上限を超えるなら空にしてから入れる。上限より大きい1件はそれだけを持つ）。旧版は馬1頭を回し終えてから `len(cache) > XJOIN_CACHE_LIMIT` を見ていたので、1頭の途中で数十万件まで膨らんだ。ふつうの dict を渡した `match_entry_row` も件数の上限（`matching.CACHE_MAX_KEYS`）は守る。画面のその場照合（`collect_hits`）も `HitCache`
-    - `main` は出馬表のテーブル（`load_entries_tables`・`build_entries_all`）を確定したあと、照合の前に `gc.collect()` を呼ぶ（正規化に使った DataFrame を手放す）
-    - 出力は旧版と同じ（行の順まで）。進み具合は `[xjoin] {テーブル}: i/n 頭, hits …` を50頭ごと（`XJOIN_PROGRESS_EVERY`）
-    - **トランザクションは分けていない**（出馬表のテーブルごとに BEGIN → DELETE／DROP・CREATE → INSERT → 記録 → commit の1つ。途中で止まれば前の照合結果と記録に戻る、という `--mining-only` の保証のため）。SQLite は大きいトランザクションをメモリではなく WAL ファイル（ディスク）に書くので、メモリのピークには効かない（下の実測）。ディスクは書き換えたページのぶん（一部の作り直しで約220MB）要る
-    - 実測（2026-11-14。合成のストレス DB: 4,635 family・34指数・6頭・照合 146万回・unified_all 134万行）: 全部の照合 旧 92.3秒・最大 RSS 1,555MB → 新 71.3秒・126MB（xjoin 155万行は行の順まで同じ）。一部の作り直し（タイムM・対戦M＋安井8指数）は 20.6秒・124MB・WAL の最大 221MB。旧版のメモリは1頭ぶんの行数に比例するので、実データ（4,868通り・34指数。ユーザーの環境で Exit 137）ではこれより大きい
+  - **一括照合（2026-12-02〜。`insert_hits`・`match_chunk`・`build_extract`）**: 全部の照合（`build_xjoin`）も一部の作り直し（`refresh_xjoin`）も `insert_hits` を通る。それまでは、候補（1頭 × 指数 × family のキー）1つにつき1回の `SELECT … ORDER BY 複勝率_val DESC, 連対率_val DESC LIMIT 50` を、馬の順に数百万〜数千万回発行していた（`matching.iter_hit_rows`。画面のその場照合は今もこれ）。成績表が 100GB 級だと、索引と行をばらばらの場所から読む待ちが時間のほとんどを占める（ユーザーの実データ: 111GB・1.82億行・690 family で `--entries-only` が約3時間・照合結果 4,532万行）
+    - **まとまりごとの一括 JOIN**（`match_chunk(con, cands, source, has_cats, limit)`）: 馬を順に読み、候補 `(指数, family, キー)`（`matching.entry_candidates`）を集めて、重複の無い候補が `XJOIN_CHUNK`（100,000。`SHISU_XJOIN_CHUNK`）件になるごとに（1頭の途中でも）、(結合データ, family, 指数) の順に並べて一時テーブル `temp.xj_want(cid, k, f, i)` に入れ、`FROM temp.xj_want c CROSS JOIN {成績表} s ON s."結合データ" = c.k AND s."family" = c.f AND s."indicator" = c.i ORDER BY c.cid, s."複勝率_val" DESC, s."連対率_val" DESC, s.rowid` の1回で引く。候補ごとに先頭 `DEFAULT_LIMIT`（50）行を取る。同じ候補を何頭ぶんも引かない
+    - **従来の SELECT と同じ行・同じ順**: 従来の `ORDER BY 複勝率_val DESC, 連対率_val DESC LIMIT 50` の同点は、索引 `idx_unified_match` を引いた順 ＝ 成績表の rowid の順（SQLite は LIMIT つきの並べ替えを、並べ替えの列＋通し番号の一時索引で行う）。一括 JOIN は `s.rowid` を最後の並べ替えの列にして同じ順にする。値なし（NULL）は最後。テストで、同点が50行目の境目にまたがるキー・値なし・51行以上を、従来の関数（`matching.query_hit_rows`）と突き合わせている
+    - **書く行の順**は従来と同じ（馬 → 指数 → family → キー → 上の順）。照合のあと、馬ごとに候補の順に並べ直して書く
+    - **一意化**: 同じ馬（レースID(新/馬番無)・馬番）・指数・family・キー・集計表（テーブル名）の行は最初の1行だけ書く（画面の `dedupe_hits` と同じ同一性。同じキーが2つのスキームから出る family・成績表に同じ集計表の行が2つあるとき・出馬表に同じ馬が2行あるときに、従来は同じ行を2回書いていた）。出馬表に同じ馬が2行以上あるときだけ、行をまたいで見分ける
+    - **区分の列**: 各行に `hit_cat`・`low_tail_cat`（`matching.hit_cats` ＝ 画面の `hit_category`・`low_tail_category` と同じ関数。区分は成績表の行だけで決まり、馬に依らない）。ベクトル版（`classify_frame`）は結合データの文字列の処理が同じだけかかり速くならなかったので、1行版をそのまま通す
+    - **成績表の写し（`build_extract`。`temp.xj_ext`）**: 成績表が `XJOIN_EXTRACT_MIN_ROWS`（500万行。`SELECT MAX(rowid)`）以上のとき（`SHISU_XJOIN_EXTRACT=1`／`0` で強制）、照合の前に ① 全部の馬の候補を重複なしで `temp.xj_cand`（主キー (k, f, i) ＝ 照合の索引の順）に集め ② 索引 `idx_unified_match` だけをその順に1回たどって当たる行の rowid を `temp.xj_uid` に集め（行の本体は読まない。`COVERING INDEX`）③ 行の本体を rowid の順に1回だけ読んで `temp.xj_ext(uid = もとの rowid, 結合データ, 成績の列…, hit_cat, low_tail_cat)` に写し（区分もここで1行につき1回）、索引 (結合データ, family, indicator) を作る。照合（上の一括 JOIN）は、この小さな写しに対して行う。行の番号をそのまま持つので、同点の並びも同じ
+      - ねらい: 同じ行を何頭ぶんも読み直さない・索引も行も前から後ろへ1回ずつ読む（ばらばらの読み込みを、まとまった読み込みに替える）
+      - 写しは SQLite の一時ファイル（`SQLITE_TMPDIR`・`TMPDIR`・`/var/tmp`・`/tmp`）に置く（メモリではない。`PRAGMA temp_store` が 2 ＝ メモリなら作らない）。行数 × `XJOIN_EXTRACT_ROW_BYTES`（800）× 1.2 の空きが無ければ作らず、`[WARN] …写しを作らずに unified_all を直接引きます（結果は同じ。時間はかかります…）` を出して直接引く。ログ `[xjoin] {表}: 候補 n 件（重複なし m 件）に当たる成績表の行 u 行を写しました（x 秒）`
+    - **メモリ**: 持つのは、まとまり1つぶんの候補とそのヒット行・INSERT 待ちの `XJOIN_BATCH`（5,000）行・馬1頭ぶんの「もう書いた行」の集合。一時テーブルは終わり（例外のときも）に消す（`_drop_temp`）。`main` は出馬表のテーブルを確定したあと、照合の前に `gc.collect()` を呼ぶ
+    - **索引**（`_create_xjoin_indexes`。INSERT のあとに作る）: `idx_{表}_race`（レースID(新/馬番無)）・`idx_{表}_cat`（レースID(新/馬番無), hit_cat, low_tail_cat ＝ 条件ヒット馬の絞り込み）・`idx_{表}_wedge`（レースID(新/馬番無), odds_mode, base, 馬番, adjusted_WEDGE, WEDGE ＝ WEDGE 一覧の集計。依頼の4列に、集計に使う2列を足して、集計では行の本体を読まないようにした）
+    - **記録と一部の作り直し**: 照合結果の記録（`xjoin_record`）に `rules`（区分の規則のハッシュ）を足した。`partial_blocker` は、記録の `rules` が今と違えば「区分の判定規則が変わっています」で全部の照合に切り替える（ほかの指数の行の区分も付け直す）。`refresh_xjoin` は、テーブルの列が `XJOIN_COLUMNS` と違えば None（＝ 前の版の形の照合結果は、`--mining-only` でも最初の1回は全部作り直す）
+    - **トランザクションは分けていない**（出馬表のテーブルごとに BEGIN → DELETE／DROP・CREATE → INSERT → 索引 → 記録 → commit の1つ。途中で止まれば前の照合結果と記録に戻る）。WAL は書き換えた行のぶん大きくなる
+    - 進み具合は `[xjoin] {テーブル}: i/n 頭, hits …` を50頭ごと（`XJOIN_PROGRESS_EVERY`）
+    - 実測（2026-12-02。合成のストレス DB: 4,635 family・34指数・6頭・候補 146万件・unified_all 134万行・全部メモリに載る大きさ）: 従来 73〜75秒・最大 RSS 127MB → 一括照合（直接）44〜50秒・435MB／写しを作る経路 62〜68秒・423MB。照合結果 155万行は従来と行の順まで同じ。**この大きさでは読み込みの待ちが無いので、差は Python の手間のぶんだけ**（内訳: 区分の判定が約半分）。ねらいの「ばらばらの読み込みを減らす」効果は、メモリに載らない大きさの成績表でしか出ないので、実データでの時間は未確認（§9 の83）
+    - 2026-11-14 の「1行ずつ INSERT・上限つきのキャッシュ `HitCache`」は、画面のその場照合（`collect_hits`・`matching.iter_hit_rows`）に残っている
   - レースID(新) が無い出馬表は「日付_場 R」をレースの識別子にする。旧形式の出馬表（`X_順位帯_s1` が無い）は警告
 
 ### 3.5 app.py（Flask）
@@ -420,6 +436,7 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entrie
     - 列（27列）: 枠・馬番・馬名・騎手・元区分・指数数・指数（末尾）・パターン・オッズ帯・地域・結合データ（代表）・件数・率・回収値・WEDGE・年数・危険条件メモ / 調査。件数・結合データ・「調査」は代表の行の `/entries/drill`、指数名のタグはその指数の行の `/entries/drill` を別タブで開く（絶対軸の基準の指数は太字。メモのある指数は枠と `title`）
     - 並び・表示の上限（`spread_cap`・`HITS_VIEW_LIMIT`）・`xonly=1` の絞り込みは4区分の表と同じ。4区分の表・馬ごとの該当数・消優勢の判定には入れない（判定は変えていない）。冗長な「通常」の除外・負の相関の除外はしない（オッズ帯が違えば別の行）。`/entries/wedge`・CSV は変えていない
   - **指数クロス好走馬**（`axis_cross`）: 馬ごとに、絶対軸・軸候補の行がある指数（base）を数える。`xmin`（既定2）指数以上、`xa`・`xb` を指定したときはその両方で軸の馬を一覧にする（軸に当たった指数ごとの 絶対軸/軸候補 の行数。穴の軸に当たった指数は赤字）。`xonly=1` で4区分の表を該当馬だけにする。引数は出馬表の指数クロスと共通（`cross_request`。hits では `xc` は使わない）
+  - **区分のある行だけを SQL で取り出す（2026-12-02〜。`collect_hits(…, cats_only=True)`・`xjoin_state`）**: 照合結果に区分の列があり（`fast`）、その区分が今の規則で計算したもの（照合結果の記録の `rules` が `matching.rules_digest()` と同じ。`cats_ok`）なら、`SELECT * FROM {照合結果} INDEXED BY idx_{表}_cat WHERE "レースID(新/馬番無)" = ? AND (hit_cat != '' OR low_tail_cat != '') ORDER BY rowid` だけを読む（1レースの全行 ＝ 実データで約86万行を読まない）。`classify_hits` は `hit_category` のある行だけ、`special_hits` は `low_tail_category` のある行だけを使うので、4区分の表・条件特化ヒット・指数クロス・馬ごとの該当数・除外の行数は全行を読んだときと同じ（区分は読んだ行からもう一度 `hit_category` で判定する。区分の列は絞り込みにだけ使う）。区分の列が無い（前の版の照合結果）・`rules` が違う（classify の定数を変えたあと）・その場照合では、今までどおり全行を読む。どの経路も行の順は rowid（`ORDER BY rowid`）
 - `/entries/key`: WEDGE・adjusted_WEDGE・年数の列あり
 - **条件のみの family の行（2026-11-17〜）**: 指数の欄（base・indicator）が「条件のみ」の行として、条件ヒット馬の4区分の表・WEDGE 一覧（指数の絞り込み・「馬 × 指数」の列）・横断検索（指数の選択肢）に出る。区分の判定は指数の上限ゲートを掛けない（`_hit_rec` が indicator を渡す・横断検索のプリセットは `sql_condition(…, indicator_col="indicator")`）。条件特化ヒットには入らない。指数クロス好走馬・消し(2〜10倍未満) の指数数は、ほかの指数と同じに「条件のみ」を1つの指数として数える（§9 の56）。出馬表（/entries/race）の指数の列・指数クロスには出ない（順位・偏差値が無いため）
 - `/entries/wedge`（レース別 WEDGE 一覧。`/entries` のレース一覧・`/entries/race`・`/entries/hits` からリンク）: そのレースの全馬 × 照合で該当した全キー（条件ヒット馬と同じ照合結果。xjoin が無ければその場照合）を、**閾値で足切りせず**に並べる（ただし DB に入っている行だけ。aggregate をコンパクト化（既定）したときは、区分にも WEDGE≧0.70 にも入らず件数30未満の行は出ない。全部見るなら `--no-compact`）
@@ -427,6 +444,12 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entrie
   - 上に「馬 × 指数」の要約（その馬・指数で該当したキーの adjusted_WEDGE 最大／WEDGE 最大・該当数、馬ごとの adj 最大・adj 平均・WEDGE 最大・WEDGE 平均）。色: 1.00以上・0.80以上・0.62以上・0.50未満
   - 画面の並び（2026-11-12〜）: 見出し → オッズ帯・馬番・並べ替えの1行 → 「馬 × 指数」の表。指数・パターンのチェックボックスは `<details class="filters"><summary>指数・パターンの絞り込みを開く（指数 n 個を選択中 ／ パターン …）</summary>` の中（既定で閉じている。選択していても閉じたまま、数を見出しに出す。閉じていてもチェックは送信される）。「馬 × 指数」と全該当キーの表は `<div class="scroll tall">`（72vh）の中で見出し固定。要約の計算（`wedge_matrix`）と列は変えていない
   - 画面の表は先頭3000行まで。`/entries/wedge.csv` は同じ条件の全行（UTF-8 BOM 付き）
+  - **SQLite 側で絞り込み・集計・並べ替え（2026-12-02〜。`_wedge_data`・`_wedge_sql_ok`）**: 照合結果に区分の列がある（＝ 一括照合で作った。行が一意）ときは、1レースの全行を Python に読まない
+    - 絞り込み（`_wedge_where`）= `filter_wedge_hits` と同じ: オッズ帯（通常は `odds_mode` が normal・空・NULL）・指数 `base IN (…)`・パターン `family IN (…)`・馬番（`COALESCE(CAST("馬番" AS TEXT), 'None') = ?` ＝ `str(h.get("馬番"))`）
+    - 「馬 × 指数」（`wedge_matrix_sql`）: `GROUP BY 馬番, base` の `COUNT(*)`・`MAX(adjusted_WEDGE)`・`MAX(WEDGE)`（数でない値は `_numexpr` で NULL ＝ `_num` と同じ）を、絞り込んだ全行（WEDGE の低い行・値なしの行も）から。総件数はその合計。馬ごとの平均は `GROUP BY 馬番` の合計（Python の集約関数 `shisu_fsum` ＝ `math.fsum`）÷ 件数。**平均は足す順に依らない合計に変えた**（`wedge_matrix` も `sum` → `math.fsum`。それまでは行の並び（並べ替えの指定）で最後の桁が変わりえた。最大・該当数は変えていない）
+    - 全該当キーの表（`_wedge_order`）: `sort_wedge_hits` と同じ並びを `ORDER BY … LIMIT 3000` で（空欄は最後・同値は WEDGE → 馬番（`shisu_to_int` ＝ `to_int`）→ 指数・パターン・キー・集計表 → rowid）
+    - `/entries/wedge.csv`: 同じ `ORDER BY`（LIMIT なし）のカーソルから `WEDGE_CSV_CHUNK`（2,000）行ずつ返す（`Response(stream())`。全行をリストに持たない）。「区分」列は、`cats_ok` なら照合結果の `hit_cat`、そうでなければ `hit_category` で計算
+    - 使わない場合（全行を読む今までの経路。結果は同じ）: 区分の列の無い照合結果・その場照合・SQL に渡す値が `XJOIN_SQL_MAX_PARAMS`（900）を超える絞り込み・`app.XJOIN_SQL = False`（テストが2つの経路を突き合わせるのに使う）
   - 全該当キーの表にも「危険条件メモ / 調査」の列（2026-11-16〜。`年数` の右隣・`年の件数計` の左）。結合データ と「調査」は `/entries/drill`、「成績表」は今までの `/entries/key`（結合データの前方一致）を別タブで開く。CSV には列を足していない
 - `/entries/drill`・`/entries/drill.csv`・`POST /entries/note`: 逆引きと危険条件メモ（§3.10）
 - `/ingest`: 外部指数の取得（§3.6）
@@ -469,8 +492,8 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python build_db.py --entrie
   - ext_indices へのコピーは、この取得元だけ「今回のファイルにある馬は空欄でも今回の値」（`copy_to_ext(keep_old=False)`。空欄は「取れなかった」ではなく「対象の走が無い」なので、想定の馬場状態などを変えて計算し直したときに前の値を残さない。消した頭数をログに出す。今回のファイルに無い馬の行は残す）
   - ベースCSVが複数で列の名前が違っても（`馬名`／`馬名S`・`年齢限定`／`年限定`・`芝・ダ`／`芝ダ`）、行ごとに値のある列から読む（`past_perf_indices._col`。縦につないだ表の NaN を "nan" という馬名・年齢にしない）。列の注意書き（年齢限定・血統登録番号が無い など）はファイルごとに名前つきで出す
   - ベースCSVの `レースID(新)` がレース単位（16桁）なら、馬番を付けた18桁で TARGET 取込用CSV・マージ完全版を書く（16桁のままだと1レース1頭に潰れる）
-  - 画面: 「1. 取得元」の欄に「想定馬場状態（過去SP・ST指数用）」。全体の設定のプルダウン2つ（`baba_turf` 芝・`baba_dirt` ダ。選択肢は `自動（出馬表の列／無ければ指定なし）`（値 `auto`）/ `良` / `稍・重` / `不`。前に保存した値が選ばれている）。知らない値は 400。フォームを経ない POST（項目なし）は保存してある値
-  - **場所別の上書き（2026-11-30〜）**: 全体の設定の下に、JRA 10場それぞれの 芝・ダ のプルダウン（`baba_turf_東京`・`baba_dirt_京都` …。選択肢は `全体設定に従う`（値 `auto`）/ `良` / `稍・重` / `不`。`BABA_PLACE_OPTIONS`）。1場 = 1つの小さな箱（`<span class="bp" data-place="東京">`）で、横に並べて折り返す
+  - 画面: 「1. 取得元」の欄に「想定馬場状態（過去SP・ST指数用）」。全体の設定のプルダウン2つ（`baba_turf` 芝・`baba_dirt` ダ。選択肢は `自動（出馬表の列／無ければ指定なし）`（値 `auto`）/ `良` / `稍重`（値 `稍`）/ `重` / `不良`（値 `不`）。2026-12-02〜。それまでは 良 / 稍・重 / 不。前に保存した値が選ばれている。前の版で保存した `稍・重` が選ばれているときだけ、選択肢に `稍・重（前の設定）` を足す（`_with_legacy`。開いて実行しただけで別の値に変わらない））。知らない値は 400。フォームを経ない POST（項目なし）は保存してある値
+  - **場所別の上書き（2026-11-30〜）**: 全体の設定の下に、JRA 10場それぞれの 芝・ダ のプルダウン（`baba_turf_東京`・`baba_dirt_京都` …。選択肢は `全体設定に従う`（値 `auto`）/ `良` / `稍重` / `重` / `不良`。`BABA_PLACE_OPTIONS`。前の版の `稍・重` が残っている欄がある間は `稍・重（前の設定）` も出す）。1場 = 1つの小さな箱（`<span class="bp" data-place="東京">`）で、横に並べて折り返す
     - **今週の開催場を上に**（`week_places()`）: `entries_in/*.csv` と `ingest_in/base/*.csv` の (開催日, 場所) のうち、いちばん新しい開催日から `WEEK_SPAN_DAYS`（3）日以内の場所（土・日・月の3日開催まで）。場所は `場所` の列、無ければ レースID(新) の9〜10桁目の場所コード。その場の箱は `bp-week`（青）で上段に、ほかの場は `<details class="filters">`「ほかの場（n場）を開く」の中（上書きのある場があれば開いておき、見出しに「上書きあり: 京都」）。開催場が分からなければ10場をそのまま並べる。上書きのある箱は `bp-set`（橙）。読み方は取得元と同じ（`common.read_table`: cp932 → UTF-8。BOM なしの UTF-8 も。拡張子は大文字の `.CSV` も）。読んだファイルは (パス・大きさ・更新時刻) ごとに覚え、無くなったファイル・前の中身の覚えは次の表示で捨てる（ファイルが何百本あっても2回目からは読み直さない。`WEEK_FILE_MAX_BYTES`（20MB）を超えるファイル・読めないファイルは見ない。覚えの掃除と書き込みは `_PLACES_LOCK` の中: 画面を同時に開いても辞書の走査と重ならない）
     - フォームは印 `baba_place_shown=1` を送る（`form_baba_place`）。印があれば選んだとおり（全部「全体設定に従う」なら場所別なし）、印の無い POST（フォームを経ない）は保存してある `by_place`。知らない値は 400（`場所別の想定馬場状態: …`）
     - 実行のログ: `[INFO] 想定馬場状態（過去SP・ST指数用）: 芝 稍・重・ダ auto（全体: 芝 稍・重・ダ 自動 ／ 場所別: 東京(芝 良), 京都(ダ 不)）`（場所別があるときだけ括弧の中）
@@ -603,7 +626,7 @@ SP指数・ST指数は**レースのあとに確定する値**なので、その
      - 戻り値の段階の番号: 0 = 対象の走なし・1〜5 = 古馬戦の①〜⑤・11〜15 = 2歳戦・3歳限定戦の①〜⑤（`LIMITED_STAGE` = 10 を足す）
   - 馬場状態3区分（`baba3`）: 良 → `良`、稍・稍重・重 → `稍・重`、不・不良 → `不`、空・不明 → 空。今走・過去走の 芝・ダ／距離／馬場状態 が空なら、その条件を使う段階には当たらない
 - **値**（`aggregate`）: 対象の走（新しい順）の先頭3走・5走の平均（`Decimal` で計算し、小数第2位を四捨五入 `ROUND_HALF_UP` して小数第1位まで。`54.0` は `54`）と最高。例: 古い順に 65・48・50・55・52 なら 3走平均 52.3・5走平均 54・3走最高 55・5走最高 65。対象の走が無ければ空（指数としては 0 ＝ 欠損）。対象の走があるのに値が 0（丸めて 0）になったときは `0.1`（`ZERO_SUBSTITUTE`）にする（0 は欠損の印なので、そのままだと走のある馬が欠損に数えられ、欠損2頭でレースごと使えなくなる）
-- **今走の馬場状態**（`resolve_baba`）: 過去側は基本CSVの `馬場状態` の列（確定した実際の馬場）だけ（replace は想定の指定・設定ファイル・`ext_indices/past_sp_st/` を使わない。§3.1 の6）。出馬表側・/ingest は想定の指定があれば、その芝・ダのレースは指定の値、`auto` なら列の値（無ければ空 ＝ 段階②から）。指定は全体（芝・ダ別。`良`／`稍・重`／`不`）と場所別（`baba_by_place`。2026-11-30〜）で、各行の 場所 と 芝・ダ について **場所別 `baba_by_place[場所][turf/dirt]`（auto 以外）→ 全体 `baba_turf`／`baba_dirt`（auto 以外）→ 列** の順（`resolve_baba(targets, baba_turf, baba_dirt, baba_by_place)`・`compute(…, baba_by_place=)`。場所は `target_places`: `場所` の列を NFKC・空白除去した名前。空の行（場所の列の無いベースCSV など）は レースID(新) の9〜10桁目の場所コード（`PLACE_OF_CODE`）から。知らない場所・値は ValueError）
+- **今走の馬場状態**（`resolve_baba`）: 過去側は基本CSVの `馬場状態` の列（確定した実際の馬場）だけ（replace は想定の指定・設定ファイル・`ext_indices/past_sp_st/` を使わない。§3.1 の6）。出馬表側・/ingest は想定の指定があれば、その芝・ダのレースは指定の値、`auto` なら列の値（無ければ空 ＝ 段階②から）。指定は全体（芝・ダ別。`良`／`稍`／`重`／`不`。前の形の `稍・重` も。2026-12-02 から4区分で受けて、`resolve_baba` の中で3区分 `choice3` に丸める ＝ 段階①・③の「同じ馬場状態」は今までどおり 良 / 稍・重 / 不 で見る）と場所別（`baba_by_place`。2026-11-30〜）で、各行の 場所 と 芝・ダ について **場所別 `baba_by_place[場所][turf/dirt]`（auto 以外）→ 全体 `baba_turf`／`baba_dirt`（auto 以外）→ 列** の順（`resolve_baba(targets, baba_turf, baba_dirt, baba_by_place)`・`compute(…, baba_by_place=)`。場所は `target_places`: `場所` の列を NFKC・空白除去した名前。空の行（場所の列の無いベースCSV など）は レースID(新) の9〜10桁目の場所コード（`PLACE_OF_CODE`）から。知らない場所・値は ValueError）
 - **履歴のキャッシュ**（`get_history`。§4.9。戻り値が None なのは、基本CSVも前に作った履歴も無いときだけ。8指数に使えるかは `History.has_results`）: 元（基本CSV・結果指数のファイル。結果指数は無くてもよい）の名前・大きさ・中身の CRC32 から作る印（`source_signature`。大きさが同じまま値だけ直したファイルも見分ける。更新時刻は使わない）が `master_csv/__horse_perf_history__.json` と同じなら履歴のファイルを読み、違えば元から作り直して書く。結果指数のファイルが無いとき、前に作った履歴に結果指数の値があればそれを使い（master_csv と csv_files だけ持ってきた場所で8指数を落とさない）、無ければ基本CSVから着順だけの履歴を作る。前に作った履歴を使うときも、基本CSVが変わっていれば（基本CSVだけの印 `bases` で見分ける。行数の合わない履歴も）、走は基本CSVから作り直して、結果指数の値だけを前の履歴から レースID(新) で引き継ぐ（近5走の条件を古い走のままにしない。`[INFO] …前に作った履歴から引き継ぎます`）。基本CSVに cp932 でも UTF-8 でも読めないバイトがあれば、その文字だけ置き換えて読む（master を作る読み方と同じ。`[WARN] …読めない文字があります`）。**前の版（版3）の履歴しか無く、結果指数のファイルも無いとき**（csv_files と master_csv だけ持ってきた場所で、版を上げた直後）は、履歴を捨てずに、走を基本CSVから作り直して結果指数の値を前の履歴から レースID(新) で引き継ぐ（`_legacy_results`。`[INFO] …前の版の履歴（結果指数つき）があり…引き継ぎます`。版4で増えた クラス・馬場4 は基本CSVから作れる）。基本CSVが無く履歴のファイルだけあれば、それを使う（前の版（版3）の履歴でも、クラス・馬場4 を空として使う: 8指数・近5走の条件は付き、前走SP基準比・前走ST基準比だけ付かない。`_legacy_frame`。版2以前・読めない履歴しか無ければ `[WARN]` を出して8指数・近5走の条件を付けない）。replace は必ず作り直す（作れなければ `[ERROR] 過去SP・ST の履歴: …` を出して8指数だけ作らず、ほかの master は作って終了コード1）
 - 段階ごとの馬の数をログに出す（`stage_text`・`STAGE_LABELS`: 対象の走なし／①〜⑤（古馬戦）／2歳・3歳限定①〜⑤。末尾に規則 `STAGE_RULE`「古馬戦は3走以上そろう最初の段階（⑤は1〜2走でも）・2歳/3歳限定戦は1走以上ある最初の段階」）。replace・calc_entry_hensachi・/ingest の取得元 past で共通
 - 0 = 欠損（`zero_missing`）なので、対象の走が無い馬は順位・偏差値なし。同じレースに欠損が2頭以上いれば、そのレースはその指数では使わない（§5.5 の1。安井のランクなどと同じ）
@@ -707,6 +730,25 @@ TARGET の外部レース印（レース単位の印。5種）を、各馬の前
   {"families": [{"name": "X_stb_st3", "parts": ["過去ST今走基準比", "過去ST3走順"], "tail": "RBAND"},
                 {"name": "X_pspb_spb_sp3", "parts": ["前走SP基準比", "過去SP今走基準比", "過去SP3走順"], "tail": "RBAND", "schemes": ["s2"]}]}
   ```
+
+### 3.17 馬場バイアス調査 `/bias`（2026-12-02〜。`shisu/bias.py`・`shisu/bias_web.py`）
+
+当日の条件に似た過去の開催日を探し、その日のレースで3着内に来た馬の偏り（O/E）を出して、Markdown でコピーできる。**DB・master・成績表は使わない**（過去データのファイルを直接読む。既存の処理の作り直しは要らない）。
+
+- **1頭1行の表**（`build_frame`。出走した馬だけ: 取消・除外・障害・JRA 10場以外・芝ダ不明は入れない）: 基本CSV（`PP.base_csv_paths` と同じ選び方）から レースの鍵・日付・場所・回・開催◯日目（`レースID(新)` の13〜14桁目）・R・芝ダ・距離・距離帯（`baselines.dist_band` と同じ区切り）・仮柵（`コース区分` の先頭1文字 A〜D。列が無ければ空）・馬場4区分・クラス（新馬／未勝利／1勝／2勝／3勝／オープン／重賞／G1。`class_kind`）・クラス層（下級 = 未勝利・1勝、上級 = 2勝以上。新馬はどちらでもない）・出走頭数 n（その行の数）・着順・3着内・枠番・馬番・騎手・4角・父タイプ名・母父タイプ名 ＋ レースの値（クッション値・含水率（芝/ダ）・降水量・気温・風速・風向き）＋ 各指数のレース内順位 `r_{指数}` ＋ 騎手の象限・縦軸3値
+  - **気象3種**（`load_weather`。§4.12）: `race_marks/` の `avg_wind_speed*.csv`・`temperature*.csv`・`precipitation*.csv`（サブフォルダ・ZIP の中も）。`shisu/race_marks.py` の `KINDS`・`FIELDS`・`__race_marks__.csv.gz` には入れない（master・前走条件のスキーマを変えない）。風向きは、カラーコードを除く前の先頭2桁から: `05`・`0E` → 向風、`03`・`00` → 追風、`08` → 横風等（`WIND_CODES`）
+  - **外部指数の順位**（`indicator_ranks`）: StridePlus（主 先行・追走・持久・持続・瞬発／参考 SAV・ST指数・仕上り・展開・合計値）と安井式（主 5ステータス／参考 ランク・体力・やる気）を、過去側（replace の `process_ext` → `compute_indicator`）と同じ関数で（`ext_indices.attach_filled`。取消・除外の馬は計算に入れない・0=欠損・欠損2頭以上のレースは使わない）。「1〜3位」= 順位 ≤ 3
+  - **騎手マトリクス**（`load_jockey_matrix`。`config.jockey_matrix_path()`）: 列は見出しの部分一致（`照合キー`・`騎手名`・`象限`・`縦軸3値`）。基本CSVの 騎手 を 照合キー → 騎手名 の順に完全一致（`norm_text` のあと）。無い・読めないときは「未配置」
+- **キャッシュ**（`Store`・`save_cache`・`load_cache`。§4.12）: 元のファイルの (相対パス, 大きさ, 更新時刻) の印が同じなら `master_csv/__bias_cache__.csv.gz` を読むだけ。違えば裏のスレッドで作り直す（表がまだ無いあいだは「準備中（2秒ごとに再読込）」、あるあいだは前の表で答える）。印の確認（フォルダの走査）は `CHECK_INTERVAL`（60秒）に1回。`?refresh=1` で読み直す
+- **検索**（`Query`・`conditions`・`search`）: 必須 = 場所・芝ダ・馬場状態（複数）。任意（指定したものだけ。**レース単位**。値がそのレースに無ければ不一致）= 仮柵（芝）・開催◯日目 ± 幅（既定 1）・クッション値 ± 幅（0.5。芝）・含水率 ± 幅（芝 2.5／ダ 2.0）・24H降水量の区分（`PRECIP_EDGES` = 1.0／5.5／10.0／20.0／30.0 の「超」で6区分）・気温 `[最低−1.0, 最高+1.0]`・風速 `[max(0, 最低−0.5), 最高+0.5]`（**最高 ≤ 2.5 なら「2.5 以下の全部」で、風向きは見ない**）・風向き。集計の範囲 = 距離帯・クラス層・新馬を含めるか（`scope_mask`）
+  - 開催日の一覧（`DayRow`）: 該当R数/全R数・その日の値・類似度 `100 × 該当R/全R − Σ 5 × min(1, |その日の該当レースの平均 − 指定の中央| / 許容幅)`。完全一致が `RELAX_MAX_DAYS`（2）日以下なら、数値条件を1段階ゆるめた候補（`relaxed`: 開催日目の幅 +1・クッション +0.5・含水率 +1.5・気温 +1.0・風速 +0.5・降水量は隣の区分も）をグレーで足し、ズレを説明する。既定の重みは 完全一致 1.0・緩和候補 0.5（緩和候補は未チェック）
+  - 状態（検索条件・採用日 `d=YYYYMMDD`・重み `w_YYYYMMDD`・集計対象 `mode=match|all`・並び）は全部 GET の引数
+- **集計**（`aggregate`）: `E = Σ(w × min(3, n) / n)`・`O = Σ(w × 3着以内)`・`O/E`。≥ 1.15 有利／≤ 0.85 不利／その間 平常。対象頭数 < `min_n`（10）または期待値（重みなし）< `min_e`（2.0）は「母数不足」。その軸のデータの無いレースは母数に入れず「データあり N R / 全 M R」
+  - 脚質: 4角が「前」= 15〜18頭 5番手まで・10〜14頭 4番手まで・9頭 3番手まで・6〜8頭 2番手まで（`front_limit`）。7割ルール（全体・下級・上級）= 3着内の馬（4角の分かる馬・重みつき）の「前」の割合 ≥ 70% 前有利／≤ 30% 差し有利／その間 フラット。4角位置帯 = 前／中／後（後 = 後ろから ⌊n/3⌋ 頭）。枠 = 内 1〜3／中 4〜6／外 7〜8（12頭立て以上）
+  - StridePlus・安井式（順位1〜3位）、騎手（象限・縦軸3値）、血統（父タイプ名・母父タイプ名。ガードを満たすものを O/E の高い順）
+  - 掛け合わせ: 2軸9種（枠×脚質・枠/脚質×StridePlus主5・枠/脚質×安井主5・枠/脚質×騎手象限・脚質/枠×父タイプ名）の上位・下位 各 `top_n`（10）、3軸2種（枠×脚質×StridePlus主5／安井主5）。ガードを満たす組だけ
+- **Markdown**（`to_markdown`）: 検索条件・採用日（30日まで）・単一軸・掛け合わせを表で。画面の「Markdownをコピー」（textarea の中身）と `GET /bias.md`（同じ引数。`Content-Disposition: attachment`）
+- 依頼の文面からこちらで決めた定義: 7割ルールの式・「後」の位置・類似度の式・緩和の幅・重みの既定・仮柵の D。気象3種・コース区分・4角・騎手マトリクスの実物は見ていない（§9 の84）
 
 ---
 ## 4. データ仕様
@@ -835,8 +877,8 @@ ext_indices/ の下（階層は自由）のファイルを、フォルダ名・�
   - 同じ馬（レースID(新)）の値が複数あれば、後のファイル（相対パスの名前順。ZIP の中は名前順）の値。ZIP は中身を読むだけで展開しない。読めない ZIP は WARN を出して飛ばす
   - ext_indices では `st_se` で始まる名前は「成績ST指数（廃止）」として読まない（§4.2）。結果指数は別のフォルダ `result_indices/` に置く
 - **`master_csv/__horse_perf_history__.csv.gz`**（**UTF-8**・gzip。内部のファイルなので cp932 にしない: cp932 で書けない文字のある馬名を落とすと馬名で引けなくなる）: `馬ID, 馬名, 日付, レースID(新), 場所, 芝・ダ, 距離, 馬場, 着順, SP, ST, クラス, 馬場4`（1行 = 1走。2026-11-17 の2件目から、結果指数の無い走も入る。着順は確定着順の数・失格/中止は頭数・不明は空。SP・ST は結果ファイルの値そのまま・無ければ空。2026-11-18 から `クラス`（3着内基準値のクラス。§3.15 の13区分・`新馬`・`{世代}G1`・空）と `馬場4`（良／稍／重／不／空。`馬場` は 過去SP・ST 用の3区分のまま））。**`__horse_perf_history__.json`**: `{"version": 4, "signature": 元の印, "bases": 基本CSVだけの印, "rows": 行数}`（`bases` の無い記録は、基本CSVが変わったものとして扱う）（版 3 までの履歴は使わず作り直す。版3の履歴の結果指数の値は、結果指数のファイルが無いときに引き継ぐ。§3.11）。一時ファイルから置き換える。版・列が違う・読めないファイルは使わない。行数が印と違う（途中で切れた）ファイルは、元と違うものとして作り直す
-- **`past_perf_settings.json`**（`config.past_perf_settings_path()`。`PAST_PERF_SETTINGS`）: `{"baba_turf": "auto|良|稍・重|不", "baba_dirt": …, "by_place": {"東京": {"turf": "良", "dirt": "稍・重"}, "京都": {"turf": "稍・重"}}}`。/ingest の取得元 past が成功したときに書く。読めない・知らない値は `auto`
-  - `by_place`（2026-11-30〜）: 場所別の上書き。JRA の10場（`JRA_PLACES` の順）× `turf`（芝）・`dirt`（ダ）。auto（全体に従う）のものは書かない（場所別の指定が1つも無ければ `{}`）。値は `良`／`稍・重`／`不`
+- **`past_perf_settings.json`**（`config.past_perf_settings_path()`。`PAST_PERF_SETTINGS`）: `{"baba_turf": "auto|良|稍|重|不", "baba_dirt": …, "by_place": {"東京": {"turf": "良", "dirt": "稍"}, "京都": {"turf": "重"}}}`（2026-12-02 から4区分。稍重 → `稍`・不良 → `不` に正規化して保存。前の形の `"稍・重"` もそのまま読めて、そのまま持つ: 過去SP・ST では 稍・重、基準値では 芝 = 良以外・ダ = 良稍）。/ingest の取得元 past が成功したときに書く。読めない・知らない値は `auto`
+  - `by_place`（2026-11-30〜）: 場所別の上書き。JRA の10場（`JRA_PLACES` の順）× `turf`（芝）・`dirt`（ダ）。auto（全体に従う）のものは書かない（場所別の指定が1つも無ければ `{}`）。値は `良`／`稍`／`重`／`不`（と前の形の `稍・重`）
   - **前の形（`baba_turf`・`baba_dirt` だけ）もそのまま読める**（場所別の指定なし）。`by_place` の中の読めない場所・値は、その1つだけ捨てる（`lenient_baba_by_place`。形が違えば `{}`）。保存（`save_settings(turf, dirt, path, by_place=)`）は知らない場所・値で ValueError（何も書かない）
 - **`entries_out/past_perf_baba.json`**（`PP.USED_BABA_FILE`。calc_entry_hensachi が 過去SP・ST の計算に使った想定。build_db が読む）: 同じ3つのキー。前の形（`by_place` なし）は場所別なしとして読む。読めない・知らない場所や値が1つでもあれば、記録は無いものとして扱う（`load_used_baba` が None → build_db は設定ファイルへ）
 - **`raw_csv/.auto_merge_skip.json`**（自動統合の覚え。§3.9）: `{"files": [[名前, 大きさ, 更新時刻ns], …], "targets": [[全場_タイムM.csv, 大きさ, 更新時刻ns], [全場_対戦M.csv, …]]}`。消してよい（消せば、次の計算でもう一度統合を試す）
@@ -886,6 +928,20 @@ ext_indices/ の下（階層は自由）のファイルを、フォルダ名・�
   - replace をホストのフォルダで回す（`-v "$(pwd)":/app`）と、この2つのファイルが書き換わる（git の差分に出る。元に戻すなら `git checkout shisu/data/index_baseline_SP.csv shisu/data/index_baseline_ST.csv`、書き換えさせないなら replace の `--no-baseline-update`）
 - **`master_csv/__index_baseline_SP__.csv`・`__index_baseline_ST__.csv`**: replace が master を作ったときの基準値マスタの写し（同じバイト列）。その種類の基準値マスタが無い・読めなければ写しも無い
 - **`master_csv/__index_baseline__.json`**: `{"version": 1, "past_perf": true|false}`（`past_perf` = その実行で 過去SP・ST の8指数を作ったか。false なら master の 今走基準比・3走順 は空）。基準値を用意できなかった実行は `{"version": 1, "past_perf": false, "error": true}` で写しなし（出馬表側も付けない）。replace が毎回書く
+### 4.12 /bias の入力とキャッシュ（`shisu/bias.py`）
+
+- **気象3種（`race_marks/` の下。サブフォルダ・ZIP の中も。名前の大文字小文字は問わない）**: 見出しなしの3列 `"開催名", RX+旧8桁, "カラーコード2桁+値"`（外部レース印の5種 §4.10 と同じ形・同じ鍵）
+
+  | 名前 | 中身 | 読み方 |
+  |---|---|---|
+  | `avg_wind_speed*.csv` | 平均風速（m/s）＋風向き | 先頭2桁のカラーコードから風向き（05・0E = 向風／03・00 = 追風／08 = 横風等。ほかは不明）。残りが風速（負の値は値なし） |
+  | `temperature*.csv` | 気温（℃） | `"0810.0"` → 10.0、`"08-0.7"`・`"-0.7"` → −0.7 |
+  | `precipitation*.csv` | 24H降水量（mm） | 数（負の値は値なし） |
+
+  - 値なし（`----`・`－`・空）は None。先頭2文字が16進でも、残りが小数点で始まる値（`"25.3"`）はカラーコードなしとして読む（`split_color`）。同じレースが複数のファイルにあれば相対パスの名前順で後のファイル（値なしでは上書きしない）
+- **騎手マトリクス** `shisu/data/jockey_matrix_v2_0_20261021.csv`（`config.jockey_matrix_path()`。`SHISU_JOCKEY_MATRIX`。リポジトリには入っていない）: 見出しあり。使う列（見出しの部分一致）= `照合キー`（照合キー（TARGET 4文字））・`騎手名`・`象限`（技術／支配／悠々自適／脳筋）・`縦軸3値`（縦軸3値（⑫））。文字コードは utf-8-sig → utf-8 → cp932
+- **`master_csv/__bias_cache__.csv.gz`**（UTF-8・gzip・時刻なし・一時ファイルから置き換え）: 1頭1行の表（§3.17 の列）。**`__bias_cache__.json`**: 版・元ファイルの印（基本CSV・race_marks/ のファイル・ext_indices/ の対象指数のファイル・騎手マトリクスの (相対パス, 大きさ, 更新時刻ns) のハッシュ）・件数などの情報（画面の「データ」の欄）。印・版が違う・読めないファイルは使わず作り直す。消してよい（`replace --clean` は master_csv/ ごと消す → 次に /bias を開いたときに作り直す）
+
 ### 4.6 DB（racing.db）
 
 | テーブル | 内容 |
@@ -895,10 +951,10 @@ ext_indices/ の下（階層は自由）のファイルを、フォルダ名・�
 | （`foragg_*`） | 2026-11-09 までの build_db が作った成績表1本=1テーブル。今は作らない（前の DB に残っていれば foragg の作り直しで消す。5,000本（`DROP_TABLE_LIMIT`）を超えるときは消さずに WARN。画面は使わない。消すには `--fresh`） |
 | `__facets__` | 画面の選択肢（col, val） |
 | `__families__` | family の定義（name, parts（JSON）, tail, label, layer, schemes）。aggregate の `agg_csv/families.json` から。照合・画面はこれを使う |
-| `__build_info__` | 作り直しの印（key, value。2026-11-12〜）: `unified_stamp`（unified_all を入れ替えるたびに変わる）・`xjoin_of:{xjoin のテーブル名}`（その照合結果が何から作られたかの記録。JSON: unified・plain・bases。照合結果と同じトランザクションで書く）。`--mining-only` が一部の作り直しで済ませてよいかの判定に使う（§3.4）。`odds_breaks`（2026-11-14〜。unified_all の成績表を集計したときのオッズ帯の境目の JSON。分からない・混ざっているときは `null`。画面の注意書きが見る。§3.5） |
+| `__build_info__` | 作り直しの印（key, value。2026-11-12〜）: `unified_stamp`（unified_all を入れ替えるたびに変わる）・`xjoin_of:{xjoin のテーブル名}`（その照合結果が何から作られたかの記録。JSON: unified・plain・bases・rules（2026-12-02〜。区分の規則のハッシュ `matching.rules_digest()`。照合結果の hit_cat・low_tail_cat がどの規則で計算されたか）。照合結果と同じトランザクションで書く）。`--mining-only` が一部の作り直しで済ませてよいかの判定に使う（§3.4）。`odds_breaks`（2026-11-14〜。unified_all の成績表を集計したときのオッズ帯の境目の JSON。分からない・混ざっているときは `null`。画面の注意書きが見る。§3.5） |
 | `entries_*` | 出馬表（元の列 ＋ 正規化したキー部品 `場所/芝・ダ/距離/芝(内・外)/重量種別/クラス名/枠番グループ/騎手`、条件の36列（22条件・外部レース印の前走条件・近5走の要約・基準比と過去SP/ST 3走順）、`日付`、`レースID(新/馬番無)`、`距離_raw`、`クラス名_raw`） |
 | `entries_all` | 全出馬表の主要列の縦結合（画面では使わない） |
-| `entries_xjoin_*` | 照合結果: source_table, 日付, レースID(新), レースID(新/馬番無), 場 R, 馬番, 枠番, 枠番グループ, 騎手, 馬名, base(指数。条件のみの family は「条件のみ」), key, テーブル名, family, odds_mode, rank_scheme, indicator, region, 成績列（WEDGE 系を含む） |
+| `entries_xjoin_*` | 照合結果: source_table, 日付, レースID(新), レースID(新/馬番無), 場 R, 馬番, 枠番, 枠番グループ, 騎手, 馬名, base(指数。条件のみの family は「条件のみ」), key, テーブル名, family, odds_mode, rank_scheme, indicator, region, 成績列（WEDGE 系を含む）, **hit_cat**（`classify` の結果 abs／axis／keshi／opp。区分なしは ""）, **low_tail_cat**（`low_tail_axis_category` の結果 abs／axis。無ければ ""）（2026-12-02〜。`matching.XJOIN_COLUMNS`）。(レースID(新/馬番無), 馬番, base, family, key, テーブル名) は一意。索引: `idx_{表}_race`（レースID(新/馬番無)）・`idx_{表}_cat`（レースID(新/馬番無), hit_cat, low_tail_cat）・`idx_{表}_wedge`（レースID(新/馬番無), odds_mode, base, 馬番, adjusted_WEDGE, WEDGE）。区分の列の無い前の形のテーブルも画面は読める（全行を読む経路） |
 
 `*_val` の意味:
 
