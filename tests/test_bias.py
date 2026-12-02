@@ -857,6 +857,7 @@ PARITY_QUERIES = [
     dict(place="東京", surface="芝", goings=("良", "稍", "重", "不"), temp_lo=8, temp_hi=20, wind_lo=1, wind_hi=4),
     dict(place="京都", surface="芝", goings=("良", "稍", "重", "不"), cushion=9.4, moist=12, precip=(0, 1, 2), day=3, day_tol=2),
     dict(place="東京", surface="ダ", goings=("良", "稍", "重", "不"), wind_hi=2.5, wind_dirs=("向風",), moist=6, tier="下級"),
+    dict(place="東京", surface="芝", goings=("良", "稍", "重", "不"), shinba=True, tier="下級"),     # 層を選ぶと新馬は範囲の外
 ]
 
 
@@ -931,7 +932,8 @@ def check_parity(w, d, truth, qd, mode, hit, min_n=100):
     pos = {f"脚質:{k}": ((lambda t, k=k: t_pos2(t) == k), "pos2") for k in "前後"}
     stride = {f"{k}1〜3位": ((lambda t, k=k: t_top(t, k)), "top:" + k) for k in ("先行", "瞬発")}
     yasui = {"安井_スピード1〜3位": ((lambda t: t_top(t, "安井_スピード")), "top:安井_スピード")}
-    quad = {f"騎手:{k}": ((lambda t, k=k: t["quad"] == k), "quad") for k in ("技術", "支配", "悠々自適", "脳筋")}
+    quad = {f"騎手:{k}": ((lambda t, k=k: t["quad"] == k), "quad")
+            for k in ["技術", "支配", "悠々自適", "脳筋"] + sorted({t["quad"] for t in sel if t["quad"]} - {"技術", "支配", "悠々自適", "脳筋"})}
     sire = {f"父:{k}": ((lambda t, k=k: t["sire"] == k), "sire") for k in SIRES}
 
     def expect(*axes, kind="s"):
@@ -1884,3 +1886,46 @@ def test_page_switches_the_hit_definition_and_shows_usual_rates_and_the_guide(cl
     # 知らない値はバイアス好走として扱い、警告
     text = page(client, SEARCH + "&hit=なにか")
     assert '<option value="bias" selected>' in text and "好走の定義は「バイアス好走」か「3着以内」です" in text
+
+
+def test_quadrant_names_outside_the_fixed_four_still_get_usual_rates(tmp_path):
+    """マトリクスの象限が決まった4つと違う表記（技術型・支配型）でも、普段の率・O/E が付く。4つの表記の世界と同じ数になる。"""
+    w1 = big_world(tmp_path / "a", days=12)
+    w2 = big_world(tmp_path / "b", days=12)
+    (w2.root / "matrix.csv").write_text(MATRIX_TEXT.replace(",技術,", ",技術型,").replace(",支配,", ",支配型,"), encoding="utf-8-sig")
+    q = bias.Query(place="東京", surface="芝", goings=bias.GOINGS, min_n=0, min_e=0, top_n=50)
+    r1 = bias.analyze(w1.load(), q, mode="all").result
+    r2 = bias.analyze(w2.load(), q, mode="all").result
+    keys = ("n", "o", "e", "e_raw", "base_rate", "actual_rate", "oe", "verdict")
+    q1 = {x["label"]: x for x in r1["jockey"]["quad"]}
+    q2 = {x["label"]: x for x in r2["jockey"]["quad"]}
+    assert set(q2) == {"技術", "支配", "悠々自適", "脳筋", "技術型", "支配型"} and q2["技術"]["n"] == q2["支配"]["n"] == 0
+    for old, new in (("技術", "技術型"), ("支配", "支配型"), ("悠々自適", "悠々自適"), ("脳筋", "脳筋")):
+        assert q1[old]["n"] > 0 and q1[old]["verdict"] != "母数不足"
+        assert all(q2[new][k] == (pytest.approx(q1[old][k]) if isinstance(q1[old][k], float) else q1[old][k]) for k in keys), new
+    # 掛け合わせ（騎手:技術型 × …）も同じ数
+    c1 = {x["label"]: x for x in r1["cross2"]["top"] + r1["cross2"]["bottom"]}
+    c2 = {x["label"].replace("技術型", "技術").replace("支配型", "支配"): x for x in r2["cross2"]["top"] + r2["cross2"]["bottom"]
+          if "騎手:技術 " not in x["label"] + " " and "騎手:支配 " not in x["label"] + " "}
+    shared = [k for k in c1 if k.startswith("騎手:") or " × 騎手:" in k]
+    assert shared and all(k in c2 and c2[k]["e"] == pytest.approx(c1[k]["e"]) and c2[k]["o"] == c1[k]["o"] for k in shared)
+    assert r2["cross2"]["n_tried"] == r1["cross2"]["n_tried"] + 2 * (3 + 2)      # 枠×騎手・脚質×騎手 が 2 象限ぶん増える
+
+
+def test_cross_approximation_is_capped_at_one(tmp_path):
+    """掛け合わせの組が全期間で100頭に満たないときの近似 min(1, p_all × Π(p_k / p_all)) は 1 で頭打ち。
+    12頭・40日。1〜3着は 馬番1・2・5、先行の1〜3位は 馬番1・5・6、4角 = 馬番（前 = 1〜4番手）。
+    脚質:前 × 先行1〜3位 = 馬番1（40頭）→ 近似。p_all = 3/12、脚質:前 = 80/160、先行1〜3位 = 80/120 → 0.25 × 2 × 2.667 = 1.333 → 1"""
+    days = day_list(40)
+    d = scripted_world(tmp_path, [dict(date=dt, placed=(1, 2, 5), sen=(1, 5, 6)) for dt in days]).load()
+    q = bias.Query(**Q, hit_mode="top3", min_n=0, min_e=0, top_n=100)
+    base = d.baselines("top3", False)
+    assert base.cross["脚質:前 × 先行1〜3位"][2][0] == 40
+    sel = bias.select(d, bias.search(d, q))
+    assert set(np.round(sel["p_all"], 6)) == {0.25}
+    m = (sel["c4"] <= 4) & (sel["r_先行"] <= 3)
+    assert set(np.round(sel.loc[m, "b_pos2"], 6)) == {0.5} and set(np.round(sel.loc[m, "b_top:先行"], 6)) == {round(80 / 120, 6)}
+    r = bias.aggregate(sel, 0, 0, top_n=100, base=base)
+    x = next(c for c in r["cross2"]["top"] + r["cross2"]["bottom"] if c["label"] == "脚質:前 × 先行1〜3位")
+    assert (x["n"], x["o"]) == (40, 40) and x["e"] == pytest.approx(40.0) and x["base_rate"] == pytest.approx(1.0)
+    assert x["oe"] == pytest.approx(1.0) and x["verdict"] == "平常"                    # 頭打ちが無いと 1.333 → O/E 0.75（不利）

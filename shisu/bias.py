@@ -816,6 +816,12 @@ CROSS2 = (("waku", "pos"), ("waku", "stride"), ("pos", "stride"), ("waku", "yasu
 CROSS3 = (("waku", "pos", "stride"), ("waku", "pos", "yasui"))
 
 
+def quad_values(values) -> list[str]:
+    """騎手の象限の値の並び: 決まった4つ（QUADRANTS）→ それ以外にある値（名前順）。"""
+    extra = {v for v in pd.unique(np.asarray(values, dtype=object)) if v} - set(QUADRANTS)
+    return list(QUADRANTS) + sorted(extra)
+
+
 def cross_context(axes: tuple[str, ...]) -> str:
     return "ps" if tuple(axes) == ("waku", "pos") else "s"
 
@@ -937,7 +943,8 @@ class Prepared:
         self.labels: dict[str, list[str]] = {"pos3": ["前", "中", "後"], "pos2": ["前", "後"], "waku": ["内", "中", "外"]}
         for key, col, fixed in (("quad", "quad", QUADRANTS), ("vert", "vert", None), ("sire", "sire", None), ("bms", "bms", None)):
             vals = df[col].astype(object).to_numpy()
-            names = list(fixed) if fixed is not None else sorted({v for v in vals if v})
+            # 象限は決まった4つを先に（マトリクスにそれ以外の表記があれば、その値も後ろに足す。外すと普段の率が無くなる）
+            names = list(fixed or ()) + sorted({v for v in vals if v} - set(fixed or ()))
             pos = {v: i for i, v in enumerate(names)}
             self.code[key] = np.array([pos.get(v, -1) for v in vals], dtype=np.int64) if len(vals) else np.zeros(0, np.int64)
             self.labels[key] = names
@@ -1741,7 +1748,7 @@ def aggregate(sel: pd.DataFrame, min_n: float = MIN_N, min_e: float = MIN_E, top
     pos = [("脚質:前", a.front, "pos2"), ("脚質:後", a.rear, "pos2")]
     stride = [(f"{n}1〜3位", a.top(n), "top:" + n) for n in STRIDE_MAIN if n in have]
     yasui = [(f"{n}1〜3位", a.top(n), "top:" + n) for n in YASUI_MAIN if n in have]
-    quad = [(f"騎手:{v}", a.quad == v, "quad") for v in QUADRANTS]
+    quad = [(f"騎手:{v}", a.quad == v, "quad") for v in quad_values(a.quad)]
     sire = [(f"父:{v}", a.sire == v, "sire") for v in sorted(v for v in pd.unique(a.sire) if v)]
     rows2, tried2 = _cross(a, [[waku, pos], [waku, stride], [pos, stride], [waku, yasui], [pos, yasui], [waku, quad],
                                [pos, quad], [pos, sire], [waku, sire]])
@@ -1953,4 +1960,4 @@ __all__ = ["VERSION", "CACHE_FILE", "CACHE_META", "INDICATORS", "STRIDE_MAIN", "
            "parse_weather_value", "parse_weather_text", "split_color", "weather_kind_of", "load_jockey_matrix", "verdict",
            "similarity", "wind_limits", "rank_col", "all_columns", "fmt", "fmt_g", "pct", "HIT_MODES", "HIT_LABELS",
            "HIT_DESCRIPTIONS", "EXTREME_REAR_C4", "BASELINE_MIN_N", "HEAD_BANDS", "Baselines", "bias_hits", "head_band_codes",
-           "oe_head", "hit_word", "CROSS2", "CROSS3", "cross_context"]
+           "oe_head", "hit_word", "CROSS2", "CROSS3", "cross_context", "quad_values"]
