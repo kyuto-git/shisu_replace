@@ -162,3 +162,15 @@ def make_entries(base: Path) -> None:
     e1, e2 = entries_frames()
     write_cp932(e1, base / "entries_in" / "shisu_20260531_1.csv")
     write_cp932(e2, base / "entries_in" / "shisu_20260531_2.csv")
+
+
+def recat_xjoin(con, xname: str) -> None:
+    """照合結果（entries_xjoin_*）の成績の列を直接書き換えたテスト用: 事前に計算してある区分の列（hit_cat・low_tail_cat）を、
+    build_db と同じ関数で付け直す（本番で照合結果を書くのは build_db だけなので、区分の列はいつも行の成績と合っている）。"""
+    from shisu import matching as M
+    cur = con.execute(f'SELECT rowid, * FROM "{xname}"')
+    cols = [d[0] for d in cur.description]
+    if "hit_cat" not in cols:
+        return
+    upd = [(*M.hit_cats(dict(zip(cols, tuple(r)))), tuple(r)[0]) for r in cur.fetchall()]
+    con.executemany(f'UPDATE "{xname}" SET hit_cat = ?, low_tail_cat = ? WHERE rowid = ?', upd)

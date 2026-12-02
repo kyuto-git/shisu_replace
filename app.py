@@ -24,6 +24,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -40,13 +41,12 @@ from shisu import drill
 from shisu import notes as notes_store
 from shisu.classify import (CATEGORIES, CATEGORY_LABELS, KEY_SEP, classify, description_lines, keshi_rule,
                             low_tail_axis_category, sql_condition, tail_token, TAIL_LOW_RANK_MIN, TAIL_LOW_TOKENS)
-from shisu.classify import record as classify_record
 from shisu.indicators import INDICATOR_ORDER, TRADEOFF_GROUPS, tradeoff_opponents
 from shisu.ingest.web import make_blueprint as make_ingest_blueprint
 from shisu.ingest.web import allowed_host, same_origin
 from shisu import families as fam_registry
-from shisu.matching import (HIT_COLUMNS, UNIFIED, HitCache, indicator_bases, match_bases, match_entry_row,
-                            unified_status)
+from shisu.matching import (HIT_COLUMNS, UNIFIED, XJOIN_COLUMNS, HitCache, hit_record, indicator_bases, match_bases,
+                            match_entry_row, rules_digest, unified_status)
 from shisu.naming import ENTRIES_ALL, XJOIN_PREFIX, xjoin_table_for
 from shisu.odds import ODDS_BREAKS, ODDS_LABELS, ODDS_MODES, ODDS_RANK
 from shisu.wedge import DEFAULT_MAX_YEARS, DEFAULT_MIN_YEAR_COUNT, WEDGE_COLUMNS, WEDGE_FLOAT_COLUMNS
@@ -882,8 +882,40 @@ def entries_key():
 
 
 # ========================= 条件ヒット馬 =========================
-def collect_hits(con, table: str, race_rows: list[dict]) -> tuple[list[dict], str]:
-    """1レース分のヒット行と、使った経路（'xjoin' / 'on-the-fly'）。"""
+XJOIN_SQL = True     # 照合結果（一括照合で作った entries_xjoin_*）の絞り込み・集計・並べ替えを SQLite 側でする（False = 全行を読む）
+XJOIN_SQL_MAX_PARAMS = 900     # SQL に渡す値の数がこれを超える絞り込み（family を何百も選んだ など）は、全行を読む経路にする
+
+
+def xjoin_state(con, table: str) -> dict:
+    """出馬表 table の照合結果のテーブルの形。
+    fast    = 事前に計算した区分の列（hit_cat・low_tail_cat）がある ＝ build_db の一括照合で作った（行は一意）
+    cats_ok = その区分が、今の判定規則（shisu/classify.py）で計算したもの（照合結果の記録の rules が今と同じ）
+    idx     = その照合結果にある索引の名前"""
+    xname = xjoin_table_for(table)
+    out = {"name": xname, "fast": False, "cats_ok": False, "idx": set()}
+    if not XJOIN_SQL or not table_exists(con, xname) or not set(XJOIN_COLUMNS) <= set(table_columns(con, xname)):
+        return out
+    out["fast"] = True
+    try:
+        out["idx"] = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", (xname,))}
+        row = con.execute("SELECT value FROM __build_info__ WHERE key = ?", ("xjoin_of:" + xname,)).fetchone()
+        rec = json.loads(row[0]) if row else None
+        out["cats_ok"] = isinstance(rec, dict) and rec.get("rules") == rules_digest()
+    except (sqlite3.Error, ValueError, TypeError):
+        pass
+    return out
+
+
+def _indexed(st: dict, suffix: str) -> str:
+    """照合結果のテーブル名 ＋ 使う索引の指定（その索引があるときだけ）。"""
+    name = "idx_" + st["name"] + suffix
+    return q(st["name"]) + (f" INDEXED BY {q(name)}" if name in st["idx"] else "")
+
+
+def collect_hits(con, table: str, race_rows: list[dict], cats_only: bool = False) -> tuple[list[dict], str]:
+    """1レース分のヒット行と、使った経路（'xjoin' / 'on-the-fly'）。
+    cats_only=True（条件ヒット馬のページ）: 照合結果に区分の列があれば、区分のある行（4区分のどれか・条件特化ヒット）だけを
+    SQL で取り出す（1レースの全行を読まない。classify_hits・special_hits は区分のある行しか使わないので、結果は同じ）。"""
     if not race_rows:
         return [], ""
     rid = race_rows[0].get("レースID(新/馬番無)", "")
@@ -896,8 +928,13 @@ def collect_hits(con, table: str, race_rows: list[dict]) -> tuple[list[dict], st
     note = "on-the-fly"
     if table_exists(con, xname):
         if set(HIT_COLUMNS) <= set(table_columns(con, xname)):
-            hits = [dict(r) for r in con.execute(f'SELECT * FROM {q(xname)} WHERE "レースID(新/馬番無)" = ?', (rid,))]
-            return hits, "xjoin"
+            st = xjoin_state(con, table)
+            if cats_only and st["fast"] and st["cats_ok"]:
+                sql = (f'SELECT * FROM {_indexed(st, "_cat")} WHERE "レースID(新/馬番無)" = ? '
+                       "AND (hit_cat != '' OR low_tail_cat != '') ORDER BY rowid")
+            else:                      # 行の順は照合結果に入っている順（rowid）。どの索引で引いても同じ順にする
+                sql = f'SELECT * FROM {q(xname)} WHERE "レースID(新/馬番無)" = ? ORDER BY rowid'
+            return [dict(r) for r in con.execute(sql, (rid,))], "xjoin"
         note = "on-the-fly（照合結果 xjoin が古い形式のため。build_db.py --mode entries で作り直してください）"
     bases = match_bases(race_rows[0].keys())          # 条件のみの family があれば「条件のみ」も
     # 上限つき（同じレースの馬どうしの引き直しを省く）。family が数千あると1頭で上限を超えて何度も空になり、馬どうしの再利用が
@@ -913,8 +950,7 @@ def collect_hits(con, table: str, race_rows: list[dict]) -> tuple[list[dict], st
 def _hit_rec(h: dict) -> dict:
     """ヒット行（照合結果・成績表の行）→ classify に渡す値（件数・勝率_val・連対率_val・複勝率_val・掲示板率_val・
     複勝回収値・単勝適正回収値・WEDGE と key・indicator。列の対応は classify.FIELD_COLUMNS）。"""
-    return classify_record(h, key=h.get("key"),
-                           indicator=h.get("indicator") or h.get("base"))   # 条件のみの family の行は指数の上限ゲートを見ない
+    return hit_record(h)             # 条件のみの family の行は指数の上限ゲートを見ない（build_db が照合結果に書く区分と同じ関数）
 
 
 def hit_category(h: dict) -> str | None:
@@ -1322,7 +1358,7 @@ def entries_hits():
         if not _valid_entries_table(con, table) or not (rid or legacy):
             return redirect(url_for("entries_index"))
         race = _race_rows(con, table, rid, legacy, request.args.get("date", "").strip())
-        hits, path = collect_hits(con, table, race)
+        hits, path = collect_hits(con, table, race, cats_only=True)
         stale = xjoin_note(con, table, path)
         bases = order_bases(match_bases(table_columns(con, table)))
     if not race:
@@ -1363,6 +1399,7 @@ def entries_hits():
 # ========================= レース別 WEDGE 一覧 =========================
 WEDGE_SORTS = ("adjusted_WEDGE", "WEDGE", "WIN", "EDGE", "件数", "adjusted_WEDGE_件数", "馬番")
 WEDGE_VIEW_LIMIT = 3000        # 画面に出す行数の上限（CSV ダウンロードは全行）
+WEDGE_CSV_CHUNK = 2000         # CSV をこの行数ずつ返す（照合結果を SQLite から少しずつ読む経路）
 WEDGE_QUERY_KEYS = ("table", "rid", "ridn", "date", "odds_mode", "ind", "family", "uma", "sort", "dir")
 WEDGE_CSV_COLUMNS = ("馬番", "枠番", "馬名", "騎手", "区分", "base", "family", "rank_scheme", "odds_mode", "region", "key",
                      "テーブル名", "件数", "WIN", "EDGE", "WEDGE", "adjusted_WEDGE", "adjusted_WEDGE_年数",
@@ -1441,11 +1478,107 @@ def wedge_matrix(race: list[dict], hits: list[dict], bases: list[str]) -> list[d
             cells[b] = {"n": len(hs), "adj": max(adj) if adj else None, "wedge": max(wed) if wed else None}
         adj = [x for x in (_num(h.get("adjusted_WEDGE")) for h in all_hits) if x is not None]
         wed = [x for x in (_num(h.get("WEDGE")) for h in all_hits) if x is not None]
+        # 平均は、足す順に依らない合計（math.fsum）から（行の並び・SQL で集計する経路でも同じ値になるように）
         rows.append({"uma": uma, "waku": r.get("枠番", ""), "name": r.get("馬名", ""), "jockey": r.get("騎手", ""),
                      "cells": cells, "n": len(all_hits),
-                     "adj_max": max(adj) if adj else None, "adj_mean": sum(adj) / len(adj) if adj else None,
-                     "wedge_max": max(wed) if wed else None, "wedge_mean": sum(wed) / len(wed) if wed else None})
+                     "adj_max": max(adj) if adj else None, "adj_mean": math.fsum(adj) / len(adj) if adj else None,
+                     "wedge_max": max(wed) if wed else None, "wedge_mean": math.fsum(wed) / len(wed) if wed else None})
     return rows
+
+
+# ---- 照合結果（一括照合で作った entries_xjoin_*）を SQLite 側で絞り込み・集計・並べ替えする経路 ----
+# 上の filter_wedge_hits・sort_wedge_hits・wedge_matrix（全行を Python に読む経路）と同じ結果を返す（テストで突き合わせる）。
+_UMA_SQL = "COALESCE(CAST(\"馬番\" AS TEXT), 'None')"          # str(h.get("馬番")) と同じ文字
+
+
+def _numexpr(col: str) -> str:
+    """_num() と同じ見方の SQL: 数（integer・real）ならその値、それ以外（NULL・文字）は NULL。"""
+    return f"CASE WHEN typeof({q(col)}) IN ('integer', 'real') THEN {q(col)} END"
+
+
+class _FSum:
+    """SQLite の集約関数: 数の合計を math.fsum で（足す順に依らない。wedge_matrix の平均と同じ値にする）。"""
+
+    def __init__(self):
+        self.vals: list[float] = []
+
+    def step(self, v):
+        if isinstance(v, (int, float)):
+            self.vals.append(float(v))
+
+    def finalize(self):
+        return math.fsum(self.vals) if self.vals else None
+
+
+def _wedge_functions(con) -> None:
+    con.create_function("shisu_to_int", 1, to_int, deterministic=True)
+    con.create_aggregate("shisu_fsum", 1, _FSum)
+
+
+def _wedge_where(rid: str, p: dict) -> tuple[str, list]:
+    """filter_wedge_hits と同じ絞り込み（オッズ帯・指数・パターン・馬番）。"""
+    cond, params = ['"レースID(新/馬番無)" = ?'], [rid]
+    if p["odds_mode"] == "normal":            # (h.get("odds_mode") or "normal") と同じ: 空・NULL も通常
+        cond.append('("odds_mode" = \'normal\' OR "odds_mode" = \'\' OR "odds_mode" IS NULL)')
+    elif p["odds_mode"] != "all":
+        cond.append('"odds_mode" = ?')
+        params.append(p["odds_mode"])
+    for col, vals in (("base", p["inds"]), ("family", p["fams"])):
+        if vals:
+            cond.append(f'{q(col)} IN ({",".join("?" * len(vals))})')
+            params.extend(vals)
+    if p["uma"]:
+        cond.append(f"{_UMA_SQL} = ?")
+        params.append(p["uma"])
+    return " AND ".join(cond), params
+
+
+def _wedge_order(sort: str, desc: bool) -> str:
+    """sort_wedge_hits と同じ並び（空欄は最後・同値は WEDGE → 馬番 → 指数・パターン・キー・集計表。最後は照合結果の行の順）。"""
+    tail = ('shisu_to_int("馬番"), COALESCE("base", \'\'), COALESCE("family", \'\'), COALESCE("key", \'\'), '
+            'COALESCE("テーブル名", \'\'), rowid')
+    if sort == "馬番":
+        a = _numexpr("adjusted_WEDGE")
+        return f'shisu_to_int("馬番"), ({a}) IS NULL, ({a}) DESC, {tail}'
+    v, w = _numexpr(sort), _numexpr("WEDGE")
+    return f'({v}) IS NULL, ({v}) {"DESC" if desc else "ASC"}, ({w}) IS NULL, ({w}) DESC, {tail}'
+
+
+def wedge_matrix_sql(con, st: dict, where: str, params: list, race: list[dict], bases: list[str]) -> tuple[list[dict], int]:
+    """wedge_matrix と同じ要約を、絞り込んだ全行（WEDGE の低い行も）から GROUP BY で作る。戻り値: (要約, 絞り込んだ行数)。"""
+    adj, wed = _numexpr("adjusted_WEDGE"), _numexpr("WEDGE")
+    src = _indexed(st, "_wedge")
+    cells: dict[tuple, tuple] = {}
+    total = 0
+    for uma, base, n, a, w in con.execute(
+            f'SELECT {_UMA_SQL}, "base", COUNT(*), MAX({adj}), MAX({wed}) FROM {src} WHERE {where} GROUP BY 1, 2', params):
+        cells[(uma, base)] = (n, a, w)
+        total += n
+    sums: dict[str, tuple] = {}
+    if bases:                                  # 馬ごとの平均は、表に出す指数（bases）の行だけから
+        marks = ",".join("?" * len(bases))
+        for uma, sa, na, sw, nw in con.execute(
+                f'SELECT {_UMA_SQL}, shisu_fsum({adj}), COUNT({adj}), shisu_fsum({wed}), COUNT({wed}) FROM {src} '
+                f'WHERE {where} AND "base" IN ({marks}) GROUP BY 1', list(params) + list(bases)):
+            sums[uma] = (sa, na, sw, nw)
+    rows = []
+    for r in race:
+        uma = str(r.get("馬番", ""))
+        out_cells, n_all, adjs, weds = {}, 0, [], []
+        for b in bases:
+            n, a, w = cells.get((uma, b), (0, None, None))
+            out_cells[b] = {"n": n, "adj": a, "wedge": w}
+            n_all += n
+            if a is not None:
+                adjs.append(a)
+            if w is not None:
+                weds.append(w)
+        sa, na, sw, nw = sums.get(uma, (None, 0, None, 0))
+        rows.append({"uma": uma, "waku": r.get("枠番", ""), "name": r.get("馬名", ""), "jockey": r.get("騎手", ""),
+                     "cells": out_cells, "n": n_all,
+                     "adj_max": max(adjs) if adjs else None, "adj_mean": sa / na if na else None,
+                     "wedge_max": max(weds) if weds else None, "wedge_mean": sw / nw if nw else None})
+    return rows, total
 
 
 def wedge_class(v) -> str:
@@ -1528,35 +1661,59 @@ def _wedge_request():
             "uma": request.args.get("uma", "").strip(), "sort": sort, "dir": sdir}
 
 
-def _wedge_data(p: dict):
+def _wedge_sql_ok(con, p: dict, race: list[dict]) -> dict | None:
+    """SQL で絞り込み・集計する経路を使えるか。使えるなら照合結果の形（xjoin_state）、だめなら None（全行を読む経路）。"""
+    if not race or not race[0].get("レースID(新/馬番無)") or unified_status(con) != "ok":
+        return None
+    st = xjoin_state(con, p["table"])
+    if not st["fast"] or 1 + len(p["inds"]) + len(p["fams"]) + len(order_bases(match_bases(race[0].keys()))) > XJOIN_SQL_MAX_PARAMS:
+        return None
+    return st
+
+
+def _wedge_data(p: dict, limit: int | None = None):
+    """WEDGE 一覧の中身: (race, 画面に出す行, 経路, 指数, 絞り込んだ行数, 馬 × 指数の要約)。該当の出馬表が無ければ None。
+    limit = 画面に出す行数（None なら全行）。照合結果が一括照合で作ったものなら SQLite 側で絞り込み・集計・並べ替え（LIMIT）をし、
+    そうでなければ（前の版の照合結果・その場照合）全行を読んで同じことをする。"""
     with connect() as con:
         if not _valid_entries_table(con, p["table"]) or not (p["rid"] or p["legacy"]):
             return None
         race = _race_rows(con, p["table"], p["rid"], p["legacy"], p["date"])
+        bases = order_bases(match_bases(table_columns(con, p["table"])))
+        # connect() が DB の __families__ を台帳に反映したあとで、family の絞り込みを確かめる
+        p["fams"] = [v for v in p["fams"] if v in fam_registry.active_names()]
+        matrix_bases = [b for b in bases if not p["inds"] or b in p["inds"]]
+        matrix_race = [r for r in race if not p["uma"] or str(r.get("馬番")) == p["uma"]]
+        st = _wedge_sql_ok(con, p, race)
+        if st is not None:
+            _wedge_functions(con)
+            where, params = _wedge_where(race[0]["レースID(新/馬番無)"], p)
+            p["xjoin_note"] = xjoin_note(con, p["table"], "xjoin")
+            matrix, total = wedge_matrix_sql(con, st, where, params, matrix_race, matrix_bases)
+            sql = f'SELECT * FROM {_indexed(st, "_wedge")} WHERE {where} ORDER BY {_wedge_order(p["sort"], p["dir"] == "DESC")}'
+            rows = [dict(r) for r in con.execute(sql + (" LIMIT ?" if limit is not None else ""),
+                                                 params + ([limit] if limit is not None else []))]
+            return race, rows, "xjoin", bases, total, matrix
         hits, path = collect_hits(con, p["table"], race)
         p["xjoin_note"] = xjoin_note(con, p["table"], path)
-        bases = match_bases(table_columns(con, p["table"]))
-    # connect() が DB の __families__ を台帳に反映したあとで、family の絞り込みを確かめる
-    p["fams"] = [v for v in p["fams"] if v in fam_registry.active_names()]
-    bases = order_bases(bases)
     rows = sort_wedge_hits(filter_wedge_hits(hits, p["odds_mode"], p["inds"], p["fams"], p["uma"]),
                            p["sort"], p["dir"] == "DESC")
-    return race, rows, path, bases
+    matrix = wedge_matrix(matrix_race, rows, matrix_bases)
+    return race, rows[:limit] if limit is not None else rows, path, bases, len(rows), matrix
 
 
 @app.route("/entries/wedge", methods=["GET"])
 def entries_wedge():
     p = _wedge_request()
-    data = _wedge_data(p)
+    data = _wedge_data(p, WEDGE_VIEW_LIMIT)
     if data is None:
         return redirect(url_for("entries_index"))
-    race, rows, path, bases = data
+    race, rows, path, bases, total, matrix = data
     if not race:
         return render("WEDGE一覧", '<div class="card">該当レースがありません。</div>')
     h = race[0]
     rid = h.get("レースID(新/馬番無)", p["rid"])
     matrix_bases = [b for b in bases if not p["inds"] or b in p["inds"]]
-    matrix_race = [r for r in race if not p["uma"] or str(r.get("馬番")) == p["uma"]]
     args = {k: v for k, v in request.args.lists() if k in WEDGE_QUERY_KEYS}   # url_for の予約引数（_anchor 等）を通さない
     args.update({"table": [p["table"]], "rid": [rid]})
     head = f'{h.get("日付", "")} {h.get("場 R", "")} {h.get("レース名", "")}　WEDGE 一覧'
@@ -1564,8 +1721,8 @@ def entries_wedge():
     return render("WEDGE一覧", WEDGE_BODY, show_odds_note=True, xjoin_note=p.get("xjoin_note", ""), notes_error=notes_error(), head=head, sub=sub, path=path, table=p["table"], rid=rid, race=race,
                   bases=bases, families=fam_registry.active_names(), odds_modes=ODDS_MODES, sorts=WEDGE_SORTS,
                   q_odds=p["odds_mode"], q_inds=p["inds"], q_fams=p["fams"], q_uma=p["uma"], q_sort=p["sort"],
-                  q_dir=p["dir"], matrix=wedge_matrix(matrix_race, rows, matrix_bases), matrix_bases=matrix_bases,
-                  total=len(rows), shown=rows[:WEDGE_VIEW_LIMIT],
+                  q_dir=p["dir"], matrix=matrix, matrix_bases=matrix_bases,
+                  total=total, shown=rows,
                   csv_url=url_for("entries_wedge_csv", **args),
                   clear_url=url_for("entries_wedge", **{k: v for k, v in args.items() if k not in ("ind", "family")}))
 
@@ -1573,20 +1730,50 @@ def entries_wedge():
 @app.route("/entries/wedge.csv", methods=["GET"])
 def entries_wedge_csv():
     p = _wedge_request()
-    data = _wedge_data(p)
-    if data is None:
-        return redirect(url_for("entries_index"))
-    race, rows, _path, _bases = data
-    buf = io.StringIO()
-    w = csv.writer(buf, lineterminator="\r\n")
-    w.writerow(WEDGE_CSV_COLUMNS)
-    for h in rows:
-        h = {**h, "区分": CATEGORY_LABELS.get(hit_category(h), "")}      # 条件ヒット馬と同じ判定（該当なしは空）
-        w.writerow(["" if h.get(c) is None else h.get(c) for c in WEDGE_CSV_COLUMNS])
+    with connect() as con:
+        if not _valid_entries_table(con, p["table"]) or not (p["rid"] or p["legacy"]):
+            return redirect(url_for("entries_index"))
+        race = _race_rows(con, p["table"], p["rid"], p["legacy"], p["date"])
+        p["fams"] = [v for v in p["fams"] if v in fam_registry.active_names()]
+        st = _wedge_sql_ok(con, p, race)
     rid = (race[0].get("レースID(新/馬番無)") if race else "") or p["rid"] or "race"
     name = re.sub(r"[^0-9A-Za-z_-]", "_", str(rid))
-    return Response(buf.getvalue().encode("utf-8-sig"), mimetype="text/csv",
-                    headers={"Content-Disposition": f'attachment; filename="wedge_{name}.csv"'})
+    headers = {"Content-Disposition": f'attachment; filename="wedge_{name}.csv"'}
+
+    def lines(rows, stored: bool):
+        """CSV の行（文字）を、WEDGE_CSV_CHUNK 行ずつまとめて返す。区分は条件ヒット馬と同じ判定（該当なしは空）。"""
+        buf = io.StringIO()
+        w = csv.writer(buf, lineterminator="\r\n")
+        w.writerow(WEDGE_CSV_COLUMNS)
+        n = 0
+        for h in rows:
+            cat = (h.get("hit_cat") or None) if stored else hit_category(h)
+            h = {**h, "区分": CATEGORY_LABELS.get(cat, "")}
+            w.writerow(["" if h.get(c) is None else h.get(c) for c in WEDGE_CSV_COLUMNS])
+            n += 1
+            if n % WEDGE_CSV_CHUNK == 0:
+                yield buf.getvalue()
+                buf.seek(0)
+                buf.truncate()
+        yield buf.getvalue()
+
+    if st is None:                         # 前の版の照合結果・その場照合: 全行を読んで並べる（今までどおり）
+        data = _wedge_data(p)
+        rows = data[1] if data is not None else []
+        return Response("".join(lines(rows, False)).encode("utf-8-sig"), mimetype="text/csv", headers=headers)
+
+    def stream():
+        """照合結果を SQLite のカーソルから少しずつ読んで返す（全行をメモリに持たない）。接続は読み終わるまで開けておく。"""
+        yield "\ufeff".encode("utf-8")
+        with connect() as con:
+            _wedge_functions(con)
+            where, params = _wedge_where(race[0]["レースID(新/馬番無)"], p)
+            cur = con.execute(f'SELECT * FROM {_indexed(st, "_wedge")} WHERE {where} '
+                              f'ORDER BY {_wedge_order(p["sort"], p["dir"] == "DESC")}', params)
+            for text in lines((dict(r) for r in cur), st["cats_ok"]):
+                yield text.encode("utf-8")
+
+    return Response(stream(), mimetype="text/csv", headers=headers)
 
 
 # ========================= 逆引き（/entries/drill）と危険条件メモ（/entries/note） =========================

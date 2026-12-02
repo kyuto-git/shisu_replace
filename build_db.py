@@ -31,12 +31,16 @@ __tables_meta__ の kind=foragg・前の版の foragg_*）は触らない（前�
 from __future__ import annotations
 
 import argparse
+import collections
 import gc
 import hashlib
 import json
+import os
 import re
+import shutil
 import sqlite3
 import sys
+import time
 import uuid
 import zlib
 from pathlib import Path
@@ -47,9 +51,10 @@ from shisu import config
 from shisu import families as fam_registry
 from shisu.conditions import CONDITION_COLUMNS, derive, load_inner_lookup, standardize_entries
 from shisu.csvio import norm_series, norm_text, read_csv_any
-from shisu.matching import (HIT_COLUMNS, HORSE_COLUMNS, PART_FIELDS, STAT_COLUMNS, UNIFIED, HitCache, indicator_bases,
-                            match_bases,
-                            iter_hit_rows, rank_text, unified_status)
+from shisu.matching import (DEFAULT_LIMIT, HIT_COLUMNS, HORSE_COLUMNS, PART_FIELDS, STAT_COLUMNS, UNIFIED,  # noqa: F401
+                            XJOIN_COLUMNS, entry_candidates, hit_cats_many, horse_values, indicator_bases, match_bases,
+                            rank_text, rules_digest, unified_status)
+from shisu.matching import META_COLUMNS as MATCH_META_COLUMNS
 from shisu.aggstore import (FLOAT_COLUMNS, INT_COLUMNS, RATE_NAMES, ROW_META, agg_master_files,  # noqa: F401
                             IDENTITY_KEYS, STAMP_SUFFIX, estimate_percent, iter_agg_chunks, legacy_files,
                             master_identity, prepare_agg_frame, read_stamp)
@@ -83,10 +88,13 @@ UNIFIED_STATS = ("件数", "勝率", "連対率", "複勝率", "2着率", "3着�
                  "勝率_val", "連対率_val", "複勝率_val", "2着率_val", "3着率_val", "掲示板率_val") + WEDGE_COLUMNS
 UNIFIED_META = ROW_META        # ("family", "odds_mode", "rank_scheme", "indicator", "region", "テーブル名")
 FACET_COLUMNS = ("場所", "芝・ダ", "距離", "芝(内・外)")
-XJOIN_CACHE_LIMIT = 20_000      # 照合結果のキャッシュの件数の上限（照合1回ごとに見る。shisu.matching.HitCache）
-XJOIN_CACHE_ROWS = 50_000       # キャッシュが持つ行数の上限
 XJOIN_BATCH = 5_000             # この行数ごとに INSERT する（1頭ぶんをまとめて持たない）
+XJOIN_CHUNK = 100_000           # 1回の一括照合に入れる候補（結合データ, family, 指数）の数（重複なし。SHISU_XJOIN_CHUNK で変えられる）
+XJOIN_EXTRACT_MIN_ROWS = 5_000_000   # 成績表がこの行数以上なら、照合の前に「要る行だけの写し」を作る（SHISU_XJOIN_EXTRACT=1/0 で決められる）
+XJOIN_EXTRACT_ROW_BYTES = 800   # 写しの1行のおよその大きさ（索引込み。一時ファイルの置き場所の空きの見積もりに使う）
 XJOIN_PROGRESS_EVERY = 50       # 何頭ごとに進み具合を出すか
+XJ_WANT, XJ_CAND, XJ_UID, XJ_EXT = "xj_want", "xj_cand", "xj_uid", "xj_ext"   # 照合の一時テーブル（temp スキーマ）
+XJ_TEMP_TABLES = (XJ_WANT, XJ_CAND, XJ_UID, XJ_EXT)
 ENTRIES_ALL_COLUMNS = ("日付", "レースID(新)", "レースID(新/馬番無)", "場 R", "場所", "芝・ダ", "距離",
                        "芝(内・外)", "クラス名", "重量種別", "頭数", "枠番", "枠番グループ", "馬番", "馬名",
                        "騎手", "source_table")
@@ -96,6 +104,9 @@ ENTRIES_REQUIRED = ("日付", "レースID(新)", "レースID(新/馬番無)", 
                     "枠番", "枠番グループ", "馬番", "馬名", "騎手")
 _SQL_TYPES = {**{c: "INTEGER" for c in INT_COLUMNS}, **{c: "REAL" for c in STAT_COLUMNS if c.endswith("_val")},
               **{c: "REAL" for c in FLOAT_COLUMNS}}
+_SRC_COLS = MATCH_META_COLUMNS + STAT_COLUMNS          # 成績表から照合結果に写す列（matching.HIT_COLUMNS の後ろの部分）
+_SRC_SELECT = ", ".join(f's."{c}"' for c in _SRC_COLS)
+_SRC_TABLE = _SRC_COLS.index("テーブル名")
 
 
 def q(name: str) -> str:
@@ -665,31 +676,248 @@ def build_entries_all(con: sqlite3.Connection, loaded: list[dict]) -> None:
                     (t["table_name"],))
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return v if v > 0 else default
+
+
+def _drop_temp(con) -> None:
+    for t in XJ_TEMP_TABLES:
+        try:
+            con.execute(f"DROP TABLE IF EXISTS temp.{t}")
+        except sqlite3.Error:
+            pass
+
+
+XJOIN_CATS_BATCH = 20_000        # 区分（hit_cat・low_tail_cat）をまとめて判定する行数
+
+
+def match_chunk(con, cands: list[tuple[str, str, str]], source: str = UNIFIED, has_cats: bool = False,
+                limit: int = DEFAULT_LIMIT) -> dict[int, list[tuple]]:
+    """候補のまとまりの一括照合。cands = 重複の無い (結合データ, family, 指数) の並び（並べ替えておくと索引を順に引ける）。
+    一時テーブルに入れて source（unified_all か、その写し temp.xj_ext）と1回の JOIN で引く。
+    戻り値: cands の中の位置 → ヒット行（_SRC_COLS の値 + (hit_cat, low_tail_cat) のタプル）のリスト。ヒットの無い候補は入らない。
+    1つの候補のヒット行は 複勝率_val・連対率_val の大きい順（同じなら成績表の行の順）で limit 行まで ＝ その場照合
+    （matching.query_hit_rows: ORDER BY 複勝率_val DESC, 連対率_val DESC LIMIT 50）と同じ行・同じ順。"""
+    con.execute(f"DELETE FROM temp.{XJ_WANT}")
+    con.executemany(f"INSERT INTO temp.{XJ_WANT}(cid, k, f, i) VALUES (?, ?, ?, ?)",
+                    ((n, k, f, i) for n, (k, f, i) in enumerate(cands)))
+    cur = con.execute(
+        f'SELECT c.cid, {_SRC_SELECT}{", s.hit_cat, s.low_tail_cat" if has_cats else ""} '
+        f'FROM temp.{XJ_WANT} c CROSS JOIN {source} s '
+        'ON s."結合データ" = c.k AND s."family" = c.f AND s."indicator" = c.i '
+        'ORDER BY c.cid, s."複勝率_val" DESC, s."連対率_val" DESC, s.rowid')
+    out: dict[int, list[tuple]] = {}
+    now, bucket = None, []
+    for r in cur:
+        if r[0] != now:
+            now = r[0]
+            bucket = out[now] = []
+        if len(bucket) < limit:
+            bucket.append(tuple(r[1:]))
+    if not has_cats:                       # 区分は、まとまりの行をまとめて判定して付ける
+        flat = [(cid, n) for cid, rows in out.items() for n in range(len(rows))]
+        for i in range(0, len(flat), XJOIN_CATS_BATCH):
+            part = flat[i:i + XJOIN_CATS_BATCH]
+            cats = hit_cats_many([cands[cid][0] for cid, _n in part], [out[cid][n] for cid, n in part], _SRC_COLS)
+            for (cid, n), c in zip(part, cats):
+                out[cid][n] = out[cid][n] + c
+    return out
+
+
+def _temp_free() -> int | None:
+    """SQLite が一時ファイルを置くフォルダの空き（バイト）。分からなければ None。"""
+    for d in [os.environ.get("SQLITE_TMPDIR"), os.environ.get("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp", "."]:
+        if d and os.path.isdir(d) and os.access(d, os.W_OK):
+            try:
+                return shutil.disk_usage(d).free
+            except OSError:
+                return None
+    return None
+
+
+def use_extract(con) -> bool:
+    """照合の前に「要る行だけの写し」を作るか。SHISU_XJOIN_EXTRACT=1 / 0 で決められる。既定（auto）は、成績表
+    （unified_all）が XJOIN_EXTRACT_MIN_ROWS 行以上のとき。"""
+    mode = os.environ.get("SHISU_XJOIN_EXTRACT", "auto").strip().lower()
+    if mode in ("0", "off", "no", "false"):
+        return False
+    if mode in ("1", "on", "yes", "true"):
+        return True
+    n = con.execute(f"SELECT MAX(rowid) FROM {UNIFIED}").fetchone()[0] or 0
+    return n >= XJOIN_EXTRACT_MIN_ROWS
+
+
+def build_extract(con, rows: list[dict], bases: list[str], families: tuple, log=print, label: str = "") -> bool:
+    """照合に要る成績表の行だけの写し temp.xj_ext を作る（作れたら True。作らなかったら False ＝ unified_all を直接引く）。
+
+    成績表が大きい（100GB 級）と、候補を1つずつ・馬の順に引く照合は、索引と行をばらばらの場所から読むことになり、
+    読み込みの待ちが時間のほとんどを占める。そこで照合の前に、
+      1. 全部の馬の候補 (結合データ, family, 指数) を重複なしで一時テーブルに集める（索引の順 ＝ 主キーの順に並ぶ）
+      2. 索引（idx_unified_match）だけを、その順に1回たどって、当たる行の番号（rowid）を集める（行の本体は読まない）
+      3. 行の本体を、番号の順に1回だけ読んで写す（同じ行を何頭ぶんも読み直さない・前から後ろへ読む）。区分（hit_cat・
+         low_tail_cat）も、このときに1行につき1回だけ計算する
+    としておき、照合は小さな写しに対して行う。写しは SQLite の一時ファイル（SQLITE_TMPDIR・TMPDIR・/var/tmp・/tmp）に
+    置くので、メモリは使わない。空きが足りなそうなら作らない。結果は unified_all を直接引いたときと同じ
+    （行の番号をそのまま持つので、同点の並びも同じ）。"""
+    if (con.execute("PRAGMA temp_store").fetchone() or [0])[0] == 2:      # 一時テーブルがメモリに載る設定では作らない
+        return False
+    t0 = time.monotonic()
+    chunk = max(1, _env_int("SHISU_XJOIN_CHUNK", XJOIN_CHUNK))
+    con.execute(f"CREATE TEMP TABLE {XJ_CAND} (k TEXT NOT NULL, f TEXT NOT NULL, i TEXT NOT NULL, "
+                "PRIMARY KEY (k, f, i)) WITHOUT ROWID")
+    pending: set[tuple] = set()
+    n_all = 0
+
+    def flush() -> None:
+        if pending:
+            con.executemany(f"INSERT OR IGNORE INTO temp.{XJ_CAND}(i, f, k) VALUES (?, ?, ?)",
+                            sorted(pending, key=lambda c: (c[2], c[1], c[0])))
+            pending.clear()
+
+    for row in rows:
+        for cand in entry_candidates(row, bases, families):      # (指数, family, キー)
+            pending.add(cand)
+            n_all += 1
+            if len(pending) >= chunk:
+                flush()
+    flush()
+    n_cand = con.execute(f"SELECT COUNT(*) FROM temp.{XJ_CAND}").fetchone()[0]
+    con.execute(f"CREATE TEMP TABLE {XJ_UID} (uid INTEGER PRIMARY KEY)")
+    con.execute(f'INSERT OR IGNORE INTO temp.{XJ_UID}(uid) SELECT s.rowid FROM temp.{XJ_CAND} c CROSS JOIN {UNIFIED} s '
+                'ON s."結合データ" = c.k AND s."family" = c.f AND s."indicator" = c.i')
+    n_uid = con.execute(f"SELECT COUNT(*) FROM temp.{XJ_UID}").fetchone()[0]
+    free = _temp_free()
+    if free is not None and free < n_uid * XJOIN_EXTRACT_ROW_BYTES * 1.2:
+        log(f"[WARN] {label}一時ファイルの置き場所の空き（{free / 1e9:.1f}GB）が、成績表の写し（{n_uid} 行・およそ "
+            f"{n_uid * XJOIN_EXTRACT_ROW_BYTES / 1e9:.1f}GB）に足りないので、写しを作らずに unified_all を直接引きます"
+            "（結果は同じ。時間はかかります。SQLITE_TMPDIR で空きのあるフォルダを指定できます）")
+        con.execute(f"DROP TABLE temp.{XJ_CAND}")
+        con.execute(f"DROP TABLE temp.{XJ_UID}")
+        return False
+    coldefs = (["uid INTEGER PRIMARY KEY", f"{q('結合データ')} TEXT"]
+               + [f"{q(c)} {_SQL_TYPES.get(c, 'TEXT')}" for c in _SRC_COLS] + ["hit_cat TEXT", "low_tail_cat TEXT"])
+    con.execute(f"CREATE TEMP TABLE {XJ_EXT} ({', '.join(coldefs)})")
+    ins = f"INSERT INTO temp.{XJ_EXT} VALUES ({', '.join('?' * (len(_SRC_COLS) + 4))})"
+    cur = con.execute(f'SELECT s.rowid, s."結合データ", {_SRC_SELECT} FROM temp.{XJ_UID} h CROSS JOIN {UNIFIED} s '
+                      'ON s.rowid = h.uid')
+    while True:
+        got = cur.fetchmany(XJOIN_CATS_BATCH)
+        if not got:
+            break
+        cats = hit_cats_many([r[1] for r in got], [r[2:] for r in got], _SRC_COLS)
+        con.executemany(ins, [tuple(r) + c for r, c in zip(got, cats)])
+    con.execute(f'CREATE INDEX temp.{XJ_EXT}_match ON {XJ_EXT}("結合データ", "family", "indicator")')
+    con.execute(f"DROP TABLE temp.{XJ_CAND}")
+    con.execute(f"DROP TABLE temp.{XJ_UID}")
+    log(f"[xjoin] {label}候補 {n_all} 件（重複なし {n_cand} 件）に当たる成績表の行 {n_uid} 行を写しました"
+        f"（{time.monotonic() - t0:.1f} 秒）")
+    return True
+
+
 def insert_hits(con: sqlite3.Connection, xname: str, rows: list[dict], bases: list[str], entries_table: str,
                 families: tuple, progress: bool = False) -> int:
     """rows（出馬表の馬）× bases（指数）を unified_all と照合して xname に INSERT する。戻り値: 入れた行数。
 
-    メモリを増やさないための形（family 数千 × 指数 数十では、1頭で数十万回の照合・数十万行のヒットになる）:
-    ・ヒット行は iter_hit_rows から1行ずつ受け取り、XJOIN_BATCH 行たまるごとに INSERT する（1頭ぶんの dict のリストを作らない）
-    ・キャッシュは HitCache（件数・行数の上限を照合1回ごとに見る。1頭を回し終えるまで膨らむことが無い）"""
-    ins = (f"INSERT INTO {q(xname)} ({', '.join(q(c) for c in HIT_COLUMNS)}) "
-           f"VALUES ({', '.join('?' * len(HIT_COLUMNS))})")
-    cache = HitCache(XJOIN_CACHE_LIMIT, XJOIN_CACHE_ROWS)
+    一括照合（2026-12-02〜。それまでは候補1つにつき1回の SELECT を、馬 × 指数 × family の数だけ発行していた）:
+    ・馬をまとまり（重複の無い候補が XJOIN_CHUNK 件になるまで）に分け、まとまりの候補 (結合データ, family, 指数) を
+      重複なしで一時テーブルに入れて、成績表と1回の JOIN で引く（match_chunk）。同じ候補を何頭ぶんも引かない
+    ・成績表が大きいときは、先に「要る行だけの写し」を作ってから、それに対して照合する（build_extract）
+    ・書く行は、その場照合（matching.iter_hit_rows）と同じ行・同じ順（馬 → 指数 → family → キー → 複勝率_val・
+      連対率_val の大きい順で DEFAULT_LIMIT 行まで）。ただし、同じ馬（レース・馬番）・指数・family・キー・集計表の行は
+      1行だけにする（画面の dedupe_hits と同じ同一性。最初の1行を残す）
+    ・各行に hit_cat・low_tail_cat（区分。matching.hit_cats）を付ける
+    メモリに持つのは、まとまり1つぶんの候補とヒット行・INSERT 待ちの XJOIN_BATCH 行だけ。"""
+    families = tuple(families)
+    if not bases or not rows:
+        return 0
+    chunk = max(1, _env_int("SHISU_XJOIN_CHUNK", XJOIN_CHUNK))
+    ins = (f"INSERT INTO {q(xname)} ({', '.join(q(c) for c in XJOIN_COLUMNS)}) "
+           f"VALUES ({', '.join('?' * len(XJOIN_COLUMNS))})")
+
+    def horse_id(row) -> tuple:
+        return norm_text(row.get("レースID(新/馬番無)")), norm_text(row.get("馬番"))
+
+    # 同じ馬（レース・馬番）が出馬表に2行以上あるときだけ、行をまたいで同じ行を見分ける（ふつうは1行。馬ごとの集合で足りる）
+    twice = collections.Counter(horse_id(r) for r in rows)
+    shared: dict[tuple, set] = {k: set() for k, n in twice.items() if n > 1}
+    label = f"{xname}: "
+    _drop_temp(con)
     total, batch = 0, []
-    for i, row in enumerate(rows, 1):
-        if bases:
-            for t in iter_hit_rows(con, row, bases, entries_table, families, cache):
-                batch.append(t)
-                if len(batch) >= XJOIN_BATCH:
-                    con.executemany(ins, batch)
-                    total += len(batch)
-                    batch.clear()
-        if progress and (i % XJOIN_PROGRESS_EVERY == 0 or i == len(rows)):
-            print(f"[xjoin] {xname}: {i}/{len(rows)} 頭, hits {total + len(batch)}", flush=True)
-    if batch:
-        con.executemany(ins, batch)
-        total += len(batch)
+    group: list[tuple] = []           # (馬の値, その馬の「もう書いた行」の集合, 候補 [(指数, family, キー)…])。1頭が2つに分かれることもある
+    uniq: set[tuple] = set()          # まとまりの候補（重複なし。group の候補と同じタプル）
+    try:
+        source, has_cats = UNIFIED, False
+        if use_extract(con) and build_extract(con, rows, bases, families, label=label):
+            source, has_cats = f"temp.{XJ_EXT}", True
+        con.execute(f"CREATE TEMP TABLE {XJ_WANT} (cid INTEGER PRIMARY KEY, k TEXT, f TEXT, i TEXT)")
+
+        def flush() -> None:
+            nonlocal total
+            if not group:
+                return
+            order = sorted(uniq, key=lambda c: (c[2], c[1], c[0]))          # (結合データ, family, 指数) の順 ＝ 照合の索引の順
+            ids = {c: n for n, c in enumerate(order)}
+            hits = match_chunk(con, [(key, fam, base) for base, fam, key in order], source, has_cats)
+            for horse, seen, mine in group:
+                for cand in mine:
+                    found = hits.get(ids[cand])
+                    if not found:
+                        continue
+                    base, fam, key = cand
+                    head = horse + (base, key)
+                    for h in found:
+                        ident = (base, fam, key, h[_SRC_TABLE])
+                        if ident in seen:
+                            continue
+                        seen.add(ident)
+                        batch.append(head + h)
+                        if len(batch) >= XJOIN_BATCH:
+                            con.executemany(ins, batch)
+                            total += len(batch)
+                            batch.clear()
+            group.clear()
+            uniq.clear()
+
+        for i, row in enumerate(rows, 1):
+            horse = horse_values(row, entries_table)
+            seen = shared.get(horse_id(row))
+            if seen is None:
+                seen = set()
+            mine: list[tuple] = []
+            for cand in entry_candidates(row, bases, families):
+                mine.append(cand)
+                uniq.add(cand)
+                if len(uniq) >= chunk:          # 1頭の途中でも照合する（family が多いと1頭で数十万件の候補になる）
+                    group.append((horse, seen, mine))
+                    flush()
+                    mine = []
+            if mine:
+                group.append((horse, seen, mine))
+            if i == len(rows):
+                flush()
+            if progress and (i % XJOIN_PROGRESS_EVERY == 0 or i == len(rows)):
+                print(f"[xjoin] {xname}: {i}/{len(rows)} 頭, hits {total + len(batch)}", flush=True)
+        if batch:
+            con.executemany(ins, batch)
+            total += len(batch)
+            batch.clear()
+    finally:
+        _drop_temp(con)
     return total
+
+
+def _create_xjoin_indexes(con: sqlite3.Connection, xname: str) -> None:
+    rid = q("レースID(新/馬番無)")
+    con.execute(f'CREATE INDEX {q("idx_" + xname + "_race")} ON {q(xname)}({rid})')
+    # /entries/hits: 区分のある行（hit_cat・low_tail_cat が空でない行）だけを、行の本体を読まずに選ぶ
+    con.execute(f'CREATE INDEX {q("idx_" + xname + "_cat")} ON {q(xname)}({rid}, "hit_cat", "low_tail_cat")')
+    # /entries/wedge: 馬 × 指数の集計（件数・最大）と絞り込み。adjusted_WEDGE・WEDGE も持たせて、集計では行の本体を読まない
+    con.execute(f'CREATE INDEX {q("idx_" + xname + "_wedge")} ON {q(xname)}'
+                f'({rid}, "odds_mode", "base", "馬番", "adjusted_WEDGE", "WEDGE")')
 
 
 def build_xjoin(con: sqlite3.Connection, entries_table: str, families=None) -> dict:
@@ -697,14 +925,14 @@ def build_xjoin(con: sqlite3.Connection, entries_table: str, families=None) -> d
     families = tuple(families or fam_registry.active_names())
     xname = xjoin_table_for(entries_table)
     con.execute(f"DROP TABLE IF EXISTS {q(xname)}")
-    coldefs = [f"{q(c)} {_SQL_TYPES.get(c, 'TEXT')}" for c in HIT_COLUMNS]
+    coldefs = [f"{q(c)} {_SQL_TYPES.get(c, 'TEXT')}" for c in XJOIN_COLUMNS]
     con.execute(f"CREATE TABLE {q(xname)} ({', '.join(coldefs)})")
     cur = con.execute(f"SELECT * FROM {q(entries_table)}")
     names = [d[0] for d in cur.description]
     rows = [dict(zip(names, r)) for r in cur.fetchall()]
     bases = match_bases(names, families)       # 条件のみの family があれば、指数の名前「条件のみ」でも1回照合する
     total = insert_hits(con, xname, rows, bases, entries_table, families, progress=True)
-    con.execute(f'CREATE INDEX {q("idx_" + xname + "_race")} ON {q(xname)}("レースID(新/馬番無)")')
+    _create_xjoin_indexes(con, xname)
     return {"table_name": xname, "source_file": entries_table, "kind": "xjoin", "n_rows": total,
             "indicator": ",".join(bases)}
 
@@ -734,7 +962,7 @@ def match_signatures(con: sqlite3.Connection, entries_table: str) -> dict:
 def xjoin_record(con: sqlite3.Connection, entries_table: str) -> dict:
     """照合結果（xjoin）が何から作られたか: 成績表の印（unified_stamp）と、出馬表の照合を決める値のハッシュ。
     照合結果と同じトランザクションで __build_info__ に残す（途中で止まった実行の照合結果には、古い記録が残るか記録が無い）。"""
-    return {"unified": get_info(con, UNIFIED_STAMP), **match_signatures(con, entries_table)}
+    return {"unified": get_info(con, UNIFIED_STAMP), "rules": rules_digest(), **match_signatures(con, entries_table)}
 
 
 def load_xjoin_record(con: sqlite3.Connection, xname: str) -> dict | None:
@@ -752,6 +980,8 @@ def partial_blocker(rec: dict | None, now: dict, targets) -> str | None:
         return "この照合結果を作ったときの記録がありません（前の版で作った・前の実行が途中で止まった）"
     if rec.get("unified") != now["unified"]:
         return "今の成績表（unified_all）より前に作った照合結果です"
+    if rec.get("rules") != now.get("rules"):
+        return "区分の判定規則（shisu/classify.py）が、照合結果を作ったときから変わっています（区分の列を付け直します）"
     if rec.get("plain") != now["plain"]:
         return "馬・騎手・枠・コースや前走の条件が、照合結果を作ったときの出馬表から変わっています"
     skip = set(targets)
@@ -770,8 +1000,8 @@ def refresh_xjoin(con: sqlite3.Connection, entries_table: str, targets: list[str
     xname = xjoin_table_for(entries_table)
     if not table_exists(con, xname):
         return None
-    if [r[1] for r in con.execute(f"PRAGMA table_info({q(xname)})")] != list(HIT_COLUMNS):
-        return None
+    if [r[1] for r in con.execute(f"PRAGMA table_info({q(xname)})")] != list(XJOIN_COLUMNS):
+        return None                             # 前の版の形（hit_cat・low_tail_cat の無い照合結果）も、全部作り直す
     cur = con.execute(f"SELECT * FROM {q(entries_table)}")
     names = [d[0] for d in cur.description]
     rows = [dict(zip(names, r)) for r in cur.fetchall()]

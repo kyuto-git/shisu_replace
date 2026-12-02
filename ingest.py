@@ -52,10 +52,10 @@ def main(argv=None) -> int:
     ap.add_argument("--keibaai-start", type=int)
     ap.add_argument("--keibaai-end", type=int)
     ap.add_argument("--interval", type=float, help="スクレイピングのアクセス間隔（秒。全取得元に同じ値。既定は取得元ごと）")
-    ap.add_argument("--baba-turf", default=None, metavar="{auto,良,稍・重,不}",
+    ap.add_argument("--baba-turf", default=None, metavar="{auto,良,稍,重,不}",
                     help="過去SP・ST指数（--sources past）の想定の馬場状態（芝）。auto = ベースCSVの 馬場状態 の列（無ければ指定なし）。"
                          "省くと前に保存した値（past_perf_settings.json。無ければ auto）")
-    ap.add_argument("--baba-dirt", default=None, metavar="{auto,良,稍・重,不}", help="同（ダ）")
+    ap.add_argument("--baba-dirt", default=None, metavar="{auto,良,稍,重,不}", help="同（ダ）")
     ap.add_argument("--baba-place", action="append", default=None, metavar="場所:芝=値,ダ=値",
                     help="場所別の想定の馬場状態（何回でも書ける。例 --baba-place 東京:芝=良,ダ=稍重 --baba-place 京都:芝=重,ダ=不）。"
                          "その場所のその芝・ダは --baba-turf / --baba-dirt より先に使う。自動 = 全体の指定に従う。"

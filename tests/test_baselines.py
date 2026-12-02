@@ -1177,6 +1177,89 @@ def test_by_place_going_reaches_the_entries_through_calc_and_build_db(site, caps
     assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": {}}
 
 
+def test_heavy_going_chosen_at_calc_reaches_the_dirt_baseline_of_build_db(site, capsys):
+    """（2026-12-02）想定の馬場状態は4区分で残る: calc_entry_hensachi に 重 を付けると、記録（entries_out/past_perf_baba.json）は
+    重 のまま残り、引数なしの build_db --entries-only がダートの今走の基準値を 重不良 の側で引く（前は 稍・重 に丸めて残したので、
+    build_db は 良稍 の側で引いていた）。稍重 は 稍 として残り 良稍。過去SP・ST の値は 稍 でも 重 でも同じ（段階①は3区分）。
+    前の形の記録・設定ファイル（稍・重）は今までどおり読める: 芝 = 良以外・ダ = 良稍。"""
+    root, _base, ent, _sp, _st = site
+    import build_db, calc_entry_hensachi
+    ent = ent.sort_values(RID).reset_index(drop=True)
+    cells = o_cells(root / "baseline" / B.FILES["SP"])
+    record = root / "entries_out" / PP.USED_BABA_FILE
+    track = {**O_TRACK, "芝": {**O_TRACK["芝"], "稍・重": "良以外"}, "ダ": {**O_TRACK["ダ"], "稍・重": "良稍"}}
+
+    def base_of(by=None, turf="", dirt=""):
+        out = []
+        for _i, r in ent.iterrows():
+            key, whole = ("turf", turf) if r["芝ダ"] == "芝" else ("dirt", dirt)
+            baba = (by or {}).get(r["場所"], {}).get(key) or whole
+            out.append(o_lookup(cells, r["芝ダ"], "古馬1勝", track[r["芝ダ"]][baba], O_PG[r["場所"]], O_BAND[(r["芝ダ"], int(r["距離"]))]))
+        return out
+
+    def want(e, **kw):
+        return [o_now_label("SP", *[o_num(e.loc[i, n]) for n in B.NOW_INDICATORS["SP"]], b) for i, b in enumerate(base_of(**kw))]
+    dirt = [i for i, v in enumerate(ent["芝ダ"]) if v == "ダ"]
+    # ダートの基準値は 良稍 と 重不良 で違う（違わなければ、下の突き合わせは何も確かめていない）
+    assert [base_of(dirt="重")[i] for i in dirt] != [base_of(dirt="稍")[i] for i in dirt]
+    assert base_of(dirt="稍") == base_of(dirt="稍・重") == base_of() and base_of(turf="稍") == base_of(turf="重") == base_of(turf="稍・重")
+    pp_cols = list(PP.INDICATORS)
+    try:
+        # 全体の指定: 重 は 重 のまま記録に残る
+        capsys.readouterr()
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-turf", "重", "--baba-dirt", "重"]) == 0
+        assert "想定の馬場状態 芝 重・ダ 重" in capsys.readouterr().out
+        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "重", "baba_dirt": "重", "by_place": {}}
+        _rc, heavy = entries_table(root)
+        assert "今走の馬場の想定 芝 重・ダ 重（calc_entry_hensachi が使った想定）" in capsys.readouterr().out
+        assert heavy["過去SP今走基準比"].tolist() == want(heavy, turf="重", dirt="重")
+        # 稍重 は 稍 として残る: 過去SP・ST の値は 重 のときと同じ、ダートの基準値だけが 良稍 の側
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-turf", "稍重", "--baba-dirt", "稍重"]) == 0
+        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "稍", "baba_dirt": "稍", "by_place": {}}
+        _rc, soft = entries_table(root)
+        assert soft[pp_cols].equals(heavy[pp_cols])
+        assert soft["過去SP今走基準比"].tolist() == want(soft, turf="稍", dirt="稍")
+        differs = [i for i in dirt if heavy.loc[i, "過去SP今走基準比"] != soft.loc[i, "過去SP今走基準比"]]
+        turf_same = [i for i in range(len(ent)) if i not in dirt]
+        assert differs and heavy.loc[turf_same, "過去SP今走基準比"].tolist() == soft.loc[turf_same, "過去SP今走基準比"].tolist()
+        # 場所別の指定も同じ（calc の3区分への丸めは計算のときだけ）
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-place", "東京:芝=稍重,ダ=重"]) == 0
+        by = {"東京": {"turf": "稍", "dirt": "重"}}
+        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": by}
+        _rc, placed = entries_table(root)
+        assert "／場所別: 東京(芝 稍・ダ 重)（calc_entry_hensachi が使った想定）" in capsys.readouterr().out
+        assert placed[pp_cols].equals(heavy[pp_cols]) and placed["過去SP今走基準比"].tolist() == heavy["過去SP今走基準比"].tolist()
+        # 前の形の記録（3区分で保存していた 稍・重）: エラーにならず、芝 = 良以外・ダ = 良稍（今までどおり）
+        record.write_text(json.dumps({"baba_turf": "稍・重", "baba_dirt": "稍・重", "by_place": {"東京": {"dirt": "稍・重"}}},
+                                     ensure_ascii=False), encoding="utf-8")
+        assert PP.load_used_baba(record.parent) == {"baba_turf": "稍・重", "baba_dirt": "稍・重", "by_place": {"東京": {"dirt": "稍・重"}}}
+        _rc, old = entries_table(root)
+        assert old["過去SP今走基準比"].tolist() == want(old, turf="稍・重", dirt="稍・重") == soft["過去SP今走基準比"].tolist()
+        # 前の形の設定ファイル（/ingest で保存した 稍・重）も同じ。新しい形（重）なら 重不良 の側
+        record.unlink()
+        PP.config.past_perf_settings_path().write_text('{"baba_turf": "稍・重", "baba_dirt": "稍・重"}', encoding="utf-8")
+        _rc, old2 = entries_table(root)
+        assert old2["過去SP今走基準比"].tolist() == soft["過去SP今走基準比"].tolist()
+        PP.save_settings("auto", "重")
+        _rc, new2 = entries_table(root)
+        assert [new2.loc[i, "過去SP今走基準比"] for i in dirt] == [heavy.loc[i, "過去SP今走基準比"] for i in dirt]
+        # 一部の指数だけの差し替え: 稍・重 の記録に 重 を付けても、過去SP・ST の値は混ざらない（同じ3区分）→ 警告せず、記録は 重 に
+        PP.config.past_perf_settings_path().unlink()
+        assert calc_entry_hensachi.main(["--merge-only", "--clean", "--baba-dirt", "稍・重"]) == 0
+        assert json.loads(record.read_text(encoding="utf-8"))["baba_dirt"] == "稍・重"
+        capsys.readouterr()
+        assert calc_entry_hensachi.main(["--indicators", "過去SP_3走平均", "--baba-dirt", "重"]) == 0
+        assert "[WARN]" not in capsys.readouterr().out
+        assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "重", "by_place": {}}
+        assert calc_entry_hensachi.main(["--indicators", "過去SP_3走平均", "--baba-dirt", "不"]) == 0     # 3区分が違えば今までどおり警告
+        assert "[WARN] 過去SP・ST: 過去SP_3走平均 だけを、前と違う想定の馬場状態" in capsys.readouterr().out
+        assert json.loads(record.read_text(encoding="utf-8"))["baba_dirt"] == "重"
+    finally:
+        PP.config.past_perf_settings_path().unlink(missing_ok=True)
+        assert calc_entry_hensachi.main(["--merge-only", "--clean"]) == 0 and build_db.main(["--entries-only"]) == 0
+    assert json.loads(record.read_text(encoding="utf-8")) == {"baba_turf": "auto", "baba_dirt": "auto", "by_place": {}}
+
+
 def past_entries(base, dates):
     """過去の開催日を出馬表の形に（馬場状態の列つき。取消・除外の馬は出馬表に出ないので除く）。"""
     day = base[base[RID].str[:8].isin(dates)]

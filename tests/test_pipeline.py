@@ -719,7 +719,8 @@ def test_hits_page_drops_redundant_normal_marks_hot_rows_and_scrolls(base, monke
             _fake_hit(r1, "ZI", "odds50p", 22, "axis"),
             _fake_hit(r2, "SAV", "normal", 40, "axis"), _fake_hit(r2, "SAV", "odds10u", 30, "axis"),       # 件数が離れている → 残す
             _fake_hit(r3, "ZI", "normal", 25, "keshi")]
-    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows: (list(fake), "xjoin"))
+    monkeypatch.setattr(am, "XJOIN_SQL", False)     # 偽のヒット行は、全行を読む経路で使う
+    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows, **k: (list(fake), "xjoin"))
     c = am.app.test_client()
     q = {"table": "entries_merged_hensachi", "rid": rid, "cut_low_10u": "0"}      # 過剰人気カットは別のテストで
     page = c.get("/entries/hits", query_string=q).get_data(as_text=True)
@@ -866,7 +867,8 @@ def test_hits_page_favorite_cut_keshi_counts_and_danger_badges(base, monkeypatch
         good(_fake_hit(r6, "SAV", "odds10u", 30, "axis")), _fake_hit(r6, "ZI", "odds10u", 25, "keshi"),
         _fake_hit(r6, "ZI", "normal", 60, "keshi", family="rankB"), _fake_hit(r6, "先行", "normal", 60, "keshi", family="rankB"),
     ]
-    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows: (list(fake), "xjoin"))
+    monkeypatch.setattr(am, "XJOIN_SQL", False)     # 偽のヒット行は、全行を読む経路で使う
+    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows, **k: (list(fake), "xjoin"))
     c = am.app.test_client()
     q = {"table": "entries_merged_hensachi", "rid": rid}
 
@@ -1265,7 +1267,8 @@ def test_notes_are_saved_and_shown_in_red_on_the_hits_and_wedge_pages(base, monk
     other_region = {**_fake_hit(r2, "ZI", "odds10_50", 30, "axis", family="rankJ"), "region": "全場", "複勝回収値": 130.0}
     keshi = _fake_hit(r2, "SAV", "normal", 60, "keshi", family="rankB", key="東京×ダ×1600×定量×1・2_勝×10位~")
     fake = [noted, same_other_band, other_region, keshi]
-    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows: (list(fake), "xjoin"))
+    monkeypatch.setattr(am, "XJOIN_SQL", False)     # 偽のヒット行は、全行を読む経路で使う
+    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows, **k: (list(fake), "xjoin"))
     c = am.app.test_client()
     q = {"table": "entries_merged_hensachi", "rid": rid, "cut_low_10u": "0"}
 
@@ -1384,7 +1387,8 @@ def test_notes_are_saved_and_shown_in_red_on_the_hits_and_wedge_pages(base, monk
     other = tmp_path / "rebuilt.db"
     shutil.copy(base / "racing.db", other)
     am2 = _app(base, monkeypatch, other)
-    monkeypatch.setattr(am2, "collect_hits", lambda con, table, rows: (list(fake), "xjoin"))
+    monkeypatch.setattr(am2, "XJOIN_SQL", False)     # 偽のヒット行は、全行を読む経路で使う
+    monkeypatch.setattr(am2, "collect_hits", lambda con, table, rows, **k: (list(fake), "xjoin"))
     assert ">共通に戻す</a>" in am2.app.test_client().get("/entries/hits", query_string=q).get_data(as_text=True)
     # ---- メモのファイルが壊れていても画面は出る（メモなし・理由を表示）。保存はしない（人が書いたメモを上書きしない）
     notes_file.write_text('{"notes": [', encoding="utf-8")
@@ -1418,7 +1422,8 @@ def test_hits_page_excludes_tradeoff_keshi_and_shows_the_gate_in_the_rules(base,
             _fake_hit(r1, "ZI", "odds10u", 25, "keshi", family="rankB")]                    # 共通の規則の消し → 残す
     tradeoff = [fav_only({**_fake_hit(r1, "SAV", "odds10u", 25, "keshi", family=f), "base": b, "indicator": b})
                 for f, b in (("rankJ", "瞬発"), ("rankBJ", "持続"), ("normalJ", "追走"))]   # 先行と負の相関 → 除く
-    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows: (list(fake + tradeoff), "xjoin"))
+    monkeypatch.setattr(am, "XJOIN_SQL", False)     # 偽のヒット行は、全行を読む経路で使う
+    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows, **k: (list(fake + tradeoff), "xjoin"))
     c = am.app.test_client()
     q = {"table": "entries_merged_hensachi", "rid": rid}
     page = c.get("/entries/hits", query_string=q).get_data(as_text=True)
@@ -1435,7 +1440,8 @@ def test_hits_page_excludes_tradeoff_keshi_and_shows_the_gate_in_the_rules(base,
     # 絶対軸・軸候補・消し候補・相手候補・穴の軸・軸の指数数・消し(2〜10倍未満)・その指数数（除いた3行は数えない → 判定も付かない）
     assert nums == ["", "1", "2", "", "1", "1", "2", "2"] and "kd-" not in row1
     # 軸が無ければ除かない（3行とも消し候補に出て、消優勢になる）
-    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows: (list(fake[1:] + tradeoff), "xjoin"))
+    monkeypatch.setattr(am, "XJOIN_SQL", False)     # 偽のヒット行は、全行を読む経路で使う
+    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows, **k: (list(fake[1:] + tradeoff), "xjoin"))
     page = c.get("/entries/hits", query_string=q).get_data(as_text=True)
     assert "負の相関にある指数の軸ヒットにより除外した消し候補" not in page
     assert "消し候補（6）" in page.split("馬ごとの該当数", 1)[1] and "⚠️消優勢 1頭" in page
@@ -1476,7 +1482,8 @@ def test_hits_page_lists_condition_special_hits_below_the_four_tables(base, monk
             low(r2, "BC", "odds10u", 30, "axis", "6~9位", frc=130.0),
             _fake_hit(r1, "ZI", "odds10_50", 22, "axis"),                                     # 末尾が上位の軸（4区分の表）
             _fake_hit(r2, "SAV", "normal", 60, "keshi", family="rankB", key="東京×ダ×1600×定量×1・2_勝×10位~")]
-    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows: (list(fake), "xjoin"))
+    monkeypatch.setattr(am, "XJOIN_SQL", False)     # 偽のヒット行は、全行を読む経路で使う
+    monkeypatch.setattr(am, "collect_hits", lambda con, table, rows, **k: (list(fake), "xjoin"))
     c = am.app.test_client()
     q = {"table": "entries_merged_hensachi", "rid": rid}
     page = c.get("/entries/hits", query_string=q).get_data(as_text=True)
@@ -1560,6 +1567,7 @@ def test_pages_classify_db_rows_with_their_win_rate_and_wedge(base, monkeypatch,
             n2 = con.execute(f'UPDATE "{xj}" SET {sets} WHERE "テーブル名" = ? AND key = ?',
                              [*vals.values(), h["テーブル名"], h["key"]]).rowcount
             assert n1 == 1 and n2 >= 1
+        synth.recat_xjoin(con, xj)                    # 照合結果の成績を直接書き換えたので、区分の列も付け直す
         con.commit()
     want = {ident(h): cat for h, cat, _v in plans}
     # 値を1つ落とすと区分が変わる行であること（勝率_val・WEDGE が届いていなければ、下の確認は落ちる）

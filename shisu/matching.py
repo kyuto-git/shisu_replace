@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping
 
 from . import families as _families
 from .conditions import CONDITION_COLUMNS
@@ -14,6 +16,8 @@ from .csvio import norm_text
 from .families import entry_key_candidates
 from .indicators import CONDITION_ONLY
 from .classify import FIELD_COLUMNS as CLASSIFY_COLUMNS
+from .classify import classify, low_tail_axis_category, rule_settings
+from .classify import record as classify_record
 from .wedge import WEDGE_COLUMNS
 
 UNIFIED = "unified_all"
@@ -26,6 +30,13 @@ META_COLUMNS = ("テーブル名", "family", "odds_mode", "rank_scheme", "indica
 # ヒット行（xjoin テーブルの列もこの順）
 HORSE_COLUMNS = ("日付", "レースID(新)", "レースID(新/馬番無)", "場 R", "馬番", "枠番", "枠番グループ", "騎手", "馬名")
 HIT_COLUMNS = ("source_table",) + HORSE_COLUMNS + ("base", "key") + META_COLUMNS + STAT_COLUMNS
+# 照合結果のテーブル（entries_xjoin_*。build_db が書く）は、ヒット行の列のあとに、事前に計算した区分を持つ（2026-12-02〜）:
+#   hit_cat      = classify の結果（abs / axis / keshi / opp。区分なしは ""）
+#   low_tail_cat = low_tail_axis_category の結果（abs / axis。条件特化ヒットでなければ ""）
+# 画面（/entries/hits）は、この2列で区分のある行だけを SQL で取り出す（1レースの全行を読まない）。区分は成績表の行
+# （結合データ・指数・オッズ帯・成績）だけで決まり、馬には依らない
+XJOIN_CAT_COLUMNS = ("hit_cat", "low_tail_cat")
+XJOIN_COLUMNS = HIT_COLUMNS + XJOIN_CAT_COLUMNS
 
 DEFAULT_LIMIT = 50
 # 区分の判定（classify の SQL 版）が読む列（件数・勝率_val・連対率_val・複勝率_val・掲示板率_val・回収値・WEDGE）も要る:
@@ -89,6 +100,64 @@ def entry_fields(row: Mapping, base: str) -> dict:
     return out
 
 
+def entry_candidates(row: Mapping, bases: Iterable[str],
+                     families: Iterable[str] | None = None) -> Iterator[tuple[str, str, str]]:
+    """出馬表1頭の照合の候補 (指数 base, family, 結合データ) を、照合の順（指数 → family → キー）で返す（ジェネレータ）。
+    その場照合（iter_hit_rows）と build_db の一括照合で共通。同じキーが2つのスキームから出れば2回返す（そのまま）。
+    キーは部品と 順位・偏差値帯 だけで決まる（指数の名前は入らない）ので、同じ (順位, 偏差値帯) の指数どうしでは作り直さない。
+    障害レースの行は何も返さない。"""
+    families = tuple(families) if families is not None else _families.active_names()
+    if is_jump_row(row):              # 障害レース: 過去側は集計していない（コースを含まない family でも照合しない）
+        return
+    # 指数を使う family は指数（base）ごとに、指数を使わない family（条件のみ）は base = CONDITION_ONLY で1回だけ照合する
+    indexed, plain = _families.split_no_index(families)
+    memo: dict[tuple, list[tuple[str, str]]] = {}
+    for base in bases:
+        fams = plain if base == CONDITION_ONLY else indexed
+        if not fams:
+            continue
+        fields = entry_fields(row, base)
+        mk = (base == CONDITION_ONLY, fields["順位"], fields["偏差値帯"])
+        cands = memo.get(mk)
+        if cands is None:
+            cands = memo[mk] = [(fam, key) for fam, cs in entry_key_candidates(fields, fams).items() for key, _sc in cs]
+        for fam, key in cands:
+            yield base, fam, key
+
+
+def hit_record(h: Mapping) -> dict:
+    """ヒット行（照合結果・成績表の行）→ classify に渡す値（件数・勝率_val・連対率_val・複勝率_val・掲示板率_val・
+    複勝回収値・単勝適正回収値・WEDGE と key・indicator）。条件のみの family の行は indicator で上限ゲートを見分ける。"""
+    return classify_record(h, key=h.get("key"), indicator=h.get("indicator") or h.get("base"))
+
+
+def hit_cats(h: Mapping) -> tuple[str, str]:
+    """ヒット行の (hit_cat, low_tail_cat)。画面の hit_category・low_tail_category と同じ判定（区分なしは ""）。"""
+    rec = hit_record(h)
+    mode = h.get("odds_mode") or "normal"
+    return classify(rec, mode) or "", low_tail_axis_category(rec, mode) or ""
+
+
+def hit_cats_many(keys, rows, columns) -> list[tuple[str, str]]:
+    """hit_cats のまとめ版: rows = 成績表の行（columns の順の値の並び）、keys = その行の結合データ。戻り値は行ごとの
+    (hit_cat, low_tail_cat)。build_db が照合結果に書く区分の列はこれで作る。判定は画面と同じ1行版の関数（hit_cats）を
+    そのまま通す（ベクトル版 classify_frame も試したが、結合データの文字列の処理が同じだけかかり速くならなかったので、
+    画面の判定と定義上ずれないほうを使う）。"""
+    cols = tuple(columns)
+    out = []
+    for key, r in zip(keys, rows):
+        h = dict(zip(cols, r))
+        h["key"] = key
+        out.append(hit_cats(h))
+    return out
+
+
+def rules_digest() -> str:
+    """区分の判定規則（classify.rule_settings）のハッシュ。照合結果に書いた hit_cat・low_tail_cat が、今のコードの規則で
+    計算したものかを見分ける（build_db が照合結果の記録に残し、画面が比べる）。"""
+    return hashlib.sha256(json.dumps(rule_settings(), ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 # 照合結果のキャッシュの上限（件数と、持っている行数の両方）。family が数千・指数が数十だと1頭で数十万回の照合になるので、
 # 上限は「照合1回ごと」に見る（1頭を回し終えてから見ると、その間は無制限に膨らむ）
 CACHE_MAX_KEYS = 20_000
@@ -141,6 +210,11 @@ def query_unified(conn: sqlite3.Connection, key: str, family: str, indicator: st
     return [dict(zip(names, tuple(r))) for r in query_hit_rows(conn, key, family, indicator, limit)]
 
 
+def horse_values(row: Mapping, source_table: str) -> tuple:
+    """ヒット行の先頭の値（source_table と HORSE_COLUMNS）。"""
+    return (source_table,) + tuple(norm_text(row.get(c)) for c in HORSE_COLUMNS)
+
+
 def iter_hit_rows(conn: sqlite3.Connection, row: Mapping, bases: Iterable[str], source_table: str,
                   families: Iterable[str] | None = None, cache: dict | None = None,
                   limit: int = DEFAULT_LIMIT):
@@ -149,28 +223,17 @@ def iter_hit_rows(conn: sqlite3.Connection, row: Mapping, bases: Iterable[str], 
     bases は指数の名前（match_bases の結果）。CONDITION_ONLY が入っていれば、指数を使わない family をその名前で1回だけ照合する。
     cache は HitCache（上限つき）。省略するとこの1頭の中だけのキャッシュ。"""
     cache = HitCache() if cache is None else cache
-    families = tuple(families) if families is not None else _families.active_names()
-    if is_jump_row(row):              # 障害レース: 過去側は集計していない（コースを含まない family でも照合しない）
-        return
-    horse = (source_table,) + tuple(norm_text(row.get(c)) for c in HORSE_COLUMNS)
-    # 指数を使う family は指数（base）ごとに、指数を使わない family（条件のみ）は base = CONDITION_ONLY で1回だけ照合する
-    indexed, plain = _families.split_no_index(families)
-    for base in bases:
-        fams = plain if base == CONDITION_ONLY else indexed
-        if not fams:
-            continue
-        fields = entry_fields(row, base)
-        for fam, cands in entry_key_candidates(fields, fams).items():
-            for key, _scheme in cands:
-                ck = (key, fam, base)
-                hits = cache.get(ck)
-                if hits is None:
-                    hits = query_hit_rows(conn, key, fam, base, limit)
-                    _cache_put(cache, ck, hits)
-                if hits:
-                    head = horse + (base, key)
-                    for h in hits:
-                        yield head + tuple(h)
+    horse = horse_values(row, source_table)
+    for base, fam, key in entry_candidates(row, bases, families):
+        ck = (key, fam, base)
+        hits = cache.get(ck)
+        if hits is None:
+            hits = query_hit_rows(conn, key, fam, base, limit)
+            _cache_put(cache, ck, hits)
+        if hits:
+            head = horse + (base, key)
+            for h in hits:
+                yield head + tuple(h)
 
 
 def match_entry_row(conn: sqlite3.Connection, row: Mapping, bases: Iterable[str], source_table: str,

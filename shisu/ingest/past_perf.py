@@ -4,7 +4,7 @@
       TARGET の出馬表CSV（entries_in/ に置く形）をそのまま選べる）
       結果指数は result_indices/、過去走の履歴は master_csv/__horse_perf_history__.csv.gz（無ければ csv_files の基本CSVから作る）
       raw_csv/ に未統合の基本CSV（先週分など）があれば、計算の前に csv_files/全場_*.csv に自動で統合する（raw_merge.auto_merge）
-想定の馬場状態（芝・ダ それぞれ 自動 / 良 / 稍・重 / 不）: 自動 ならベースCSVの 馬場状態 の列（無ければ指定なし）
+想定の馬場状態（芝・ダ それぞれ 自動 / 良 / 稍 / 重 / 不。計算では 稍 と 重 を同じ区分 稍・重 として扱う）: 自動 ならベースCSVの 馬場状態 の列（無ければ指定なし）
   場所別の指定（baba_by_place。JRA 10場 × 芝・ダ）があれば、その場所のその芝・ダは全体の指定より先に使う
 出力: past_sp_st/past_{sp,st}_{avg,max}{3,5}/{YYYYMMDD}_past_….csv（TARGET 取込用）と {元名}_{key}_merged.csv
 計算の規則は shisu/past_perf_indices.py（replace・calc_entry_hensachi と同じ関数）。
