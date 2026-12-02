@@ -1232,7 +1232,7 @@ aggregate が master を過去レースの**確定単勝オッズ**で絞って�
   - `tests/test_mining_only.py`: 照合の候補（`entry_candidates`）と一括照合（`match_chunk`）を数える形に（まとまりの大きさを小さくすると1頭の途中でも区切ること・写しの経路・INSERT のまとまり）
   - `tests/test_past_perf.py`・`tests/test_baselines.py`: 想定の馬場状態の4区分（稍重 → 稍・不良 → 不・前の形の 稍・重 を読む・`choice3`・`baba_record3`・設定ファイルと記録・/ingest のプルダウンの5つの選択肢と前の設定の選択肢・場所別）、`test_heavy_going_chosen_at_calc_reaches_the_dirt_baseline_of_build_db`（calc に 重 → 記録は 重 → 引数なしの build_db がダートの基準値を 重不良 で引く・稍重 は 良稍・過去SP・ST の値は同じ・前の形の記録と設定は 良稍・一部の指数だけの差し替えは3区分で比べる。基準値の写しを書き換えて、良稍 と 重不良 でラベルが必ず分かれるようにして確かめる）
   - `tests/test_pipeline.py`・`tests/test_condition_only.py`・`tests/synth.py`: 画面のその場照合を偽物に替えるテストは全行を読む経路で（`XJOIN_SQL = False`）、照合結果の成績の値を直接書き換えたテストは区分の列も付け直す（`synth.recat_xjoin`）
-- 件数: 773件（pandas 2.3.3・pandas 3.0.5・Docker（Python 3.11.18）で全件パス。2026-12-02）
+- 件数: 776件（pandas 2.3.3・pandas 3.0.5・Docker（Python 3.11.18）で全件パス。2026-12-02）
 
 ---
 
@@ -1357,7 +1357,7 @@ aggregate が master を過去レースの**確定単勝オッズ**で絞って�
     - /bias: 風向きのカラーコード（05/0E 向風・03/00 追風・08 横風等。カラーコードを除く前に判定）・気温 `"0810.0"`・負の値・降水量6区分の境目・気温 ±1・風速 ±0.5 と 2.5 の特則（風向きを無視）・開催日目（レースID(新) の13〜14桁目）±1・値の無いレースは不一致・O/E（E = Σ w×min(3,頭数)/頭数・O = Σ w×3着内・データのある馬だけ・ガード）・4角の前の頭数別の番手・枠（12頭以上）を確認。指摘1件: 条件緩和候補の含水率の幅が一律 +1.5 で、ダートは ±2.0 → ±3.5 にしかならなかった（依頼は ±4.0）→ 芝 +1.5／ダ +2.0（`RELAX_MOIST`。既定の幅ならどちらも ±4.0）。「新馬戦を含める」が クラス層「下級」には効かないのは、画面に明記した設計で依頼の「下級 ＝ 未勝利・1勝」とも合うので変えていない
   - 前の作業で落ちていたテスト2件（4区分にした想定を、テストの側の別計算が3区分の文字として比べていた・合成データでダートの 良稍 と 重不良 のラベルがたまたま同じだった）を直した
   - 確かめていないもの: 実データ（111GB の成績表・気象3種・騎手マトリクス・基本CSVの コース区分／4角／父タイプ名）での動きと時間。第三者の目（指摘役・反証役）による検証は今回は無い
-- テスト: test_xjoin_sql.py・test_bias.py を追加、test_mining_only・test_past_perf・test_baselines・test_pipeline・test_condition_only・synth を更新。773件
+- テスト: test_xjoin_sql.py・test_bias.py を追加、test_mining_only・test_past_perf・test_baselines・test_pipeline・test_condition_only・synth を更新。776件（3環境で全件パス）
 
 ### 2026-11-30 想定の馬場状態の場所別指定・raw_csv/ の自動統合・/ingest と Readme の説明
 - 背景: 東京は良・京都は重 のように開催場ごとに馬場が違う週末に、想定の馬場を全体（芝・ダ）でしか指定できなかった。先週分の基本CSVを過去走の履歴に入れるには、毎週 raw_csv/ に置いたうえで統合ボタンか replace が要った。画面と Readme だけでは、どこに何を置くか・過去SP・ST がどう計算されるかが分かりにくかった（ユーザーの依頼。既存の DB・master の作り直しが要らない範囲で）
