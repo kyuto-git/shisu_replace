@@ -2,7 +2,7 @@
 
 開発再開時の「思い出し用」要約。詳細な仕様は **CLAUDE.md** を参照（コードが正、CLAUDE.md はコードに合わせて更新）。
 
-更新日: 2026-12-02
+更新日: 2026-12-03
 
 ## 流れ
 
@@ -71,6 +71,7 @@ docker run --rm -v "$(pwd)":/app csv_processor_shisu python ingest.py --sources 
 - 照合（xjoin）の一括照合（2026-12-02。`build_db.insert_hits`・`match_chunk`・`build_extract`）: 候補 (結合データ, family, 指数) を10万件ずつ一時テーブルに入れて成績表と1回の JOIN で引く（成績表が500万行以上なら、先に「当たる行だけの写し」を一時ファイルに作る。`SQLITE_TMPDIR`）。結果は前の1キーずつの SELECT と行の順まで同じ。(馬, 指数, family, キー, 集計表) で一意・区分の列 `hit_cat`・`low_tail_cat` と索引3本。行は1行も削らない。実データでの時間は未確認（CLAUDE.md §9 の83）
 - 画面の SQL 化（2026-12-02）: /entries/hits は区分のある行だけを読む（`collect_hits(cats_only=True)`。結果は全行を読んだときと同じ）。/entries/wedge は「馬 × 指数」を GROUP BY、表を ORDER BY … LIMIT、CSV を逐次に返す。区分の列の無い前の形の照合結果・その場照合は今までの経路
 - 馬場バイアス調査 /bias（2026-12-02。`shisu/bias.py`・`shisu/bias_web.py`）: 基本CSV・race_marks/（5種＋気象3種 avg_wind_speed・temperature・precipitation）・ext_indices（StridePlus・安井）・騎手マトリクスから1頭1行の表（`master_csv/__bias_cache__.csv.gz`）を作り、似た開催日を探して O/E（脚質・枠・指数上位・騎手・血統・掛け合わせ）を出す。Markdown のコピーと /bias.md。DB は使わない
+- /bias の好走の定義と普段の好走率（2026-12-03。`shisu/bias.py`）: 表に 着順 `fin`・人気 `pop`（キャッシュ VERSION 2 → 前の表は自動で作り直し）。好走の定義 `hit`（URL・再集計・Markdown に引き継ぐ）= `bias`（既定。人気の分かる馬だけ。1人気2着内・2人気3着内・3人気以下は5着内かつ着順≦人気。3人気以下で4角10番手以下から3〜5着の馬は、同じレースで4角10番手以下から5着内がその1頭だけなら除外 `EXTREME_REAR_C4`）／`top3`（従来）。期待値は「過去全期間の普段の好走率」（O = Σw·好走・E = Σw·b・最低母数は Σb）。軸ごとのセル（芝ダ・頭数帯 〜10/11〜14/15〜・場所）、100頭（`BASELINE_MIN_N`）未満は広いセルへ、掛け合わせは組の実績か独立近似 min(1, p_all·Π(p_k/p_all))。`Prepared` が両定義ぶんを1回だけ計算（40万頭で約1.6秒・検索と集計 0.5秒）。表の列は 対象頭数 / 好走数（3着以内なら 3着内）/ 期待値 / 普段の率 / 今回率 / O/E / 判定。「数値の見方・使い方の目安」の折りたたみ。気象3種の地方競馬の行（RX01〜10 以外）は WARN に数えない
 - 場所別の想定馬場（2026-11-30）: 出馬表側の想定の馬場状態は、全体（芝・ダ）＋ JRA 10場ごとの上書き（`baba_by_place`）。優先は 場所別 → 全体 → 出馬表の 馬場状態 の列。`--baba-place 東京:芝=良,ダ=稍重`（calc_entry_hensachi・build_db・ingest.py。何回でも）か /ingest の「場所別の上書き」（今週の開催場が上・ほかは折りたたみ）。`past_perf_settings.json`・`entries_out/past_perf_baba.json` に `by_place`（前の形も読める）。calc が使った想定を build_db が引き継いで今走の3着内基準値を引く。replace は全体も場所別も使わない（確定の馬場状態だけ）
 - raw_csv/ の自動統合（2026-11-30。`raw_merge.auto_merge`）: 先週分の基本CSV（TARGET ★6タブ・名前に「タイム」「対戦」）を raw_csv/ に置くだけ。calc_entry_hensachi と /ingest の過去SP・ST が履歴を読む直前に csv_files/全場_*.csv へ統合する（無ければ何もしない・統合できないファイルは WARN で残して続ける・残ったファイルは変化があるまで読み直さない）。master・成績表は作り直さない（過去側は次のフルリビルドから）。止めるなら calc の `--no-raw-merge`
 - 逆引き `/entries/drill`（2026-11-16）: 条件（地域・指数・family・スキーム・オッズ帯・結合データ）に当たった過去の馬を master_csv から集計と同じ規則で取り出す。TARGET 貼付用のレースID（18桁・16桁。全件／好走／凡走）・コア分布サマリー・明細・CSV
