@@ -1405,7 +1405,10 @@ def entries_hits():
 WEDGE_SORTS = ("adjusted_WEDGE", "WEDGE", "WIN", "EDGE", "件数", "adjusted_WEDGE_件数", "馬番")
 WEDGE_VIEW_LIMIT = 3000        # 画面に出す行数の上限（CSV ダウンロードは全行）
 WEDGE_CSV_CHUNK = 2000         # CSV をこの行数ずつ返す（照合結果を SQLite から少しずつ読む経路）
-WEDGE_QUERY_KEYS = ("table", "rid", "ridn", "date", "odds_mode", "ind", "family", "uma", "sort", "dir")
+WEDGE_QUERY_KEYS = ("table", "rid", "ridn", "date", "odds_mode", "ind", "family", "uma", "sort", "dir", "barrel_th")
+# バレル率（馬 × 指数の要約）: その馬の該当キー（表に出す指数の行）のうち、adjusted_WEDGE が閾値以上の行の割合（2026-12-05〜）
+BARREL_THRESHOLDS = (0.60, 0.65, 0.70, 0.75, 0.80, 0.90, 1.00)
+DEFAULT_BARREL_THRESHOLD = 0.80
 WEDGE_CSV_COLUMNS = ("馬番", "枠番", "馬名", "騎手", "区分", "base", "family", "rank_scheme", "odds_mode", "region", "key",
                      "テーブル名", "件数", "WIN", "EDGE", "WEDGE", "adjusted_WEDGE", "adjusted_WEDGE_年数",
                      "adjusted_WEDGE_件数", "adjusted_WEDGE_最終年", "勝率_val", "連対率_val", "複勝率_val",
@@ -1466,8 +1469,27 @@ def sort_wedge_hits(hits: list[dict], sort: str = "adjusted_WEDGE", desc: bool =
     return sorted(hits, key=key)
 
 
-def wedge_matrix(race: list[dict], hits: list[dict], bases: list[str]) -> list[dict]:
-    """馬 × 指数の要約（その馬・指数で該当したキーの adjusted_WEDGE / WEDGE の最大と該当数）。"""
+def parse_barrel_threshold(v) -> float:
+    """バレル閾値の引数: BARREL_THRESHOLDS のどれか（0.8 も 0.80 も同じ）。空・読めない値・一覧に無い値は既定の 0.80。"""
+    try:
+        f = float(str(v).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_BARREL_THRESHOLD
+    for t in BARREL_THRESHOLDS:
+        if f == t:
+            return t
+    return DEFAULT_BARREL_THRESHOLD
+
+
+def _barrel(adj_n: int, barrel_n: int) -> dict:
+    return {"adj_n": adj_n, "barrel_n": barrel_n, "barrel_rate": barrel_n / adj_n if adj_n else None}
+
+
+def wedge_matrix(race: list[dict], hits: list[dict], bases: list[str],
+                 barrel_th: float = DEFAULT_BARREL_THRESHOLD) -> list[dict]:
+    """馬 × 指数の要約（その馬・指数で該当したキーの adjusted_WEDGE / WEDGE の最大と該当数）。
+    バレル率 = adj 平均と同じ行（表に出す指数の行のうち adjusted_WEDGE が数の行。件数 adj_n）のうち、
+    adjusted_WEDGE が barrel_th 以上（ちょうども入る）の行（barrel_n）の割合。adj_n が 0 なら None。"""
     by: dict[tuple, list[dict]] = {}
     for h in hits:
         by.setdefault((str(h.get("馬番")), h.get("base")), []).append(h)
@@ -1487,7 +1509,8 @@ def wedge_matrix(race: list[dict], hits: list[dict], bases: list[str]) -> list[d
         rows.append({"uma": uma, "waku": r.get("枠番", ""), "name": r.get("馬名", ""), "jockey": r.get("騎手", ""),
                      "cells": cells, "n": len(all_hits),
                      "adj_max": max(adj) if adj else None, "adj_mean": math.fsum(adj) / len(adj) if adj else None,
-                     "wedge_max": max(wed) if wed else None, "wedge_mean": math.fsum(wed) / len(wed) if wed else None})
+                     "wedge_max": max(wed) if wed else None, "wedge_mean": math.fsum(wed) / len(wed) if wed else None,
+                     **_barrel(len(adj), sum(1 for x in adj if x >= barrel_th))})
     return rows
 
 
@@ -1549,8 +1572,10 @@ def _wedge_order(sort: str, desc: bool) -> str:
     return f'({v}) IS NULL, ({v}) {"DESC" if desc else "ASC"}, ({w}) IS NULL, ({w}) DESC, {tail}'
 
 
-def wedge_matrix_sql(con, st: dict, where: str, params: list, race: list[dict], bases: list[str]) -> tuple[list[dict], int]:
-    """wedge_matrix と同じ要約を、絞り込んだ全行（WEDGE の低い行も）から GROUP BY で作る。戻り値: (要約, 絞り込んだ行数)。"""
+def wedge_matrix_sql(con, st: dict, where: str, params: list, race: list[dict], bases: list[str],
+                     barrel_th: float = DEFAULT_BARREL_THRESHOLD) -> tuple[list[dict], int]:
+    """wedge_matrix と同じ要約を、絞り込んだ全行（WEDGE の低い行も）から GROUP BY で作る。戻り値: (要約, 絞り込んだ行数)。
+    バレル率の行数は、馬ごとの平均の集計（集計用の索引だけを読む）に1列足して同時に数える（問い合わせは増やさない）。"""
     adj, wed = _numexpr("adjusted_WEDGE"), _numexpr("WEDGE")
     src = _indexed(st, "_wedge")
     cells: dict[tuple, tuple] = {}
@@ -1562,10 +1587,11 @@ def wedge_matrix_sql(con, st: dict, where: str, params: list, race: list[dict], 
     sums: dict[str, tuple] = {}
     if bases:                                  # 馬ごとの平均は、表に出す指数（bases）の行だけから
         marks = ",".join("?" * len(bases))
-        for uma, sa, na, sw, nw in con.execute(
-                f'SELECT {_UMA_SQL}, shisu_fsum({adj}), COUNT({adj}), shisu_fsum({wed}), COUNT({wed}) FROM {src} '
-                f'WHERE {where} AND "base" IN ({marks}) GROUP BY 1', list(params) + list(bases)):
-            sums[uma] = (sa, na, sw, nw)
+        for uma, sa, na, sw, nw, nb in con.execute(
+                f'SELECT {_UMA_SQL}, shisu_fsum({adj}), COUNT({adj}), shisu_fsum({wed}), COUNT({wed}), '
+                f'SUM(CASE WHEN ({adj}) >= ? THEN 1 ELSE 0 END) FROM {src} '
+                f'WHERE {where} AND "base" IN ({marks}) GROUP BY 1', [float(barrel_th)] + list(params) + list(bases)):
+            sums[uma] = (sa, na, sw, nw, nb or 0)
     rows = []
     for r in race:
         uma = str(r.get("馬番", ""))
@@ -1578,11 +1604,12 @@ def wedge_matrix_sql(con, st: dict, where: str, params: list, race: list[dict], 
                 adjs.append(a)
             if w is not None:
                 weds.append(w)
-        sa, na, sw, nw = sums.get(uma, (None, 0, None, 0))
+        sa, na, sw, nw, nb = sums.get(uma, (None, 0, None, 0, 0))
         rows.append({"uma": uma, "waku": r.get("枠番", ""), "name": r.get("馬名", ""), "jockey": r.get("騎手", ""),
                      "cells": out_cells, "n": n_all,
                      "adj_max": max(adjs) if adjs else None, "adj_mean": sa / na if na else None,
-                     "wedge_max": max(weds) if weds else None, "wedge_mean": sw / nw if nw else None})
+                     "wedge_max": max(weds) if weds else None, "wedge_mean": sw / nw if nw else None,
+                     **_barrel(na, nb)})
     return rows, total
 
 
@@ -1593,7 +1620,21 @@ def wedge_class(v) -> str:
     return "w-top" if v >= 1.0 else "w-good" if v >= 0.8 else "w-avg" if v >= 0.62 else "w-mid" if v >= 0.5 else "w-low"
 
 
-app.jinja_env.globals.update(wedge_class=wedge_class)
+def barrel_class(rate) -> str:
+    """バレル率の色: 20%以上 w-top・10%以上 w-good・5%以上 w-avg・1%未満 w-low（1〜5% と値なしは色なし）。"""
+    r = _num(rate)
+    if r is None:
+        return ""
+    return "w-top" if r >= 0.20 else "w-good" if r >= 0.10 else "w-avg" if r >= 0.05 else "w-low" if r < 0.01 else ""
+
+
+def fmt_rate(rate) -> str:
+    """割合を % で小数1桁（値なしは —）。"""
+    r = _num(rate)
+    return "—" if r is None else f"{r * 100:.1f}%"
+
+
+app.jinja_env.globals.update(wedge_class=wedge_class, barrel_class=barrel_class, fmt_rate=fmt_rate)
 
 WEDGE_BODY = """
 <style>.w-top{background:#bbf7d0}.w-good{background:#dcfce7}.w-avg{background:#f0fdf4}.w-low{background:#f3f4f6;color:#6b7280}
@@ -1601,7 +1642,9 @@ td.cell{text-align:right;min-width:64px} td.cell .sub{color:#6b7280;font-size:11
 <div class="card"><h1>{{ head }}</h1><div class="muted">{{ sub }}</div>
 <details class="filters"><summary>照合: {{ path }} ／ 閾値による足切りなし ／ WEDGE の見方を開く</summary>
 <div class="muted">オッズ帯・指数・パターン・馬番の選択だけで絞ります（WEDGE の値では足切りしません）。
-WEDGE = WIN + EDGE（1.00以上=トップ級、0.62前後=平均、0.50未満=下位）。adjusted_WEDGE は年度加重（空欄=条件を満たす年が無い）</div></details>
+WEDGE = WIN + EDGE（1.00以上=トップ級、0.62前後=平均、0.50未満=下位）。adjusted_WEDGE は年度加重（空欄=条件を満たす年が無い）</div>
+<div class="muted">バレル率 = adjusted_WEDGE が閾値以上の行の割合（既定 0.80。分母は adjusted_WEDGE が空でない該当行数。10〜50倍・50倍以上では閾値を 0.60〜0.70 に下げて比較可能）。
+色: 20%以上・10%以上・5%以上は緑の濃い順、1%未満は灰色。下の数字は「閾値以上の行数/分母の行数」</div></details>
 <div style="margin-top:6px"><a href="{{ url_for('entries_race', table=table, rid=rid) }}">出馬表</a> ／
 <a href="{{ url_for('entries_hits', table=table, rid=rid) }}">条件ヒット馬</a> ／
 <a href="{{ csv_url }}">この条件の全行を CSV でダウンロード</a></div></div>
@@ -1615,6 +1658,7 @@ WEDGE = WIN + EDGE（1.00以上=トップ級、0.62前後=平均、0.50未満=�
   <div><label>並べ替え</label><select name="sort">{% for c in sorts %}<option value="{{ c }}" {{ 'selected' if c == q_sort else '' }}>{{ c }}</option>{% endfor %}</select></div>
   <div><label>順序</label><select name="dir"><option value="DESC" {{ 'selected' if q_dir == 'DESC' else '' }}>大きい順</option>
     <option value="ASC" {{ 'selected' if q_dir == 'ASC' else '' }}>小さい順</option></select></div>
+  <div><label>バレル閾値</label><select name="barrel_th">{% for t in barrel_ths %}<option value="{{ '%.2f'|format(t) }}" {{ 'selected' if t == q_barrel else '' }}>{{ '%.2f'|format(t) }}{{ '（既定）' if t == barrel_default else '' }}</option>{% endfor %}</select></div>
   <div><label>&nbsp;</label><button type="submit">表示</button></div>
 </div>
 <details class="filters" style="margin-top:6px"><summary>指数・パターンの絞り込みを開く（指数 {{ q_inds|length or 'すべて' }}{{ ' 個を選択中' if q_inds else '' }} ／ パターン {{ q_fams|length or 'すべて' }}{{ ' 個を選択中' if q_fams else '' }}）</summary>
@@ -1626,10 +1670,11 @@ WEDGE = WIN + EDGE（1.00以上=トップ級、0.62前後=平均、0.50未満=�
 {% if q_inds or q_fams %} <a href="{{ clear_url }}" style="margin-left:10px">指数・パターンの選択を外す</a>{% endif %}</div></details></form></div>
 
 <div class="card"><h1>馬 × 指数（該当キーの adjusted_WEDGE 最大 / WEDGE 最大・該当数）</h1>
-<div class="scroll tall"><table><thead><tr><th>枠</th><th>馬番</th><th>馬名</th><th>騎手</th><th>該当数</th><th>adj 最大</th><th>adj 平均</th><th>WEDGE 最大</th><th>WEDGE 平均</th>
+<div class="scroll tall"><table><thead><tr><th>枠</th><th>馬番</th><th>馬名</th><th>騎手</th><th>該当数</th><th>adj 最大</th><th>adj 平均</th><th>バレル率 (≧{{ '%.2f'|format(q_barrel) }})</th><th>WEDGE 最大</th><th>WEDGE 平均</th>
 {% for b in matrix_bases %}<th>{{ b }}</th>{% endfor %}</tr></thead><tbody>
 {% for m in matrix %}<tr><td>{{ m.waku }}</td><td>{{ m.uma }}</td><td>{{ m.name }}</td><td>{{ m.jockey }}</td><td class="num">{{ m.n }}</td>
 <td class="cell {{ wedge_class(m.adj_max) }}">{{ fmt(m.adj_max, 3) }}</td><td class="cell">{{ fmt(m.adj_mean, 3) }}</td>
+<td class="cell barrel {{ barrel_class(m.barrel_rate) }}">{{ fmt_rate(m.barrel_rate) }}{% if m.adj_n %}<div class="sub">{{ m.barrel_n }}/{{ m.adj_n }}件</div>{% endif %}</td>
 <td class="cell {{ wedge_class(m.wedge_max) }}">{{ fmt(m.wedge_max, 3) }}</td><td class="cell">{{ fmt(m.wedge_mean, 3) }}</td>
 {% for b in matrix_bases %}{% set c = m.cells[b] %}<td class="cell {{ wedge_class(c.adj if c.adj is not none else c.wedge) }}">
 {% if c.n %}{{ fmt(c.adj, 3) if c.adj is not none else '—' }}<div class="sub">{{ fmt(c.wedge, 3) }}・{{ c.n }}件</div>{% endif %}</td>{% endfor %}</tr>{% endfor %}
@@ -1661,6 +1706,7 @@ def _wedge_request():
         sort = "adjusted_WEDGE"
     sdir = "ASC" if request.args.get("dir", "DESC").upper() == "ASC" else "DESC"
     return {"table": table, "rid": rid, "legacy": legacy, "date": request.args.get("date", "").strip(),
+            "barrel_th": parse_barrel_threshold(request.args.get("barrel_th", "")),
             "odds_mode": odds_mode, "inds": [v for v in request.args.getlist("ind") if v],
             "fams": [v for v in request.args.getlist("family") if v],   # 使う family かは DB を読んでから確かめる
             "uma": request.args.get("uma", "").strip(), "sort": sort, "dir": sdir}
@@ -1671,7 +1717,8 @@ def _wedge_sql_ok(con, p: dict, race: list[dict]) -> dict | None:
     if not race or not race[0].get("レースID(新/馬番無)") or unified_status(con) != "ok":
         return None
     st = xjoin_state(con, p["table"])
-    if not st["fast"] or 1 + len(p["inds"]) + len(p["fams"]) + len(order_bases(match_bases(race[0].keys()))) > XJOIN_SQL_MAX_PARAMS:
+    # 値の数 = レース 1 ＋ 指数 ＋ パターン ＋ 表に出す指数 ＋ バレル閾値 1
+    if not st["fast"] or 1 + len(p["inds"]) + len(p["fams"]) + len(order_bases(match_bases(race[0].keys()))) + 1 > XJOIN_SQL_MAX_PARAMS:
         return None
     return st
 
@@ -1689,12 +1736,13 @@ def _wedge_data(p: dict, limit: int | None = None):
         p["fams"] = [v for v in p["fams"] if v in fam_registry.active_names()]
         matrix_bases = [b for b in bases if not p["inds"] or b in p["inds"]]
         matrix_race = [r for r in race if not p["uma"] or str(r.get("馬番")) == p["uma"]]
+        barrel_th = p.get("barrel_th", DEFAULT_BARREL_THRESHOLD)
         st = _wedge_sql_ok(con, p, race)
         if st is not None:
             _wedge_functions(con)
             where, params = _wedge_where(race[0]["レースID(新/馬番無)"], p)
             p["xjoin_note"] = xjoin_note(con, p["table"], "xjoin")
-            matrix, total = wedge_matrix_sql(con, st, where, params, matrix_race, matrix_bases)
+            matrix, total = wedge_matrix_sql(con, st, where, params, matrix_race, matrix_bases, barrel_th)
             sql = f'SELECT * FROM {_indexed(st, "_wedge")} WHERE {where} ORDER BY {_wedge_order(p["sort"], p["dir"] == "DESC")}'
             rows = [dict(r) for r in con.execute(sql + (" LIMIT ?" if limit is not None else ""),
                                                  params + ([limit] if limit is not None else []))]
@@ -1703,7 +1751,7 @@ def _wedge_data(p: dict, limit: int | None = None):
         p["xjoin_note"] = xjoin_note(con, p["table"], path)
     rows = sort_wedge_hits(filter_wedge_hits(hits, p["odds_mode"], p["inds"], p["fams"], p["uma"]),
                            p["sort"], p["dir"] == "DESC")
-    matrix = wedge_matrix(matrix_race, rows, matrix_bases)
+    matrix = wedge_matrix(matrix_race, rows, matrix_bases, barrel_th)
     return race, rows[:limit] if limit is not None else rows, path, bases, len(rows), matrix
 
 
@@ -1727,6 +1775,7 @@ def entries_wedge():
                   bases=bases, families=fam_registry.active_names(), odds_modes=ODDS_MODES, sorts=WEDGE_SORTS,
                   q_odds=p["odds_mode"], q_inds=p["inds"], q_fams=p["fams"], q_uma=p["uma"], q_sort=p["sort"],
                   q_dir=p["dir"], matrix=matrix, matrix_bases=matrix_bases,
+                  q_barrel=p["barrel_th"], barrel_ths=BARREL_THRESHOLDS, barrel_default=DEFAULT_BARREL_THRESHOLD,
                   total=total, shown=rows,
                   csv_url=url_for("entries_wedge_csv", **args),
                   clear_url=url_for("entries_wedge", **{k: v for k, v in args.items() if k not in ("ind", "family")}))

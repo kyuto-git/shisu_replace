@@ -680,6 +680,226 @@ def test_sql_queries_use_the_new_indexes(xdb, monkeypatch):
                            "UNION ALL SELECT NULL UNION ALL SELECT 'x')").fetchone()[0] == 0.6
 
 
+# ---------------------------------------------------------------- バレル率（2026-12-05〜）
+# 1頭（SAV・通常）の adjusted_WEDGE を、境目・値なし・文字・整数を混ぜた値に書き換える（行の数より多い分は値なし）
+BARREL_VALUES = [0.80, 0.7999, None, "x", "", 1, 0.95, 0.60, 0.5999, 1.0, 0.9999, 0.65, " 0.85"]
+
+
+def _strict_num(v):
+    """SQL の _numexpr と同じ見方（数の型だけ。文字は値なし）を、app の関数を使わずに書いたもの。"""
+    return v if type(v) in (int, float) and v == v else None
+
+
+def _barrel_db(xdb: Path, tmp: Path) -> tuple[Path, str, str, str, list]:
+    """照合結果の adjusted_WEDGE に、境目（0.80 ちょうど・0.7999 など）・値なし・文字・整数を混ぜた DB。
+    戻り値: (DB, レース, 値を決めた馬, 値が全部なしの馬, 決めた馬の値（SQLite に入った形）)。"""
+    db = _copy(xdb, tmp)
+    rid = _rids(db)[0]
+    normal = '("odds_mode" = \'normal\' OR "odds_mode" = \'\' OR "odds_mode" IS NULL)'
+    with sqlite3.connect(db) as con:
+        umas = [str(r[0]) for r in con.execute(
+            f'SELECT "馬番" FROM "{XJOIN}" WHERE "レースID(新/馬番無)" = ? AND base = \'SAV\' AND {normal} '
+            'GROUP BY "馬番" HAVING COUNT(*) >= ? ORDER BY COUNT(*) DESC, "馬番"', (rid, len(BARREL_VALUES))).fetchall()]
+        assert len(umas) >= 2
+        uma, empty = umas[0], umas[1]
+        ids = [r[0] for r in con.execute(
+            f'SELECT rowid FROM "{XJOIN}" WHERE "レースID(新/馬番無)" = ? AND CAST("馬番" AS TEXT) = ? AND base = \'SAV\' '
+            f'AND {normal} ORDER BY rowid', (rid, uma))]
+        vals = BARREL_VALUES + [None] * (len(ids) - len(BARREL_VALUES))
+        con.executemany(f'UPDATE "{XJOIN}" SET adjusted_WEDGE = ? WHERE rowid = ?', list(zip(vals, ids)))
+        con.execute(f'UPDATE "{XJOIN}" SET adjusted_WEDGE = CASE WHEN rowid % 2 THEN NULL ELSE \'—\' END '
+                    f'WHERE "レースID(新/馬番無)" = ? AND CAST("馬番" AS TEXT) = ? AND base = \'SAV\' AND {normal}', (rid, empty))
+        # 書き換えていない行にも、文字・境目の値を少し混ぜる（ほかの馬・指数・オッズ帯でも同じ数え方になること）
+        con.execute(f'UPDATE "{XJOIN}" SET adjusted_WEDGE = CASE rowid % 5 WHEN 0 THEN \'abc\' WHEN 1 THEN 0.8 '
+                    f'WHEN 2 THEN 0.7999999 ELSE adjusted_WEDGE END WHERE rowid % 11 = 0 AND NOT '
+                    f'(CAST("馬番" AS TEXT) IN (?, ?) AND base = \'SAV\')', (uma, empty))
+        con.commit()
+        stored = [r[0] for r in con.execute(f'SELECT adjusted_WEDGE FROM "{XJOIN}" WHERE rowid IN ({",".join("?" * len(ids))}) '
+                                            'ORDER BY rowid', ids)]
+    assert stored[:len(BARREL_VALUES)] == [0.80, 0.7999, None, "x", "", 1, 0.95, 0.60, 0.5999, 1.0, 0.9999, 0.65, 0.85]
+    return db, rid, uma, empty, stored
+
+
+def test_barrel_rate_is_the_same_on_both_paths_and_counts_the_boundary(xdb, tmp_path, monkeypatch):
+    """バレル率: SQL の経路と全行を読む経路で、barrel_rate・barrel_n・adj_n が一致（オッズ帯 5 × 指数・パターン・馬番の絞り込み
+    × 閾値 0.60・0.80・1.00）。分母は adj 平均と同じ行（表に出す指数の、adjusted_WEDGE が数の行）。0.80 ちょうどは入り
+    0.7999 は入らない。値なし・文字（'x'・''・'—'）は分母にも入らない。別に数えた値とも一致する。"""
+    db, rid, uma, empty, stored = _barrel_db(xdb, tmp_path / "barrel")
+    am, _c = _client(monkeypatch, db)
+    with sqlite3.connect(db) as con:
+        fams = [r[0] for r in con.execute(f'SELECT family FROM "{XJOIN}" GROUP BY family ORDER BY COUNT(*) DESC LIMIT 3')]
+    nums = [v for v in stored if _strict_num(v) is not None]
+    want = {th: (len(nums), sum(1 for v in nums if v >= th)) for th in (0.60, 0.80, 1.00)}
+    assert want == {0.60: (10, 9), 0.80: (10, 6), 1.00: (10, 2)}     # 0.60・0.80・1 ちょうどは入る、0.5999・0.7999・0.9999 は入らない
+    seen_rates = set()
+    for th in (0.60, 0.80, 1.00):
+        for odds in ("normal", "all", "odds10u", "odds10_50", "odds50p"):
+            for inds, fms, u in (([], [], ""), (["SAV"], [], ""), (["SAV", "瞬発"], fams[:2], ""), ([], fams, uma),
+                                 (["ZI"], [], ""), (["無い指数"], [], "")):
+                p = {"table": TABLE, "rid": rid, "legacy": "", "date": "", "odds_mode": odds, "inds": inds, "fams": list(fms),
+                     "uma": u, "sort": "adjusted_WEDGE", "dir": "DESC", "barrel_th": th}
+                monkeypatch.setattr(am, "XJOIN_SQL", True)
+                race, rows, path, bases, total, matrix = am._wedge_data(dict(p), 20)
+                monkeypatch.setattr(am, "XJOIN_SQL", False)
+                *_, matrix2 = am._wedge_data(dict(p), 20)
+                assert path == "xjoin" and matrix == matrix2, (th, odds, inds, fms, u)
+                # 別に数える（app の _num を使わない）
+                with am.connect() as con:
+                    hits, _ = am.collect_hits(con, TABLE, race)
+                mine = am.filter_wedge_hits(hits, odds, inds, [f for f in fms if f in fams], u)
+                mb = [b for b in bases if not inds or b in inds]
+                for m in matrix:
+                    vs = [_strict_num(h["adjusted_WEDGE"]) for h in mine if str(h["馬番"]) == m["uma"] and h["base"] in mb]
+                    vs = [v for v in vs if v is not None]
+                    nb = sum(1 for v in vs if v >= th)
+                    assert (m["adj_n"], m["barrel_n"]) == (len(vs), nb), (th, odds, inds, m["uma"])
+                    assert m["barrel_rate"] == (nb / len(vs) if vs else None)
+                    assert (m["adj_mean"] is None) == (m["adj_n"] == 0)         # adj 平均と同じ行
+                    seen_rates.add(m["barrel_rate"])
+                    if odds == "normal" and inds == ["SAV"] and m["uma"] == uma:
+                        assert (m["adj_n"], m["barrel_n"]) == want[th]
+                    if odds == "normal" and inds == ["SAV"] and m["uma"] == empty:
+                        assert (m["adj_n"], m["barrel_n"], m["barrel_rate"]) == (0, 0, None)
+    assert None in seen_rates and 0.0 in seen_rates and any(r and 0 < r < 1 for r in seen_rates)
+    # 引数を渡さなければ既定の 0.80（前の呼び方のまま使える）
+    p = {"table": TABLE, "rid": rid, "legacy": "", "date": "", "odds_mode": "normal", "inds": ["SAV"], "fams": [], "uma": "",
+         "sort": "adjusted_WEDGE", "dir": "DESC"}
+    for flag in (True, False):
+        monkeypatch.setattr(am, "XJOIN_SQL", flag)
+        *_, matrix = am._wedge_data(dict(p), 5)
+        mine = [m for m in matrix if m["uma"] == uma][0]
+        assert (mine["adj_n"], mine["barrel_n"]) == want[0.80]
+
+
+def test_barrel_rate_reuses_the_covering_index_query_and_the_parameter_limit_counts_it(xdb, tmp_path, monkeypatch):
+    """バレル率は、馬ごとの平均の集計に1列足して数える（問い合わせは2本のまま）。その集計は集計用の索引だけで（行の本体を読まない）。
+    SQL に渡す値の上限の確かめには、バレル閾値の1つが入る。"""
+    db, rid, uma, _empty, _stored = _barrel_db(xdb, tmp_path / "plan")
+    am, _c = _client(monkeypatch, db)
+
+    class Spy:
+        def __init__(self, con):
+            self.con, self.seen = con, []
+
+        def execute(self, sql, params=()):
+            self.seen.append((sql, list(params)))
+            return self.con.execute(sql, params)
+
+    with am.connect() as con:
+        st = am.xjoin_state(con, TABLE)
+        race = am._race_rows(con, TABLE, rid)
+        am._wedge_functions(con)
+        p = {"odds_mode": "normal", "inds": [], "fams": [], "uma": ""}
+        where, params = am._wedge_where(rid, p)
+        bases = am.order_bases(am.match_bases(race[0].keys()))
+        for th in (0.60, 0.80, 1.00):
+            spy = Spy(con)
+            matrix, _total = am.wedge_matrix_sql(spy, st, where, params, race, bases, th)
+            assert len(spy.seen) == 2                                  # GROUP BY 馬・指数 と、馬ごとの集計の2本だけ
+            sql, args = [x for x in spy.seen if "SUM(CASE WHEN" in x[0]][0]
+            assert args[0] == th and args[1:] == list(params) + list(bases)
+            plan = " ".join(r[3] for r in con.execute("EXPLAIN QUERY PLAN " + sql, args))
+            assert f"USING COVERING INDEX idx_{XJOIN}_wedge" in plan, plan
+            assert [m for m in matrix if m["uma"] == uma][0]["barrel_n"] >= 1
+        # 値の数 = レース 1 ＋ 指数 ＋ パターン ＋ 表に出す指数 ＋ バレル閾値 1。ちょうどなら SQL の経路、1つ足りなければ全行を読む経路
+        p = {"table": TABLE, "inds": ["SAV"], "fams": ["normal"], "uma": "", "odds_mode": "normal"}
+        n = 1 + 1 + 1 + len(bases) + 1
+        monkeypatch.setattr(am, "XJOIN_SQL_MAX_PARAMS", n)
+        assert am._wedge_sql_ok(con, p, race) is not None
+        monkeypatch.setattr(am, "XJOIN_SQL_MAX_PARAMS", n - 1)
+        assert am._wedge_sql_ok(con, p, race) is None
+
+
+def test_barrel_class_and_rate_format():
+    """色: 20%以上 w-top・10%以上 w-good・5%以上 w-avg・1%未満 w-low・その間（1〜5%）と値なしは色なし。表示は % で小数1桁。"""
+    import app as am
+    cases = [(1.0, "w-top"), (0.20, "w-top"), (0.1999, "w-good"), (0.10, "w-good"), (0.0999, "w-avg"), (0.05, "w-avg"),
+             (0.0499, ""), (0.03, ""), (0.01, ""), (0.0099, "w-low"), (0.0, "w-low"), (None, ""), ("x", "")]
+    for rate, cls in cases:
+        assert am.barrel_class(rate) == cls, rate
+    assert [am.fmt_rate(v) for v in (0.399, 1 / 3, 0.0, 1.0, None, 0.05)] == ["39.9%", "33.3%", "0.0%", "100.0%", "—", "5.0%"]
+    for raw, th in (("0.8", 0.80), ("0.80", 0.80), (" 0.80 ", 0.80), ("0.6", 0.60), ("0.65", 0.65), ("1", 1.00),
+                    ("1.00", 1.00), ("0.9", 0.90), ("abc", 0.80), ("99", 0.80), ("", 0.80), (None, 0.80), ("0.85", 0.80),
+                    ("nan", 0.80), ("inf", 0.80), ("-0.8", 0.80)):
+        assert am.parse_barrel_threshold(raw) == th, raw
+    assert am.BARREL_THRESHOLDS == (0.60, 0.65, 0.70, 0.75, 0.80, 0.90, 1.00) and am.DEFAULT_BARREL_THRESHOLD == 0.80
+    assert "barrel_th" in am.WEDGE_QUERY_KEYS
+
+
+def _barrel_cell(page: str, uma: str) -> str:
+    """馬 × 指数の表で、その馬の行のバレル率のセル。"""
+    m0, k0 = page.index("馬 × 指数（該当キーの"), page.index("全該当キー（")
+    rows = re.findall(r"<tr><td>[^<]*</td><td>(\d+)</td>(.*?)</tr>", page[m0:k0], re.S)
+    row = [r for u, r in rows if u == uma][0]
+    return re.search(r'<td class="cell barrel[^"]*">.*?</td>', row, re.S).group(0)
+
+
+def test_barrel_rate_on_the_wedge_page(xdb, tmp_path, monkeypatch):
+    """画面: 既定 0.80 の見出し・%・n/m件・色、0.70 への切り替え、読めない値・一覧に無い値は 0.80、選択を外すリンクが閾値を保つ。
+    どの場合も SQL の経路と全行を読む経路で同じページ。"""
+    import html
+    db, rid, uma, empty, _stored = _barrel_db(xdb, tmp_path / "page")
+    am, c = _client(monkeypatch, db)
+
+    def both(**q):
+        monkeypatch.setattr(am, "XJOIN_SQL", True)
+        fast = _get(c, "/entries/wedge", table=TABLE, rid=rid, **q)
+        monkeypatch.setattr(am, "XJOIN_SQL", False)
+        full = _get(c, "/entries/wedge", table=TABLE, rid=rid, **q)
+        assert fast == full, q
+        return fast.decode("utf-8")
+
+    page = both(ind="SAV")
+    assert "<th>adj 平均</th><th>バレル率 (≧0.80)</th><th>WEDGE 最大</th>" in page
+    assert '<option value="0.80" selected>0.80（既定）</option>' in page
+    assert [o for o in re.findall(r'<option value="([0-9.]+)"', page) if "." in o][-7:] == \
+        ["0.60", "0.65", "0.70", "0.75", "0.80", "0.90", "1.00"]
+    assert page.count(" selected>0.") + page.count(" selected>1.") == 1
+    assert _barrel_cell(page, uma) == '<td class="cell barrel w-top">60.0%<div class="sub">6/10件</div></td>'
+    assert _barrel_cell(page, empty) == '<td class="cell barrel ">—</td>'           # 分母 0: 件数を出さない
+    assert "バレル率 = adjusted_WEDGE が閾値以上の行の割合（既定 0.80。分母は adjusted_WEDGE が空でない該当行数。" \
+           "10〜50倍・50倍以上では閾値を 0.60〜0.70 に下げて比較可能）" in page
+    g0 = page.index('<details class="filters"><summary>照合:')
+    assert g0 < page.index("バレル率 = adjusted_WEDGE") < page.index("</details>", g0)
+    grid = page[page.index('<div class="grid">'):page.index("指数・パターンの絞り込みを開く")]
+    assert "<label>バレル閾値</label>" in grid and 'name="barrel_th"' in grid
+    # 0.70 に切り替える
+    p70 = both(ind="SAV", barrel_th="0.70")
+    assert "<th>バレル率 (≧0.70)</th>" in p70 and '<option value="0.70" selected>0.70</option>' in p70
+    assert _barrel_cell(p70, uma) == '<td class="cell barrel w-top">70.0%<div class="sub">7/10件</div></td>'   # 0.7999 も入る
+    p100 = both(ind="SAV", barrel_th="1.00")
+    assert _barrel_cell(p100, uma) == '<td class="cell barrel w-top">20.0%<div class="sub">2/10件</div></td>'  # 20% ちょうどは w-top
+    # 0.8 と 0.80 は同じ。読めない値・一覧に無い値・空は 0.80（リンクに残る引数のほかは、引数なしのページと同じ）
+    def strip(t):
+        return re.sub(r'&amp;barrel_th=[^&"]*', "", t)
+    for raw in ("0.8", "0.80", "abc", "99", "", "0.85", "-1"):
+        alt = both(ind="SAV", barrel_th=raw)
+        assert strip(alt) == page, raw
+        assert "<th>バレル率 (≧0.80)</th>" in alt and '<option value="0.80" selected>' in alt
+    # どの馬のセルも、要約の値（SQL の経路）から作った文字と同じ（色は barrel_class）
+    for th in ("0.60", "0.80", "1.00"):
+        whole = both(barrel_th=th, odds_mode="all")
+        p = {"table": TABLE, "rid": rid, "legacy": "", "date": "", "odds_mode": "all", "inds": [], "fams": [], "uma": "",
+             "sort": "adjusted_WEDGE", "dir": "DESC", "barrel_th": float(th)}
+        monkeypatch.setattr(am, "XJOIN_SQL", True)
+        *_, matrix = am._wedge_data(p, 5)
+        for m in matrix:
+            sub = f'<div class="sub">{m["barrel_n"]}/{m["adj_n"]}件</div>' if m["adj_n"] else ""
+            text = "—" if m["barrel_rate"] is None else f'{m["barrel_rate"] * 100:.1f}%'
+            assert _barrel_cell(whole, m["uma"]) == f'<td class="cell barrel {am.barrel_class(m["barrel_rate"])}">{text}{sub}</td>'
+    # 指数・パターンの選択を外すリンクは、閾値を残す（ind・family だけ外す）
+    sel = both(ind="SAV", family="normal", barrel_th="0.70")
+    href = html.unescape(re.search(r'<a href="([^"]+)" style="margin-left:10px">指数・パターンの選択を外す</a>', sel).group(1))
+    assert "barrel_th=0.70" in href and "ind=" not in href and "family=" not in href
+    r = c.get(href)
+    assert r.status_code == 200 and "<th>バレル率 (≧0.70)</th>" in r.get_data(as_text=True)
+    assert "指数・パターンの選択を外す" not in r.get_data(as_text=True)
+    # CSV の中身は閾値に依らない
+    r1 = c.get("/entries/wedge.csv", query_string={"table": TABLE, "rid": rid, "barrel_th": "0.60"})
+    r2 = c.get("/entries/wedge.csv", query_string={"table": TABLE, "rid": rid})
+    assert r1.status_code == r2.status_code == 200 and r1.data == r2.data
+
+
 # ---------------------------------------------------------------- 照合の低ディスク化（2026-12-04〜）
 def _temp_files(d: Path) -> list[str]:
     import build_db
