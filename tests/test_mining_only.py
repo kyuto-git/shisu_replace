@@ -388,16 +388,19 @@ def test_build_db_mining_only_after_interrupted_runs(mo, tmp_path, monkeypatch, 
         if len(calls) == 20:
             raise KeyboardInterrupt
         return real(row, bases, *a, **k)
-    # 1回目: 乗り替わりを見つけて全部の照合を始め、20頭目で止まる
+    # 1回目: 乗り替わりを見つけて全部の照合を始め、20頭目で止まる。全部の照合は前の照合結果を先に消して {xname}__build に
+    # 作るので（ディスクを二重に使わない）、止まったあとは照合結果が無い（作りかけは公開しない ＝ 画面はその場照合）
     monkeypatch.setattr(build_db, "entry_candidates", dies)
     with pytest.raises(KeyboardInterrupt):
         build_db.main(args)
     import gc
     gc.collect()                                              # 閉じていない接続を片付ける（書きかけは取り消される）
-    assert _xjoin_rows(d["db"]) == before                     # 照合結果は前のまま（空にも半端にもならない）
+    assert before
     with sqlite3.connect(d["db"]) as con:
-        assert build_db.load_xjoin_record(con, XJOIN) != build_db.xjoin_record(con, "entries_merged_hensachi")
-        assert con.execute("SELECT 1 FROM sqlite_master WHERE name = ?", ("idx_" + XJOIN + "_race",)).fetchone()
+        names = {r[0] for r in con.execute("SELECT name FROM sqlite_master")}
+        assert XJOIN not in names and XJOIN + "__build" in names     # 半端な照合結果を公開しない
+        assert build_db.load_xjoin_record(con, XJOIN) is None
+        assert not {"idx_" + XJOIN + s for s in ("_race", "_cat", "_wedge")} & names
     # 2回目（同じコマンド）: 出馬表のテーブルはもう新しいが、照合結果の記録が前の出馬表のものなので、全部の指数を照合し直す
     monkeypatch.setattr(build_db, "entry_candidates", real)
     capsys.readouterr()
@@ -600,10 +603,10 @@ def test_xjoin_is_matched_in_chunks_and_inserted_in_batches(mo, tmp_path, monkey
     with sqlite3.connect(d["db"]) as c1, sqlite3.connect(f["db"]) as c2:
         a, b = c1.execute(q).fetchall(), c2.execute(q).fetchall()
         assert a == b and len(a) > 1000                                    # 行の順まで同じ
-        for suffix in ("_race", "_cat", "_wedge"):
-            assert c1.execute("SELECT 1 FROM sqlite_master WHERE name = ?", ("idx_" + XJOIN + suffix,)).fetchone(), suffix
+        idx = {r[0] for r in c1.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", (XJOIN,))}
+        assert idx == {"idx_" + XJOIN + "_cat", "idx_" + XJOIN + "_wedge"}          # レースIDだけの索引（_race）は作らない
         assert [r[1] for r in c1.execute(f'PRAGMA table_info("{XJOIN}")')] == list(M.XJOIN_COLUMNS)
-    # 成績表の写し（temp.xj_ext）を作ってから照合しても同じ（大きい成績表のときの経路。ここでは環境変数で強制する）
+    # 成績表の写し（一時ファイルの xjx.xj_ext）を作ってから照合しても同じ（大きい成績表のときの経路。ここでは環境変数で強制する）
     monkeypatch.setenv("SHISU_XJOIN_EXTRACT", "1")
     capsys.readouterr()
     assert build_db.main([*args, str(e["out"]), "--db-path", str(e["db"])]) == 0

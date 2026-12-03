@@ -5,9 +5,17 @@
 
 好走の定義（Query.hit_mode。2026-12-03〜）:
   bias（既定・バイアス好走）: 人気の分かる馬だけが対象。1番人気は2着以内・2番人気は3着以内・3番人気以下は 5着以内かつ
-        着順 ≦ 人気。ただし 3番人気以下で4角10番手以下（EXTREME_REAR_C4）から3〜5着に来た馬は、同じレースで4角10番手以下から
-        5着内に来た馬が その1頭だけなら「着狙いの紛れ」として好走にしない（2頭以上なら好走のまま）
+        着順 ≦ 人気。ただし 3番人気以下で4角「後」（頭数別の1/3。front_limit）から3〜5着に来た馬は、そのレースが
+        「差しバイアス成立」（4角「後」の馬が 1〜5着に2頭以上 かつ 1〜2着に1頭以上）でなければ好走にしない（2026-12-04〜。
+        それまでは 4角10番手以下の単独の3〜5着だけを除いていた）
   top3（従来）: 人気を問わず3着以内
+
+4角の位置（前・中・後。2026-12-04〜。掛け合わせ・7割ルール・後方の除外も同じ定義）: 出走頭数 n ごとの k（front_limit）で、
+  前 = 1〜k 番手・後 = n−k+1〜n 番手・中 = その間（18頭 k=6／15〜17頭 k=5／11〜14頭 k=4／6〜10頭 k=3。5頭以下・4角不明は対象外）
+
+逃げ残りチェック（2026-12-04〜）: 脚質（基本CSVの 脚質）が「逃げ」の馬と、4角「前」で逃げでない馬（先行（逃げ除く前））の O/E を、
+  全体・クラス層別（下級／上級）・ペース別（レース印３ → 無ければ race_marks/ の pace*.csv。S系／M／H系）に並べる。
+  逃げが有利・先行（逃げ除く前）が平常以下なら「逃げ残り馬場傾向（逃げだけ残る）」（先行が不利なら強シグナル）
 
 入力（どれも無くても落ちない。無いものは info に残して画面に出す）:
   基本CSV        csv_files/全場_タイムM.csv など（選び方は past_perf_indices.base_csv_paths と同じ）。1行 = 1頭
@@ -64,7 +72,7 @@ from .past_perf_indices import JRA_PLACES, PLACE_OF_CODE, base_csv_paths
 
 Logger = Callable[[str], None]
 
-VERSION = 2                    # 2026-12-03: 着順（fin）・人気（pop）の列を足した
+VERSION = 3                    # 2026-12-03: 着順（fin）・人気（pop）の列を足した（2）／2026-12-04: 脚質（style）・ペース（pace）の列（3）
 CACHE_FILE = "__bias_cache__.csv.gz"
 CACHE_META = "__bias_cache__.json"
 CHECK_INTERVAL = 60.0          # 元のファイルの確認（フォルダの走査）をこの秒数より頻繁にはしない
@@ -133,23 +141,32 @@ MODES = ("match", "all")
 HIT_MODES = ("bias", "top3")
 HIT_LABELS = {"bias": "バイアス好走", "top3": "3着以内"}
 HIT_DESCRIPTIONS = {             # 画面の選択肢・Markdown の「好走の定義」の文言
-    "bias": "バイアス好走（既定：5着内&着順≦人気・1人気2着/2人気3着・後方単独3-5着除外）",
+    "bias": "バイアス好走（既定：5着内&着順≦人気・1人気2着/2人気3着・後方3-5着は差しバイアス成立レースのみ）",
     "top3": "3着以内（従来）",
 }
-EXTREME_REAR_C4 = 10           # 4角でこの番手以下（10番手以降）を「極端な後方脚質」とする
+# 4角の位置（前・中・後）: (頭数の下限, 上限, k)。前 = 1〜k 番手・後 = n−k+1〜n 番手・中 = その間。表に無い頭数は対象外
+POS_K = ((18, 18, 6), (15, 17, 5), (11, 14, 4), (6, 10, 3))
+POS_LABELS = ("前", "中", "後")
+# 逃げ残りチェック
+STYLES = ("逃げ", "先行", "中団", "後方")
+_STYLE_OF = {"逃げ": "逃げ", "逃": "逃げ", "先行": "先行", "先": "先行", "中団": "中団", "中": "中団", "後方": "後方", "後": "後方"}
+PACES = ("S系", "M", "H系")
+_PACE_OF = {"SSS": "S系", "SS": "S系", "S": "S系", "M": "M", "H": "H系", "HH": "H系", "HHH": "H系"}
+NIGE_LABELS = ("逃げ", "先行（逃げ除く前）")
+NIGE_SIGNAL = "逃げ残り馬場傾向（逃げだけ残る）"
 # 普段の好走率（ベースライン）
 BASELINE_MIN_N = 100           # セルの頭数がこれ未満なら、広いセルへ
 HEAD_BANDS = ("〜10頭", "11〜14頭", "15頭〜")
 
 STR_COLS = ("rid16", "date", "place", "kaisai", "surface", "band", "fence", "going", "cls", "tier", "jockey", "sire", "bms",
-            "wind_dir", "quad", "vert")
+            "wind_dir", "quad", "vert", "style", "pace")
 INT_COLS = ("kai", "day", "R", "dist", "n", "p3", "waku", "uma", "c4", "fin", "pop")
 FLOAT_COLS = ("cushion", "moist", "precip", "temp", "wind")
 RACE_COLS = ("rid16", "date", "place", "kaisai", "kai", "day", "R", "surface", "dist", "band", "fence", "going", "cls", "tier",
-             "n", "cushion", "moist", "precip", "temp", "wind", "wind_dir")
+             "n", "cushion", "moist", "precip", "temp", "wind", "wind_dir", "pace")
 BASE_WANTED = frozenset({RID, "レースID(旧)", "レースID(新/馬番無)", "日付S", "開催", "場所", "距離", "芝・ダ", "芝ダ", "馬場状態", "馬場",
                          "クラス名", "クラス", "着順", "人気", "単勝人気", "枠番", "枠", "馬番", "騎手", "4角", "4角通過", "通過4",
-                         "コース区分", "仮柵",
+                         "コース区分", "仮柵", "脚質", "レース印3",          # レース印３ は見出しの NFKC で レース印3
                          "父タイプ名", "母父タイプ名", "トラックコード(JV)"})
 
 
@@ -227,20 +244,51 @@ def dist_band(surface, dist) -> str:
 
 
 def front_limit(n) -> int | None:
-    """4角で「前」とする番手の上限: 15〜18頭 5番手・10〜14頭 4番手・9頭 3番手・6〜8頭 2番手。それ以外の頭数は None。"""
+    """4角の位置の k（頭数別の1/3）: 前 = 1〜k 番手・後 = n−k+1〜n 番手・中 = その間。18頭 6・15〜17頭 5・11〜14頭 4・
+    6〜10頭 3。それ以外の頭数（5頭以下など）は None（前・中・後の対象外）。"""
     try:
-        n = int(n)
+        f = float(n)
     except (TypeError, ValueError):
         return None
-    if 15 <= n <= 18:
-        return 5
-    if 10 <= n <= 14:
-        return 4
-    if n == 9:
-        return 3
-    if 6 <= n <= 8:
-        return 2
+    if not math.isfinite(f) or f != int(f):
+        return None
+    for lo, hi, k in POS_K:
+        if lo <= f <= hi:
+            return k
     return None
+
+
+def pos_k_array(n) -> np.ndarray:
+    """front_limit の配列版（対象外の頭数は NaN）。"""
+    n = np.asarray(n, dtype=float)
+    out = np.full(n.shape, np.nan)
+    with np.errstate(invalid="ignore"):
+        for lo, hi, k in POS_K:
+            out = np.where((n >= lo) & (n <= hi), float(k), out)
+    return out
+
+
+def pos3_codes(c4, n) -> np.ndarray:
+    """4角の位置の番号（0: 前・1: 中・2: 後・−1: 対象外）。前 = 1〜k・後 = n−k+1〜n・中 = その間（k = front_limit(n)）。
+    4角が分からない・頭数が対象外（5頭以下など）・4角の番手が 1〜n の外の馬は −1。"""
+    c4 = np.asarray(c4, dtype=float)
+    n = np.asarray(n, dtype=float)
+    k = pos_k_array(n)
+    with np.errstate(invalid="ignore"):
+        known = ~np.isnan(c4) & ~np.isnan(k) & (c4 >= 1) & (c4 <= n)
+        front = known & (c4 <= k)
+        back = known & ~front & (c4 >= n - k + 1)
+    return np.where(front, 0, np.where(back, 2, np.where(known, 1, -1))).astype(np.int64)
+
+
+def style_of(v) -> str:
+    """脚質の表記 → 逃げ / 先行 / 中団 / 後方（逃・先・中・後 も）。それ以外（マクリ・空など）は ""。"""
+    return _STYLE_OF.get(norm_text(v), "")
+
+
+def pace_of(v) -> str:
+    """レース印３・ペース判定の値 → S系（SSS・SS・S）/ M / H系（H・HH・HHH）。全角・前後の空白は除く。それ以外は ""。"""
+    return _PACE_OF.get(norm_text(v).upper(), "")
 
 
 def precip_bin(v) -> int | None:
@@ -648,6 +696,15 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
     out["uma"] = pd.to_numeric(rid18[use].str.slice(16, 18), errors="coerce")
     c4 = pd.to_numeric(norm_series(_col(raw, "4角", "4角通過", "通過4"))[use].str.extract(r"^(\d+)", expand=False), errors="coerce")
     out["c4"] = c4.where(c4 > 0)
+    # 脚質（逃げ・先行・中団・後方。それ以外は空）とペース（レース印３ の S系・M・H系。レースの中で最初に値のある行の値）
+    has_style_col = "脚質" in raw.columns
+    has_pace_col = "レース印3" in raw.columns
+    styles = norm_series(_col(raw, "脚質"))[use]
+    out["style"] = styles.map({v: style_of(v) for v in styles.unique()}).fillna("").astype(object)
+    paces = norm_series(_col(raw, "レース印3"))[use]
+    pace = paces.map({v: pace_of(v) for v in paces.unique()}).fillna("")
+    out["pace"] = pace.where(pace != "").groupby(out["rid16"]).transform("first").fillna("").astype(object)
+    del styles, paces, pace
     del rid18, rid16, place, surface, dist_txt, dist, track, jump, fin, kai, day, kaisai, made, d, code, band, fence, waku, c4
     del dnf, fin_num, pop
 
@@ -660,9 +717,13 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
     weather = load_weather(src.marks_dir, log)
     surf_of = dict(zip(out["rid16"], out["surface"]))
     cushion, moist, wx = {}, {}, {k: {} for k in ("wind", "temp", "precip", "wind_dir")}
+    pace_mark: dict[str, str] = {}
     for r in race_ids:
         rec = marks.table.get(rx[r])
         if rec:
+            pm = pace_of(rec.get("pace"))
+            if pm:
+                pace_mark[r] = pm
             c = measure(rec.get("cushion")) if surf_of[r] == "芝" else None
             m = measure(rec.get("moist_turf" if surf_of[r] == "芝" else "moist_dirt"))
             if c is not None:
@@ -679,7 +740,9 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
     for k in ("precip", "temp", "wind"):
         out[k] = out["rid16"].map(wx[k]).astype(float)
     out["wind_dir"] = out["rid16"].map(wx["wind_dir"]).fillna("").astype(object)
-    del marks, weather, surf_of, rx
+    # レース印３ の無いレースは、race_marks/ のペース判定（pace*.csv）で補う
+    out["pace"] = out["pace"].where(out["pace"] != "", out["rid16"].map(pace_mark).fillna("")).astype(object)
+    del marks, weather, surf_of, rx, pace_mark
 
     matrix = load_jockey_matrix(src.matrix_path)
     jk = {j: matrix.get(j) for j in out["jockey"].unique()} if matrix.placed else {}
@@ -717,6 +780,10 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
         notes.append("基本CSVに 4角 の列がありません（脚質の集計はできません）")
     if not has_pop_col:
         notes.append("基本CSVに 人気 の列がありません（好走の定義「バイアス好走」では集計できません。「3着以内」を選んでください）")
+    if not has_style_col:
+        notes.append("基本CSVに 脚質 の列がありません（逃げ残りチェックはできません）")
+    if not has_pace_col and "pace" not in mark_kinds:
+        notes.append("基本CSVに レース印３ の列が無く、race_marks/ に pace*.csv もありません（逃げ残りチェックのペース別の内訳は出ません）")
     notes += warned
     if len(notes) > MAX_NOTES:
         notes = notes[:MAX_NOTES] + [f"…ほか {len(notes) - MAX_NOTES} 件"]
@@ -731,6 +798,8 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
             "indicators": {i: int(out.loc[out[rank_col(i)].notna(), "rid16"].nunique()) for i in have},
             "has_fence": bool(has_fence_col and (out["fence"] != "").any()),
             "pop": int(out["pop"].notna().sum()),
+            "style": int((out["style"] != "").sum()),
+            "pace": int((races["pace"] != "").sum()),
             "matrix": {"placed": matrix.placed, "note": matrix.note, "path": _matrix_label(src.matrix_path),
                        "matched": int((out["quad"] != "").sum())},
             "marks": {"cushion": int(races["cushion"].notna().sum()), "moist": int(races["moist"].notna().sum())},
@@ -742,26 +811,53 @@ def build_frame(src: Sources, log: Logger | None = None) -> tuple[pd.DataFrame, 
 # ---------------------------------------------------------------------------
 # 好走の判定（バイアス好走）と普段の好走率（ベースライン）
 # ---------------------------------------------------------------------------
-def bias_hits(fin, pop, c4, race_code) -> np.ndarray:
+def _race_heads(race_code: np.ndarray) -> np.ndarray:
+    """各馬のレースの頭数（その表の行の数 ＝ build_frame の n と同じ数え方）。"""
+    size = int(race_code.max()) + 1 if len(race_code) else 0
+    return np.bincount(race_code, minlength=size)[race_code].astype(float) if size else np.zeros(0)
+
+
+def sashi_flags(fin, c4, n, race_code) -> tuple[np.ndarray, np.ndarray]:
+    """差しバイアス成立（各馬のレースの値）: (成立, 対象)。
+    対象 = 4角の位置（前・中・後）が決まる馬が1頭でもいるレース（6頭以上で4角のデータがある）。
+    成立 = そのレースで 4角「後」（pos3_codes）かつ 1〜5着 の馬が2頭以上、かつ 4角「後」かつ 1〜2着 の馬が1頭以上（差しワンツーも成立）。"""
+    fin = np.asarray(fin, dtype=float)
+    race_code = np.asarray(race_code, dtype=np.int64)
+    code = pos3_codes(c4, n)
+    size = int(race_code.max()) + 1 if len(race_code) else 0
+    if not size:
+        return np.zeros(0, dtype=bool), np.zeros(0, dtype=bool)
+    with np.errstate(invalid="ignore"):
+        back = code == 2
+        top5 = back & (fin >= 1) & (fin <= 5)
+        top2 = back & (fin >= 1) & (fin <= 2)
+    c5 = np.bincount(race_code[top5], minlength=size)
+    c2 = np.bincount(race_code[top2], minlength=size)
+    known = np.bincount(race_code[code >= 0], minlength=size)
+    return ((c5 >= 2) & (c2 >= 1))[race_code], (known > 0)[race_code]
+
+
+def bias_hits(fin, pop, c4, race_code, n=None) -> np.ndarray:
     """バイアス好走（モードA）の好走フラグ（1.0 / 0.0。人気の分からない馬は NaN = 対象外）。レース内の馬だけで決まる。
-    fin = 確定着順（取消・除外・失格・中止は NaN）・pop = 人気・c4 = 4角の番手・race_code = レースの番号（0〜）。
+    fin = 確定着順（取消・除外・失格・中止は NaN）・pop = 人気・c4 = 4角の番手・race_code = レースの番号（0〜）・
+    n = 出走頭数（省くと race_code ごとの行の数）。
       1番人気: 2着以内／2番人気: 3着以内／3番人気以下: 5着以内かつ 着順 ≦ 人気
-      除外: 3番人気以下・3〜5着・4角 EXTREME_REAR_C4 番手以下の馬は、同じレースで「4角 EXTREME_REAR_C4 番手以下 かつ 1〜5着」の
-            馬がその1頭だけなら好走にしない（後方の単独の着狙いの紛れ）。2頭以上なら残す。4角が分からない馬は除外しない"""
+      除外: 3番人気以下・3〜5着・4角「後」（頭数別の1/3。pos3_codes）の馬は、そのレースが差しバイアス成立（sashi_flags:
+            「後」から1〜5着に2頭以上 かつ 1〜2着に1頭以上）でなければ好走にしない。1〜2着・1〜2番人気・4角が分からない馬・
+            5頭以下のレース（前・中・後の対象外）は除外しない"""
     fin = np.asarray(fin, dtype=float)
     pop = np.asarray(pop, dtype=float)
     c4 = np.asarray(c4, dtype=float)
     race_code = np.asarray(race_code, dtype=np.int64)
+    n = _race_heads(race_code) if n is None else np.asarray(n, dtype=float)
     with np.errstate(invalid="ignore"):
         valid = pop >= 1
         placed = fin >= 1
         raw = valid & placed & (((pop == 1) & (fin <= 2)) | ((pop == 2) & (fin <= 3))
                                 | ((pop >= 3) & (fin <= 5) & (fin <= pop)))
-        rear = c4 >= EXTREME_REAR_C4
-        rear_top5 = rear & placed & (fin <= 5)
-        size = int(race_code.max()) + 1 if len(race_code) else 0
-        cnt = np.bincount(race_code[rear_top5], minlength=size)[race_code] if size else np.zeros(0, dtype=np.int64)
-        drop = raw & (pop >= 3) & (fin >= 3) & (fin <= 5) & rear & (cnt == 1)
+        back = pos3_codes(c4, n) == 2
+        established, _target = sashi_flags(fin, c4, n, race_code)
+        drop = raw & (pop >= 3) & (fin >= 3) & (fin <= 5) & back & ~established
     return np.where(valid, (raw & ~drop).astype(float), np.nan)
 
 
@@ -809,8 +905,9 @@ def _chain_rates(levels: list[np.ndarray], y: np.ndarray, pop: np.ndarray, defin
 @dataclass
 class Baselines:
     """好走の定義（mode）と母集団（新馬を含めるか）ごとの普段の好走率。Prepared が1回だけ作って持つ。
-    b[軸] = 各馬の、その馬の軸の値のセルの普段の好走率（全行ぶん。軸の値が無い馬は NaN）。軸 = pos3（4角位置帯 前/中/後）・pos2
-    （掛け合わせの脚質 前/後）・waku・quad・vert・sire・bms・top:{指数}（その指数の1〜3位）。p_all = 同じ芝ダ・頭数帯の全馬の好走率。
+    b[軸] = 各馬の、その馬の軸の値のセルの普段の好走率（全行ぶん。軸の値が無い馬は NaN）。軸 = pos3（4角位置帯 前/中/後。掛け合わせの
+    脚質も同じ）・waku・quad・vert・sire・bms・top:{指数}（その指数の1〜3位）・nige／nige_tier／nige_pace（逃げ残りチェックの
+    逃げ・先行（逃げ除く前）の、全体・クラス層別・ペース別のセル）。p_all = 同じ芝ダ・頭数帯の全馬の好走率。
     cross[組の名前] = (文脈の種類 "s"（芝ダ）/ "ps"（場所 × 芝ダ）, 文脈ごとの好走率, 文脈ごとの頭数)。"""
     mode: str
     include_shinba: bool
@@ -936,21 +1033,24 @@ class Prepared:
             .fillna(-1).to_numpy(dtype=np.int64)
         self.c_ps = np.where(self.c_pl >= 0, self.c_pl * 2 + self.c_s, -1).astype(np.int64)
         c4 = df["c4"].to_numpy(dtype=float)
-        limit = np.select([(n >= 15) & (n <= 18), (n >= 10) & (n <= 14), n == 9, (n >= 6) & (n <= 8)], [5.0, 4.0, 3.0, 2.0],
-                          default=np.nan)
+        pos3 = pos3_codes(c4, n)
+        style = df["style"].astype(object).to_numpy()
         with np.errstate(invalid="ignore"):
-            known = ~np.isnan(c4) & ~np.isnan(limit)
-            front = known & (c4 <= limit)
-            back = known & (c4 > n - np.floor(n / 3.0))
             waku = df["waku"].to_numpy(dtype=float)
             wok = (n >= WAKU_MIN_HEADS) & ~np.isnan(waku)
             self.code = {
-                "pos3": np.where(front, 0, np.where(back, 2, np.where(known, 1, -1))).astype(np.int64),
-                "pos2": np.where(front, 0, np.where(known, 1, -1)).astype(np.int64),
+                "pos3": pos3,
                 "waku": np.where(wok & (waku >= 1) & (waku <= 3), 0, np.where(wok & (waku >= 4) & (waku <= 6), 1,
                                  np.where(wok & (waku >= 7) & (waku <= 8), 2, -1))).astype(np.int64),
+                # 逃げ残りチェック: 0 = 逃げ・1 = 先行（逃げ除く前）＝ 4角「前」で脚質が分かり逃げでない馬
+                "nige": np.where(style == "逃げ", 0, np.where((pos3 == 0) & (style != "") & (style != "逃げ"), 1, -1)
+                                 ).astype(np.int64),
             }
-        self.labels: dict[str, list[str]] = {"pos3": ["前", "中", "後"], "pos2": ["前", "後"], "waku": ["内", "中", "外"]}
+        self.labels: dict[str, list[str]] = {"pos3": list(POS_LABELS), "waku": ["内", "中", "外"], "nige": list(NIGE_LABELS)}
+        tier = df["tier"].astype(object).to_numpy()
+        self.c_tier = np.select([tier == t for t in TIERS], list(range(len(TIERS))), default=-1).astype(np.int64)
+        pace = df["pace"].astype(object).to_numpy()
+        self.c_pace = np.select([pace == p for p in PACES], list(range(len(PACES))), default=-1).astype(np.int64)
         for key, col, fixed in (("quad", "quad", QUADRANTS), ("vert", "vert", None), ("sire", "sire", None), ("bms", "bms", None)):
             vals = df[col].astype(object).to_numpy()
             # 象限は決まった4つを先に（マトリクスにそれ以外の表記があれば、その値も後ろに足す。外すと普段の率が無くなる）
@@ -962,7 +1062,7 @@ class Prepared:
             self.top = {ind: df[rank_col(ind)].to_numpy(dtype=float) <= TOP_RANK for ind in INDICATORS}
         self.shinba = df["cls"].astype(object).to_numpy() == "新馬"
         p3 = df["p3"].to_numpy(dtype=float)
-        hit_bias = bias_hits(df["fin"].to_numpy(dtype=float), df["pop"].to_numpy(dtype=float), c4, self.horse_race)
+        hit_bias = bias_hits(df["fin"].to_numpy(dtype=float), df["pop"].to_numpy(dtype=float), c4, self.horse_race, n)
         self.y = {"top3": np.nan_to_num(p3), "bias": np.nan_to_num(hit_bias)}
         self.valid = {"top3": np.ones(len(df), dtype=bool), "bias": ~np.isnan(hit_bias)}
 
@@ -981,6 +1081,8 @@ class Prepared:
         母集団 = その定義の対象の馬（バイアス好走は人気の分かる馬）。新馬は include_shinba のときだけ入れる。
         セル（狭い → 広い。頭数が min_n 未満なら次へ。最後のセルはそのまま）:
           4角位置帯（前/中/後）: (場所, 芝ダ, 頭数帯) → (芝ダ, 頭数帯) → 芝ダ（その位置帯） → 芝ダの全馬
+          逃げ残りチェック（逃げ／先行（逃げ除く前））: 全体 = 4角位置帯と同じ順。クラス層別 = (芝ダ, クラス層) → 芝ダ（その区分）
+            → 芝ダの全馬。ペース別 = (芝ダ, ペース S系/M/H系) → 芝ダ（その区分） → 芝ダの全馬
           枠（内/中/外。12頭立て以上）: (場所, 芝ダ) → 芝ダ（その枠帯） → 芝ダの全馬
           指数の1〜3位・騎手の象限・縦軸3値: (芝ダ, 頭数帯) → 芝ダ（その区分） → 芝ダの全馬
           父タイプ名・母父タイプ名: 芝ダ（その系統） → 芝ダの全馬
@@ -990,9 +1092,12 @@ class Prepared:
         s, hb, pl = (self.c_s, 2), (self.c_hb, 3), (self.c_pl, len(JRA_PLACES))
         all_s = self.c_s
         b: dict[str, np.ndarray] = {}
-        for key in ("pos3", "pos2"):
+        for key in ("pos3", "nige"):
             c = (self.code[key], len(self.labels[key]))
             b[key] = _chain_rates([_cc(pl, s, hb, c), _cc(s, hb, c), _cc(s, c), all_s], y, pop, c[0] >= 0, min_n)
+        c = (self.code["nige"], len(NIGE_LABELS))
+        b["nige_tier"] = _chain_rates([_cc(s, (self.c_tier, len(TIERS)), c), _cc(s, c), all_s], y, pop, c[0] >= 0, min_n)
+        b["nige_pace"] = _chain_rates([_cc(s, (self.c_pace, len(PACES)), c), _cc(s, c), all_s], y, pop, c[0] >= 0, min_n)
         c = (self.code["waku"], 3)
         b["waku"] = _chain_rates([_cc(pl, s, c), _cc(s, c), all_s], y, pop, c[0] >= 0, min_n)
         for key in ("quad", "vert"):
@@ -1010,7 +1115,7 @@ class Prepared:
     def cross_dims(self) -> dict[str, list[tuple[list[str], np.ndarray]]]:
         """掛け合わせの軸 → 次元のリスト（[(ラベルの並び, 番号の配列)]）。指数の軸は指数ごとに1つの次元（ラベル1つ）。"""
         dims = {"waku": [([f"枠:{v}" for v in self.labels["waku"]], self.code["waku"])],
-                "pos": [([f"脚質:{v}" for v in self.labels["pos2"]], self.code["pos2"])],
+                "pos": [([f"脚質:{v}" for v in self.labels["pos3"]], self.code["pos3"])],
                 "quad": [([f"騎手:{v}" for v in self.labels["quad"]], self.code["quad"])],
                 "sire": [([f"父:{v}" for v in self.labels["sire"]], self.code["sire"])]}
         for axis, names in (("stride", STRIDE_MAIN), ("yasui", YASUI_MAIN)):
@@ -1575,14 +1680,19 @@ class _Arrays:
         self.wy = self.w * self.y
         self.race = sel["rid16"].to_numpy(dtype=object)
         c4 = sel["c4"].to_numpy(dtype=float)
-        limit = np.select([(n >= 15) & (n <= 18), (n >= 10) & (n <= 14), n == 9, (n >= 6) & (n <= 8)], [5.0, 4.0, 3.0, 2.0],
-                          default=np.nan)
+        pos = pos3_codes(c4, n)                                            # 頭数別の1/3（前 = 1〜k・後 = n−k+1〜n）
+        self.pos_known = pos >= 0
+        self.front, self.mid, self.back = pos == 0, pos == 1, pos == 2
+        race_code = np.asarray(pd.factorize(self.race)[0], dtype=np.int64)
+        self.sashi, self.sashi_target = sashi_flags(sel["fin"].to_numpy(dtype=float) if "fin" in sel.columns
+                                                    else np.full(len(sel), np.nan), c4, n, race_code)
+        self.style = (sel["style"].astype(object).to_numpy() if "style" in sel.columns
+                      else np.full(len(sel), "", dtype=object))
+        self.pace = (sel["pace"].astype(object).to_numpy() if "pace" in sel.columns
+                     else np.full(len(sel), "", dtype=object))
+        self.nige = self.style == "逃げ"
+        self.senko = self.front & (self.style != "") & (self.style != "逃げ")
         with np.errstate(invalid="ignore"):
-            self.pos_known = ~np.isnan(c4) & ~np.isnan(limit)
-            self.front = self.pos_known & (c4 <= limit)
-            self.rear = self.pos_known & ~self.front                       # 2区分の「後」（前でない馬）
-            self.back = self.pos_known & (c4 > n - np.floor(n / 3.0))      # 3区分の「後」（後ろから ⌊n/3⌋ 頭ぶん）
-            self.mid = self.pos_known & ~self.front & ~self.back
             waku = sel["waku"].to_numpy(dtype=float)
             ok = (n >= WAKU_MIN_HEADS) & ~np.isnan(waku)
             self.waku = {"内": ok & (waku >= 1) & (waku <= 3), "中": ok & (waku >= 4) & (waku <= 6),
@@ -1671,6 +1781,43 @@ def _rule7(a: _Arrays) -> list[dict]:
     return out
 
 
+def sashi_summary(a: _Arrays) -> dict:
+    """差しバイアス発生レース: 集計したレースのうち、4角の位置が決まるレース（対象）と、そのうち差しバイアス成立のレース
+    （sashi_flags）の数（重みなし）。ratio = 成立 ÷ 対象（対象が無ければ None）。"""
+    n = a.races_of(a.sashi & a.sashi_target)
+    of = a.races_of(a.sashi_target)
+    return {"n": n, "of": of, "ratio": n / of if of else None}
+
+
+def nige_signal(nige: dict, senko: dict) -> dict:
+    """逃げ残りの判定: 逃げ が有利（最低母数を満たし O/E ≥ OE_HIGH）かつ 先行（逃げ除く前）が平常以下（最低母数を満たし O/E < OE_HIGH）
+    なら「逃げ残り馬場傾向（逃げだけ残る）」。先行が不利（O/E ≤ OE_LOW）なら強シグナル。level = strong / signal / none / short。"""
+    if not nige["ok"] or not senko["ok"]:
+        return {"level": "short", "text": "母数不足（判定できません）"}
+    if nige["verdict"] == "有利" and senko["verdict"] in ("平常", "不利"):
+        if senko["verdict"] == "不利":
+            return {"level": "strong", "text": NIGE_SIGNAL + "・強シグナル（先行（逃げ除く前）は不利）"}
+        return {"level": "signal", "text": NIGE_SIGNAL}
+    return {"level": "none", "text": "シグナルなし"}
+
+
+def nige_check(a: _Arrays) -> dict:
+    """逃げ残りチェック: 逃げ と 先行（逃げ除く前）の O/E を、全体・クラス層別（下級／上級）・ペース別（S系／M／H系）に。
+    普段の好走率は全体 = b_nige・クラス層別 = b_nige_tier・ペース別 = b_nige_pace（Prepared._build_baselines）。
+    クラス × ペースの掛け合わせにはしない（独立した内訳）。各組に判定（nige_signal）を付ける。"""
+    def group(label: str, m: np.ndarray, key: str) -> dict:
+        b = a.bcol(key)
+        rows = [a.row(NIGE_LABELS[0], m & a.nige, b), a.row(NIGE_LABELS[1], m & a.senko, b)]
+        return {"label": label, "rows": rows, "signal": nige_signal(rows[0], rows[1])}
+    everyone = np.ones(len(a.w), dtype=bool)
+    has_style = bool((a.style != "").any())
+    return {"all": group("全体", everyone, "nige"),
+            "tier": [group(t, a.tier == t, "nige_tier") for t in TIERS],
+            "pace": [group(p, a.pace == p, "nige_pace") for p in PACES],
+            "has_style": has_style, "cover": (a.races_of(a.style != ""), a.n_races),
+            "pace_cover": (a.races_of(a.pace != ""), a.n_races)}
+
+
 def _groups(a: _Arrays, labels: np.ndarray, key: str, prefix: str = "", only_ok: bool = True,
             order: Iterable[str] = ()) -> list[dict]:
     """labels の値ごとの O/E（空の値は入れない）。key = 普段の好走率の軸。only_ok = 最低母数を満たすものだけ。
@@ -1728,6 +1875,8 @@ def aggregate(sel: pd.DataFrame, min_n: float = MIN_N, min_e: float = MIN_E, top
     b3 = a.bcol("pos3")
     out["pos"] = {"rows": [a.row("前", a.front, b3), a.row("中", a.mid, b3), a.row("後", a.back, b3)],
                   "cover": (a.races_of(a.pos_known), a.n_races)}
+    out["sashi"] = sashi_summary(a)
+    out["nige"] = nige_check(a)
     bw = a.bcol("waku")
     out["waku"] = {"rows": [a.row(f"{k}（{r}）", a.waku[k], bw) for k, r in (("内", "1〜3枠"), ("中", "4〜6枠"), ("外", "7〜8枠"))],
                    "cover": (a.races_of(a.waku_ok), a.n_races)}
@@ -1755,7 +1904,7 @@ def aggregate(sel: pd.DataFrame, min_n: float = MIN_N, min_e: float = MIN_E, top
     out["bms"] = _by_oe(_groups(a, a.bms, "bms"))
 
     waku = [(f"枠:{k}", a.waku[k], "waku") for k in ("内", "中", "外")]
-    pos = [("脚質:前", a.front, "pos2"), ("脚質:後", a.rear, "pos2")]
+    pos = [("脚質:前", a.front, "pos3"), ("脚質:中", a.mid, "pos3"), ("脚質:後", a.back, "pos3")]
     stride = [(f"{n}1〜3位", a.top(n), "top:" + n) for n in STRIDE_MAIN if n in have]
     yasui = [(f"{n}1〜3位", a.top(n), "top:" + n) for n in YASUI_MAIN if n in have]
     quad = [(f"騎手:{v}", a.quad == v, "quad") for v in quad_values(a.quad)]
@@ -1869,6 +2018,31 @@ def _temp_text(lo, hi, unit: str = "") -> str:
     return f"{fmt(lo)}{unit}" if abs(hi - lo) < 0.05 else f"{fmt(lo)}〜{fmt(hi)}{unit}"
 
 
+def sashi_text(s: dict) -> str:
+    """「差しバイアス発生レース：成立 N R / 対象 M R（XX.X%）」。"""
+    ratio = "" if s.get("ratio") is None else f"（{s['ratio'] * 100:.1f}%）"
+    return f"差しバイアス発生レース：成立 {s['n']} R / 対象 {s['of']} R{ratio}"
+
+
+def nige_markdown(c: dict, head: list[str]) -> list[str]:
+    """逃げ残りチェックの節（Markdown）。"""
+    L = ["", "### 逃げ vs 先行（逃げ除く前）チェック（全体・クラス別・ペース別）"]
+    if not c["has_style"]:
+        L.append("データなし（基本CSVに 脚質 の列が無い・脚質の分かる馬がいない）")
+        return L
+    L.append(f"- 判定（全体）: {c['all']['signal']['text']}")
+    L.append(f"- 逃げ = 脚質が逃げ・先行（逃げ除く前）= 4角「前」で脚質が逃げでない馬。脚質あり {c['cover'][0]}R・"
+             f"ペースあり {c['pace_cover'][0]}R / 全 {c['cover'][1]}R")
+    for title, first, groups, named in (("全体", "区分", [c["all"]], False),
+                                        ("クラス層別（下級 = 未勝利・1勝／上級 = 2勝以上）", "クラス層：区分", c["tier"], True),
+                                        ("ペース別（S系 = SSS・SS・S／M／H系 = H・HH・HHH）", "ペース：区分", c["pace"], True)):
+        L += ["", f"#### {title}"]
+        L += _md_table([first] + head + ["逃げ残りの判定"],
+                       [[(g["label"] + "：" if named else "") + x["label"]] + _oe_cells(x) + [g["signal"]["text"] if i == 0 else ""]
+                        for g in groups for i, x in enumerate(g["rows"])])
+    return L
+
+
 def to_markdown(an: Analysis) -> str:
     """集計結果の Markdown（予想のチャットに貼る用）。空の節は「データなし」と1行。"""
     q, res, r = an.q, an.res, an.result
@@ -1918,7 +2092,10 @@ def to_markdown(an: Analysis) -> str:
         for x in r["rule7"]))
     L += _md_table(["区分"] + head, [[f"4角 {x['label']}"] + _oe_cells(x) for x in r["pos"]["rows"]]
                    + [[f"枠 {x['label']}"] + _oe_cells(x) for x in r["waku"]["rows"]])
-    L.append(f"（4角: データあり {r['pos']['cover'][0]}R / 全 {r['pos']['cover'][1]}R。枠は12頭立て以上 {r['waku']['cover'][0]}R）")
+    L.append(f"（4角: データあり {r['pos']['cover'][0]}R / 全 {r['pos']['cover'][1]}R。枠は12頭立て以上 {r['waku']['cover'][0]}R。"
+             "4角の前・中・後 = 頭数別の1/3: 18頭 6頭・15〜17頭 5頭・11〜14頭 4頭・6〜10頭 3頭ずつ前と後。5頭以下は対象外）")
+    L.append(f"- {sashi_text(r['sashi'])}")
+    L += nige_markdown(r["nige"], head)
 
     for title, key in (("StridePlus（順位1〜3位の馬）", "stride"), ("安井式（順位1〜3位の馬）", "yasui")):
         L += ["", f"## {title}"]
@@ -1966,8 +2143,10 @@ __all__ = ["VERSION", "CACHE_FILE", "CACHE_META", "INDICATORS", "STRIDE_MAIN", "
            "Prepared", "Store", "STORE", "Snapshot", "Sources", "DayRow", "SearchResult", "Analysis", "JockeyMatrix",
            "scan_sources", "signature", "build_frame", "load", "save_cache", "load_cache", "search", "select", "aggregate",
            "analyze", "apply_picks", "relaxed", "conditions", "scope_mask", "to_markdown", "condition_lines", "class_kind",
-           "class_tier", "dist_band", "front_limit", "precip_bin", "measure", "load_weather", "find_weather_files",
+           "class_tier", "dist_band", "front_limit", "pos3_codes", "pos_k_array", "sashi_flags", "style_of", "pace_of",
+           "nige_check", "nige_signal", "sashi_summary", "sashi_text", "POS_K", "POS_LABELS", "PACES", "STYLES", "NIGE_LABELS",
+           "NIGE_SIGNAL", "precip_bin", "measure", "load_weather", "find_weather_files",
            "parse_weather_value", "parse_weather_text", "split_color", "weather_kind_of", "load_jockey_matrix", "verdict",
            "similarity", "wind_limits", "rank_col", "all_columns", "fmt", "fmt_g", "pct", "HIT_MODES", "HIT_LABELS",
-           "HIT_DESCRIPTIONS", "EXTREME_REAR_C4", "BASELINE_MIN_N", "HEAD_BANDS", "Baselines", "bias_hits", "head_band_codes",
+           "HIT_DESCRIPTIONS", "BASELINE_MIN_N", "HEAD_BANDS", "Baselines", "bias_hits", "head_band_codes",
            "oe_head", "hit_word", "CROSS2", "CROSS3", "cross_context", "quad_values"]

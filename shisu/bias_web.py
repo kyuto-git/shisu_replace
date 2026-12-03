@@ -164,9 +164,15 @@ def vclass(v: str) -> str:
             "データなし": "v-none"}.get(v, "")
 
 
+def sclass(level: str) -> str:
+    """逃げ残りの判定（bias.nige_signal の level）の色。"""
+    return {"strong": "v-good v-strong", "signal": "v-good", "short": "v-none"}.get(level, "")
+
+
 STYLE = """
 <style>
 .v-good{color:#047857;font-weight:700} .v-bad{color:#b91c1c;font-weight:700} .v-none{color:#94a3b8}
+.v-strong{background:#d1fae5;padding:0 4px}
 tr.relaxed td{color:#6b7280;background:#f3f4f6}
 .bias-in{width:5.5em} .bias-sec{margin-top:10px}
 .bias-two{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px}
@@ -248,9 +254,15 @@ BODY = STYLE + """
 <li><b>期待値・普段の率</b>: 過去全期間（同じ芝ダ・頭数帯。枠・4角は同じ場所）で、その条件の馬が普段どれくらい好走するかの実績から出します（重み × 各馬の普段の好走率 の合計 = 期待値。普段の率 = 期待値 ÷ 重みの合計）。
 ランダムの基準（3/頭数）ではないので、もともと好走しやすい強い指数どうしでも、馬場との相性の差だけが出ます。「普段 38.4% → 今回 49.5%」なら、普段より好走している条件です。
 頭数帯は 〜10頭・11〜14頭・15頭〜。全期間でも {{ base_min }} 頭に満たない条件は、広い条件（芝ダだけ など）の実績で代わりにします。掛け合わせで {{ base_min }} 頭に満たない組は、各軸の普段の率を掛け合わせた近似です。</li>
+<li><b>4角の前・中・後</b>: 頭数別の1/3。18頭は前 1〜6番手・後 13〜18番手、15〜17頭は前5頭・後5頭、11〜14頭は前4頭・後4頭、6〜10頭は前3頭・後3頭（6頭は中なし）、その間が中。
+5頭以下のレース・4角の分からない馬は対象外です。7割ルール・掛け合わせの脚質（前/中/後）・下の後方の扱いも同じ定義です。</li>
 <li><b>好走の定義「バイアス好走」（既定）</b>: 1番人気は2着内、2番人気は3着内、3〜4番人気は人気以内の着順、5番人気以下は5着内。
-ただし3番人気以下で4角{{ rear_c4 }}番手以下から3〜5着に入った馬は、同じレースで4角{{ rear_c4 }}番手以下から5着内に入った馬がその1頭だけのとき「着狙いの紛れ」として好走に数えません（2頭以上なら数えます）。
-人気の分からない馬は対象外です。「3着以内」は人気を問わず3着以内（従来の定義）。7割ルールも選んだ定義の好走馬で数えます。</li>
+ただし3番人気以下で4角「後」から3〜5着に入った馬は、そのレースが<b>差しバイアス成立</b>（4角「後」の馬が1〜5着に2頭以上 かつ 1〜2着に1頭以上。差しのワンツーも成立）のときだけ好走に数えます
+（「後」から3〜5着が1頭だけ・2頭いても1〜2着に「後」の馬がいないレースは、着狙いの紛れとして数えません）。1〜2着・1〜2番人気・4角の分からない馬・5頭以下のレースは除きません。
+人気の分からない馬は対象外です。「3着以内」は人気を問わず3着以内（従来の定義）。7割ルールも選んだ定義の好走馬で数えます。
+「差しバイアス発生レース」は、集計したレースのうち4角の位置が決まるレース（対象）と、そのうち差しバイアス成立のレースの数です（好走の定義に依りません）。</li>
+<li><b>逃げ残りチェック</b>: 逃げ（脚質が逃げ）と 先行（逃げ除く前）（4角「前」で脚質が逃げでない馬）の O/E を比べます。逃げが有利（{{ oe_high }} 以上）で先行が平常以下なら「逃げ残り馬場傾向（逃げだけ残る）」、先行が不利（{{ oe_low }} 以下）なら強シグナル。
+クラス層別（下級／上級）とペース別（レース印３ の S系・M・H系。無ければ race_marks/ の pace*.csv）の内訳を別々に出すので、「Sペースだから残っただけか、M〜Hペースでも残る本物の逃げ残り馬場か」を見分けられます。普段の率もそれぞれの内訳の条件（芝ダ × クラス層・芝ダ × ペース）の実績です。</li>
 <li><b>最低母数（対象頭数／期待好走数）</b>: サンプルが少ないことによる偶然のブレを防ぐ足切り。高くするほど信頼度が上がり、表示される組は減ります。
 該当レースが少ない（数R程度）と掛け合わせや血統は足切りで少なくなるので、距離帯を「全体」にするか条件を緩めて 15〜30R 以上集めるのが目安です。</li>
 <li><b>掛け合わせ（2軸）の上位・下位の件数</b>: 最低母数を満たした組が多いとき、O/E の上位 N 件・下位 N 件だけを抜き出す表示の上限です（集計そのものには影響しません）。</li>
@@ -301,17 +313,32 @@ document.getElementById('mdcopy').addEventListener('click', function () {
 </script></div>
 
 <div class="card"><h1>1. 脚質・枠（好走の定義: {{ hit_labels[r.hit_mode] }}）</h1>
-<div class="muted">4角の位置「前」= 15〜18頭は5番手まで・10〜14頭は4番手まで・9頭は3番手まで・6〜8頭は2番手まで（それ以外の頭数・4角不明は対象外）。
+<div class="muted">4角の位置 = 頭数別の1/3（前 = 先頭 k 頭・後 = 最後の k 頭・中 = その間。k = 18頭 6・15〜17頭 5・11〜14頭 4・6〜10頭 3。5頭以下・4角不明は対象外）。
 7割ルール = {{ hit_word }}の馬（4角の分かる馬・重みつき）のうち「前」の割合が 70% 以上なら前有利・30% 以下なら差し有利・その間はフラット</div>
 <table style="margin-top:6px"><thead><tr><th>7割ルール（{{ hit_labels[r.hit_mode] }}）</th><th>判定</th><th class="num">前の割合</th><th class="num">{{ hit_word }}（4角あり）</th><th class="num">うち前</th></tr></thead><tbody>
 {% for x in r.rule7 %}<tr><td>{{ x.label }}</td><td class="{{ vclass(x.verdict) }}">{{ x.verdict }}</td><td class="num">{% if x.ratio is not none %}{{ fmt(x.ratio * 100) }}%{% endif %}</td><td class="num">{{ x.n }}</td><td class="num">{{ x.n_front }}</td></tr>{% endfor %}</tbody></table>
 <div class="bias-two">
 <div><h2>4角位置帯（データあり {{ r.pos.cover[0] }} R / 全 {{ r.pos.cover[1] }} R）</h2>
 <table>{{ oe_head('4角') }}<tbody>{% for x in r.pos.rows %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% endfor %}</tbody></table>
-<div class="muted">後 = 後ろから ⌊頭数/3⌋ 頭ぶんの位置・中 = その間</div></div>
+<div class="muted">{{ sashi_text(r.sashi) }}（差しバイアス成立 = 4角「後」の馬が1〜5着に2頭以上 かつ 1〜2着に1頭以上）</div></div>
 <div><h2>枠（12頭立て以上 {{ r.waku.cover[0] }} R / 全 {{ r.waku.cover[1] }} R）</h2>
 <table>{{ oe_head('枠') }}<tbody>{% for x in r.waku.rows %}<tr><td>{{ x.label }}</td>{{ oe_cells(x) }}</tr>{% endfor %}</tbody></table></div>
-</div></div>
+</div>
+{% set c = r.nige %}
+<h2 style="margin-top:12px">逃げ vs 先行（逃げ除く前）チェック（全体・クラス別・ペース別）</h2>
+{% if not c.has_style %}<div class="v-none">データなし（基本CSVに 脚質 の列が無い・脚質の分かる馬がいない）</div>
+{% else %}
+<div>判定（全体）: <span class="{{ sclass(c.all.signal.level) }}">{{ c.all.signal.text }}</span></div>
+<div class="muted">逃げ = 脚質が逃げの馬・先行（逃げ除く前）= 4角「前」で脚質が逃げでない馬。逃げが有利（O/E {{ oe_high }} 以上）で先行（逃げ除く前）が平常以下ならシグナル、先行が不利（{{ oe_low }} 以下）なら強シグナル。
+脚質あり {{ c.cover[0] }} R・ペースあり {{ c.pace_cover[0] }} R / 全 {{ c.cover[1] }} R</div>
+<div class="bias-two">
+{% for title, first, groups, named in (('全体', '区分', [c.all], False), ('クラス層別（下級 = 未勝利・1勝／上級 = 2勝以上）', 'クラス層：区分', c.tier, True), ('ペース別（レース印３: S系 = SSS・SS・S／M／H系 = H・HH・HHH）', 'ペース：区分', c.pace, True)) %}
+<div><h2>{{ title }}</h2>
+<table class="nige">{{ oe_head(first, '逃げ残りの判定') }}<tbody>
+{% for g in groups %}{% for x in g.rows %}<tr><td>{{ g.label ~ '：' if named else '' }}{{ x.label }}</td>{{ oe_cells(x) }}<td class="{{ sclass(g.signal.level) if loop.first else '' }}">{{ g.signal.text if loop.first else '' }}</td></tr>{% endfor %}{% endfor %}
+</tbody></table></div>
+{% endfor %}</div>{% endif %}
+</div>
 
 {% for title, key in (('2. StridePlus（各指数の順位1〜3位の馬）', 'stride'), ('3. 安井式（各指数の順位1〜3位の馬）', 'yasui')) %}
 <div class="card"><h1>{{ title }}</h1>
@@ -336,7 +363,7 @@ document.getElementById('mdcopy').addEventListener('click', function () {
 {% endfor %}</div></div>
 
 <div class="card"><h1>6. 掛け合わせ</h1>
-<div class="muted">枠を使う軸は12頭立て以上・脚質（前/後。後 = 前でない馬）を使う軸は4角の前/後が決まる馬だけ。指数は主5項目の順位1〜3位。最低母数を満たす組だけ</div>
+<div class="muted">枠を使う軸は12頭立て以上・脚質（前/中/後。頭数別の1/3）を使う軸は4角の位置が決まる馬だけ（5頭以下のレースは入りません）。指数は主5項目の順位1〜3位。最低母数を満たす組だけ</div>
 {% for title, key in (('2軸', 'cross2'), ('3軸（枠×脚質×指数1〜3位）', 'cross3')) %}{% set c = r[key] %}
 <h2>{{ title }}：最低母数を満たす {{ c.n_ok }} 組 / {{ c.n_tried }} 組{% if c.bottom %}（O/E の上位 {{ c.top|length }}・下位 {{ c.bottom|length }}）{% endif %}</h2>
 <div class="bias-two">
@@ -399,7 +426,7 @@ def make_blueprint(render) -> Blueprint:
                       relax_max=bias.RELAX_MAX_DAYS, oe_high=bias.OE_HIGH, oe_low=bias.OE_LOW, pct=bias.pct,
                       hit_modes=bias.HIT_MODES, hit_labels=bias.HIT_LABELS, hit_descriptions=bias.HIT_DESCRIPTIONS,
                       hit_word=bias.hit_word(an.result["hit_mode"] if an is not None and an.result else q.mode_hit),
-                      base_min=int(bias.BASELINE_MIN_N), rear_c4=bias.EXTREME_REAR_C4,
+                      base_min=int(bias.BASELINE_MIN_N), sclass=sclass, sashi_text=bias.sashi_text,
                       defaults={"day_tol": bias.DAY_TOL, "cushion_tol": bias.CUSHION_TOL, "moist_turf": bias.MOIST_TOL["芝"],
                                 "moist_dirt": bias.MOIST_TOL["ダ"], "temp": bias.TEMP_MARGIN, "wind": bias.WIND_MARGIN,
                                 "calm": bias.CALM_WIND})

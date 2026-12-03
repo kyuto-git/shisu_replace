@@ -236,7 +236,7 @@ def test_batch_xjoin_is_the_same_for_any_chunk_size_and_with_the_extract(xdb, tm
 
 def test_match_chunk_follows_the_per_key_query_on_ties_nulls_and_the_limit(tmp_path):
     """match_chunk（一括 JOIN）の1候補ぶんの行は、matching.query_hit_rows（ORDER BY 複勝率_val DESC, 連対率_val DESC LIMIT 50）と
-    同じ行・同じ順: 同点は成績表の行の順・値なしは最後・51行目からは切る。成績表の写し（temp.xj_ext）に対しても同じ。"""
+    同じ行・同じ順: 同点は成績表の行の順・値なしは最後・51行目からは切る。成績表の写し（一時ファイルの xjx.xj_ext）に対しても同じ。"""
     import build_db
     from shisu import matching as M
     con = sqlite3.connect(tmp_path / "u.db")
@@ -283,13 +283,19 @@ def test_match_chunk_follows_the_per_key_query_on_ties_nulls_and_the_limit(tmp_p
     # 成績表の写しに対しても同じ（行の番号をそのまま持つので、同点の並びも同じ）
     rows = [{"芝・ダ": "芝", "SAV_順位": "1", "SAV_偏差値": "60", "SAV_偏差値帯": "51~60"}]
     real = build_db.entry_candidates
+    ext = build_db.XjoinTempDB(con)
     try:
         build_db.entry_candidates = lambda row, bases, fams: iter([(b, f, k) for k, f, b in cands])
-        assert build_db.build_extract(con, rows, ["SAV"], ("normal",), log=lambda m: None) is True
+        assert build_db.build_extract(con, rows, ["SAV"], ("normal",), log=lambda m: None, ext=ext) is True
     finally:
         build_db.entry_candidates = real
-    assert con.execute(f"SELECT COUNT(*) FROM temp.{build_db.XJ_EXT}").fetchone()[0] == 130 + 50 + 51 + 6
-    assert build_db.match_chunk(con, cands, f"temp.{build_db.XJ_EXT}", True) == got
+    path = ext.path
+    assert Path(path).exists() and [r[1] for r in con.execute("PRAGMA database_list")][-1] == build_db.XJ_SCHEMA
+    x = f"{build_db.XJ_SCHEMA}.{build_db.XJ_EXT}"
+    assert con.execute(f"SELECT COUNT(*) FROM {x}").fetchone()[0] == 130 + 50 + 51 + 6
+    assert build_db.match_chunk(con, cands, x, True) == got
+    ext.close()
+    assert not Path(path).exists() and build_db.XJ_SCHEMA not in [r[1] for r in con.execute("PRAGMA database_list")]
     # 索引だけで行の番号を集める（行の本体を読まない）: 候補の表を順に読み、成績表は照合の索引で引く
     plan = " ".join(r[3] for r in con.execute(
         f'EXPLAIN QUERY PLAN SELECT s.rowid FROM temp.{build_db.XJ_WANT} c CROSS JOIN {M.UNIFIED} s '
@@ -610,7 +616,7 @@ def test_sql_paths_fall_back_for_old_tables_stale_rules_and_too_many_parameters(
     am, c = _client(monkeypatch, db)
     with am.connect() as con:
         st = am.xjoin_state(con, TABLE)
-        assert st["fast"] and not st["cats_ok"] and {"idx_" + XJOIN + s for s in ("_race", "_cat", "_wedge")} <= st["idx"]
+        assert st["fast"] and not st["cats_ok"] and st["idx"] == {"idx_" + XJOIN + s for s in ("_cat", "_wedge")}
     assert _get(c, "/entries/hits", table=TABLE, rid=rid) == want_hits
     assert _get(c, "/entries/wedge", table=TABLE, rid=rid, odds_mode="all", sort="件数") == want_wedge
     assert _get(c, "/entries/wedge.csv", table=TABLE, rid=rid) == want_csv
@@ -672,3 +678,302 @@ def test_sql_queries_use_the_new_indexes(xdb, monkeypatch):
             == (12, 1_000_000, 1_000_000, 1_000_000)
         assert con.execute("SELECT shisu_fsum(v) FROM (SELECT 0.1 AS v UNION ALL SELECT 0.2 UNION ALL SELECT 0.3 "
                            "UNION ALL SELECT NULL UNION ALL SELECT 'x')").fetchone()[0] == 0.6
+
+
+# ---------------------------------------------------------------- 照合の低ディスク化（2026-12-04〜）
+def _temp_files(d: Path) -> list[str]:
+    import build_db
+    return sorted(p.name for p in d.iterdir() if p.name.startswith(build_db.XJOIN_TEMP_PREFIX))
+
+
+def _names(con) -> set[str]:
+    return {r[0] for r in con.execute("SELECT name FROM sqlite_master")}
+
+
+def test_extract_lives_in_a_separate_temp_file_that_is_removed_before_the_indexes(xdb, tmp_path, monkeypatch, capsys):
+    """成績表の写しは、接続の temp スキーマではなく SQLITE_TMPDIR の一時 SQLite ファイル（ATTACH … AS xjx）に作り、
+    照合が終わったら索引を作る前に切り離して消す。照合結果は写しを作らないときと行の順まで同じ。"""
+    import build_db
+    db = _copy(xdb, tmp_path / "db")
+    tmpd = tmp_path / "sqlite_tmp"
+    tmpd.mkdir()
+    with sqlite3.connect(xdb / "racing.db") as con:
+        want = con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall()
+    monkeypatch.setenv("SQLITE_TMPDIR", str(tmpd))
+    monkeypatch.setenv("SHISU_XJOIN_EXTRACT", "1")
+    monkeypatch.setenv("SHISU_XJOIN_CHUNK", "300")
+    assert build_db._temp_dir() == str(tmpd)
+    seen = {"match": [], "index": []}
+    real_match, real_index = build_db.match_chunk, build_db._create_xjoin_indexes
+
+    def match(con, cands, source=build_db.UNIFIED, has_cats=False, limit=build_db.DEFAULT_LIMIT):
+        dbs = {r[1]: r[2] for r in con.execute("PRAGMA database_list")}
+        seen["match"].append((source, has_cats, dbs.get(build_db.XJ_SCHEMA), _temp_files(tmpd)))
+        return real_match(con, cands, source, has_cats, limit)
+
+    def index(con, xname, table=None, step=None):
+        dbs = {r[1] for r in con.execute("PRAGMA database_list")}
+        seen["index"].append((build_db.XJ_SCHEMA in dbs, _temp_files(tmpd), table))
+        return real_index(con, xname, table, step)
+
+    monkeypatch.setattr(build_db, "match_chunk", match)
+    monkeypatch.setattr(build_db, "_create_xjoin_indexes", index)
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--db-path", str(db)]) == 0
+    assert "成績表の行" in capsys.readouterr().out
+    assert len(seen["match"]) > 3
+    for source, has_cats, path, files in seen["match"]:          # 照合の間: 一時ファイルは SQLITE_TMPDIR にあり、写しを引く
+        assert source == f"{build_db.XJ_SCHEMA}.{build_db.XJ_EXT}" and has_cats
+        assert path and Path(path).parent == tmpd and files == [Path(path).name]
+        assert Path(path).name.startswith(f"{build_db.XJOIN_TEMP_PREFIX}{__import__('os').getpid()}_")
+    # 索引の前に切り離して消してある（出馬表は3本: 個別の2本と統合の1本）
+    assert len(seen["index"]) == 3 and all(a is False and f == [] for a, f, _t in seen["index"])
+    assert XJOIN + build_db.XJOIN_BUILD_SUFFIX in [t for _a, _f, t in seen["index"]]
+    assert _temp_files(tmpd) == [] and list(tmpd.iterdir()) == []
+    with sqlite3.connect(db) as con:
+        assert con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall() == want
+        assert not con.execute("SELECT name FROM sqlite_temp_master").fetchall()
+        assert XJOIN + build_db.XJOIN_BUILD_SUFFIX not in _names(con)
+    # 写しを作らないとき（空きが足りない）も、作りかけた一時ファイルは残さない
+    monkeypatch.setattr(build_db, "_temp_free", lambda: 1000)
+    seen["match"].clear()
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--db-path", str(db)]) == 0
+    assert "写しを作らずに unified_all を直接引きます" in capsys.readouterr().out
+    assert seen["match"] and all(s == build_db.UNIFIED and p is None and f == [] for s, _c, p, f in seen["match"])
+    assert list(tmpd.iterdir()) == []
+    with sqlite3.connect(db) as con:
+        assert con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall() == want
+
+
+def test_full_xjoin_drops_the_old_table_first_commits_in_steps_and_publishes_by_rename(xdb, tmp_path, monkeypatch):
+    """全部の照合の手順: ①前の照合結果・作りかけ・記録を消して commit → WAL を切り詰め ②{xname}__build に入れながら
+    何頭かごと・何行かごとに commit → 切り詰め ③索引を1本作るごとに commit → 切り詰め ④名前を変えて記録を書いて commit。
+    どの commit のあとも WAL は 0 バイトに切り詰められている。照合結果は前と行の順まで同じ。"""
+    import build_db
+    db = _copy(xdb, tmp_path)
+    build = XJOIN + build_db.XJOIN_BUILD_SUFFIX
+    with sqlite3.connect(xdb / "racing.db") as con:
+        want = con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall()
+        n_horses = con.execute(f'SELECT COUNT(*) FROM "{TABLE}"').fetchone()[0]
+    monkeypatch.setattr(build_db, "XJOIN_PROGRESS_EVERY", 5)
+    monkeypatch.setattr(build_db, "XJOIN_COMMIT_ROWS", 1000)
+    monkeypatch.setattr(build_db, "XJOIN_BATCH", 100)
+    monkeypatch.setenv("SHISU_XJOIN_CHUNK", "200")           # まとまりを小さく（照合した行を、何頭かごとに書く）
+    states, now = [], {"table": None}
+    real, real_build = build_db._commit_checkpoint, build_db.build_xjoin
+
+    def building(con, entries_table, families=None, record=None, log=print):
+        now["table"] = entries_table
+        try:
+            return real_build(con, entries_table, families, record, log)
+        finally:
+            now["table"] = None
+
+    def spy(con):
+        real(con)
+        if now["table"] != TABLE:                                         # 統合の出馬表の照合結果だけを見る
+            return
+        wal = Path(str(db) + "-wal")
+        ro = sqlite3.connect(f"file:{db}?mode=ro", uri=True)            # commit 済みの中身（ほかの接続から見える）
+        try:
+            names = _names(ro)
+            rows = ro.execute(f'SELECT COUNT(*) FROM "{build}"').fetchone()[0] if build in names else None
+            rec = ro.execute("SELECT value FROM __build_info__ WHERE key = ?", ("xjoin_of:" + XJOIN,)).fetchone()
+        finally:
+            ro.close()
+        states.append({"x": XJOIN in names, "b": build in names, "rows": rows, "rec": rec is not None,
+                       "cat": f"idx_{XJOIN}_cat" in names, "wedge": f"idx_{XJOIN}_wedge" in names,
+                       "wal": wal.stat().st_size if wal.exists() else 0})
+
+    monkeypatch.setattr(build_db, "_commit_checkpoint", spy)
+    monkeypatch.setattr(build_db, "build_xjoin", building)
+    assert build_db.main(["--entries-only", "--db-path", str(db)]) == 0
+    assert all(s["wal"] == 0 for s in states)                            # 毎回切り詰められている
+    first = states[0]
+    assert not first["x"] and not first["b"] and not first["rec"]        # ① 前の照合結果と記録を先に消した
+    during = [s for s in states if s["b"] and not s["cat"]]
+    counts = [s["rows"] for s in during]
+    assert len(during) >= n_horses // 5 and counts == sorted(counts) and 0 < counts[0] < counts[-1] == len(want)   # ② 途中で何度も
+    assert not any(s["x"] or s["rec"] for s in during)                   # 作っている間は公開していない
+    idx = [(s["cat"], s["wedge"]) for s in states if s["b"] and s["cat"]]
+    assert idx == [(True, False), (True, True)]                           # ③ 索引1本ごと
+    last = states[-1]
+    assert last["x"] and not last["b"] and last["rec"] and last["cat"] and last["wedge"]   # ④ 名前を変えて公開
+    with sqlite3.connect(db) as con:
+        assert con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall() == want
+        idx = {r[0]: r[1] for r in con.execute("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?",
+                                               (XJOIN,))}
+        assert idx == {f"idx_{XJOIN}_cat": XJOIN, f"idx_{XJOIN}_wedge": XJOIN}             # 名前を変えても索引の名前はそのまま
+        assert build_db.load_xjoin_record(con, XJOIN) == build_db.xjoin_record(con, TABLE)
+
+
+def test_crash_while_building_leaves_nothing_published_and_the_rerun_cleans_up(xdb, tmp_path, monkeypatch, capsys):
+    """全部の照合が途中で止まっても（索引の途中で disk I/O error など）、{xname} は無い（前の照合結果は先に消してある）ので
+    画面は作りかけの {xname}__build を読まずにその場照合で同じ中身を出す。一時ファイルは消えている。
+    次の実行は作りかけを消して作り直す。強制終了で残った一時ファイル（そのプロセスがもう無いもの）も消す。"""
+    import os
+    import subprocess
+
+    import build_db
+    db = _copy(xdb, tmp_path / "db")
+    tmpd = tmp_path / "sqlite_tmp"
+    tmpd.mkdir()
+    build = XJOIN + build_db.XJOIN_BUILD_SUFFIX
+    rid = _rids(db)[0]
+    am, c = _client(monkeypatch, xdb / "racing.db")
+    want_hits = _get(c, "/entries/hits", table=TABLE, rid=rid).decode("utf-8")
+    want_csv = _get(c, "/entries/wedge.csv", table=TABLE, rid=rid)
+    with sqlite3.connect(xdb / "racing.db") as con:
+        want = con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall()
+    monkeypatch.setenv("SQLITE_TMPDIR", str(tmpd))
+    monkeypatch.setenv("SHISU_XJOIN_EXTRACT", "1")
+    real_index = build_db._create_xjoin_indexes
+
+    def broken(con, xname, table=None, step=None):
+        con.execute(f'CREATE INDEX "idx_{xname}_cat" ON "{table}"("レースID(新/馬番無)", "hit_cat", "low_tail_cat")')
+        step()
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(build_db, "_create_xjoin_indexes", broken)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        build_db.main(["--entries-only", "--db-path", str(db)])
+    import gc
+    gc.collect()
+    assert list(tmpd.iterdir()) == []                                     # 一時ファイルは消えている
+    with sqlite3.connect(db) as con:
+        names = _names(con)
+        assert XJOIN not in names and build in names                       # 作りかけは残るが公開していない
+        assert con.execute(f'SELECT COUNT(*) FROM "{build}"').fetchone()[0] == len(want)
+        assert build_db.load_xjoin_record(con, XJOIN) is None
+        assert build_db.XJ_SCHEMA not in [r[1] for r in con.execute("PRAGMA database_list")]
+    am, c = _client(monkeypatch, db)
+    fly = _get(c, "/entries/hits", table=TABLE, rid=rid).decode("utf-8")
+    assert "on-the-fly" in fly and fly.replace("on-the-fly", "xjoin") == want_hits
+    assert _get(c, "/entries/wedge.csv", table=TABLE, rid=rid) == want_csv
+    with am.connect() as con:
+        assert not am.xjoin_state(con, TABLE)["fast"]
+    # 強制終了で残った一時ファイル（もう無いプロセスの番号）と、動いているプロセスの一時ファイル
+    p = subprocess.Popen(["true"])
+    p.wait()
+    dead = tmpd / f"{build_db.XJOIN_TEMP_PREFIX}{p.pid}_abc.db"
+    live = tmpd / f"{build_db.XJOIN_TEMP_PREFIX}{os.getppid()}_abc.db"
+    other = tmpd / "keep_me.db"
+    for f in (dead, live, other, Path(str(dead) + "-journal")):
+        f.write_bytes(b"x" * 10)
+    monkeypatch.setattr(build_db, "_create_xjoin_indexes", real_index)
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--db-path", str(db)]) == 0
+    log = capsys.readouterr().out
+    assert "前に止まった照合の作りかけのテーブル 1 本を消しました" in log
+    assert "前に止まった照合の一時ファイル 2 本" in log
+    assert sorted(f.name for f in tmpd.iterdir()) == sorted([live.name, other.name])
+    with sqlite3.connect(db) as con:
+        assert con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall() == want
+        assert build not in _names(con)
+        assert build_db.load_xjoin_record(con, XJOIN) == build_db.xjoin_record(con, TABLE)
+    am, c = _client(monkeypatch, db)
+    assert _get(c, "/entries/hits", table=TABLE, rid=rid).decode("utf-8") == want_hits
+
+
+def test_crash_during_a_partial_refresh_keeps_the_previous_rows_and_removes_the_temp_file(xdb, tmp_path, monkeypatch):
+    """一部の作り直し（--indicators）は、行の入れ替えと記録が1つのトランザクションのまま: 照合の途中で止まっても前の照合結果と
+    記録に戻る。成績表の写しの一時ファイルは消えている。"""
+    import build_db
+    db = _copy(xdb, tmp_path / "db")
+    tmpd = tmp_path / "sqlite_tmp"
+    tmpd.mkdir()
+    with sqlite3.connect(db) as con:
+        want = con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall()
+        rec = build_db.get_info(con, "xjoin_of:" + XJOIN)
+    monkeypatch.setenv("SQLITE_TMPDIR", str(tmpd))
+    monkeypatch.setenv("SHISU_XJOIN_EXTRACT", "1")
+    monkeypatch.setenv("SHISU_XJOIN_CHUNK", "50")
+    real, calls = build_db.match_chunk, []
+
+    def dies(con, cands, source=build_db.UNIFIED, has_cats=False, limit=build_db.DEFAULT_LIMIT):
+        calls.append(source)
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+        return real(con, cands, source, has_cats, limit)
+
+    monkeypatch.setattr(build_db, "match_chunk", dies)
+    with pytest.raises(KeyboardInterrupt):
+        build_db.main(["--entries-only", "--indicators", "SAV", "--db-path", str(db)])
+    import gc
+    gc.collect()
+    assert calls[0] == f"{build_db.XJ_SCHEMA}.{build_db.XJ_EXT}"
+    assert list(tmpd.iterdir()) == []
+    with sqlite3.connect(db) as con:
+        assert con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall() == want
+        assert build_db.get_info(con, "xjoin_of:" + XJOIN) == rec
+    monkeypatch.setattr(build_db, "match_chunk", real)
+    assert build_db.main(["--entries-only", "--indicators", "SAV", "--db-path", str(db)]) == 0
+    assert list(tmpd.iterdir()) == []
+    with sqlite3.connect(db) as con:
+        assert sorted(con.execute(f'SELECT * FROM "{XJOIN}"').fetchall(), key=repr) == sorted(want, key=repr)
+
+
+def test_the_two_indexes_serve_every_race_query_and_the_old_race_index_goes_away(xdb, tmp_path, monkeypatch):
+    """レースID(新/馬番無) だけの索引（idx_{xname}_race）は作らない。1レースの全行を読む SELECT（区分の列の無い経路）も、
+    2本（_cat・_wedge）のどちらかの索引で引く（全件を読まない）。前の版の DB に残っている _race の索引は、作り直しで消える。"""
+    import build_db
+    with sqlite3.connect(xdb / "racing.db") as con:
+        idx = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", (XJOIN,))}
+        assert idx == {f"idx_{XJOIN}_cat", f"idx_{XJOIN}_wedge"}
+        plan = " ".join(r[3] for r in con.execute(
+            f'EXPLAIN QUERY PLAN SELECT * FROM "{XJOIN}" WHERE "レースID(新/馬番無)" = ? ORDER BY rowid', ("x",)))
+        assert "USING INDEX" in plan and f"idx_{XJOIN}_" in plan and "SCAN" not in plan.replace("USE TEMP B-TREE", "")
+    db = _copy(xdb, tmp_path)
+    with sqlite3.connect(db) as con:
+        con.execute(f'CREATE INDEX "idx_{XJOIN}_race" ON "{XJOIN}"("レースID(新/馬番無)")')
+        con.commit()
+    assert build_db.main(["--entries-only", "--db-path", str(db)]) == 0
+    with sqlite3.connect(db) as con:
+        idx = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", (XJOIN,))}
+        assert idx == {f"idx_{XJOIN}_cat", f"idx_{XJOIN}_wedge"}
+    # 一部の作り直し（--indicators）でも、前の版の _race の索引は消す（行の入れ替えと同じトランザクション）
+    with sqlite3.connect(db) as con:
+        con.execute(f'CREATE INDEX "idx_{XJOIN}_race" ON "{XJOIN}"("レースID(新/馬番無)")')
+        con.commit()
+    assert build_db.main(["--entries-only", "--indicators", "SAV", "--db-path", str(db)]) == 0
+    with sqlite3.connect(db) as con:
+        idx = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", (XJOIN,))}
+        assert idx == {f"idx_{XJOIN}_cat", f"idx_{XJOIN}_wedge"}
+    rid = _rids(db)[0]
+    am, c = _client(monkeypatch, db)
+    page = _get(c, "/entries/hits", table=TABLE, rid=rid)
+    am, c2 = _client(monkeypatch, xdb / "racing.db")
+    assert _get(c2, "/entries/hits", table=TABLE, rid=rid) == page
+
+
+def test_prune_drops_old_entries_tables_before_the_xjoin_is_built(xdb, tmp_path, monkeypatch, capsys):
+    """--prune は、今回使わない古い出馬表・照合結果を照合の前に消す（照合結果の INSERT が空いたページを使い直す）。
+    今回の出馬表の照合結果は、build_xjoin が自分で先に消す。"""
+    import build_db
+    db = _copy(xdb, tmp_path)
+    with sqlite3.connect(db) as con:
+        want = con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall()
+        con.execute(f'CREATE TABLE "entries_old_1" AS SELECT * FROM "{TABLE}"')
+        con.execute(f'CREATE TABLE "entries_xjoin_old_1" AS SELECT * FROM "{XJOIN}"')
+        con.commit()
+    seen = []
+    real = build_db.build_xjoin
+
+    def spy(con, entries_table, families=None, record=None, log=print):
+        seen.append(_names(con))
+        return real(con, entries_table, families, record, log)
+
+    monkeypatch.setattr(build_db, "build_xjoin", spy)
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--prune", "--db-path", str(db)]) == 0
+    log = capsys.readouterr().out
+    assert log.count("[prune] dropped 2 tables") == 1 and "[prune] dropped 0" not in log
+    assert len(seen) == 3                                                            # 出馬表3本（個別の2本と統合の1本）
+    assert all("entries_old_1" not in n and "entries_xjoin_old_1" not in n for n in seen)   # 照合の前に消えている
+    assert XJOIN in seen[0] and TABLE in seen[0]                                     # 今回の表は残してある（build_xjoin が消す）
+    with sqlite3.connect(db) as con:
+        assert con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall() == want
+        meta = {r[0] for r in con.execute("SELECT table_name FROM __tables_meta__ WHERE kind != 'foragg'")}
+        assert {TABLE, XJOIN} <= meta and not {"entries_old_1", "entries_xjoin_old_1"} & meta
+        assert not {"entries_old_1", "entries_xjoin_old_1"} & _names(con)
