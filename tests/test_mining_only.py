@@ -371,7 +371,8 @@ def test_partial_blocker_ignores_target_indicators_and_weight(mo, tmp_path):
 
 def test_build_db_mining_only_after_interrupted_runs(mo, tmp_path, monkeypatch, capsys):
     """途中で止まった実行のあとのやり直しでも、前の照合結果を「今の出馬表のもの」と見誤らない。
-    照合結果とその記録は1つのトランザクションで書くので、止まれば前の照合結果と記録に戻り、次の実行は全部の指数を照合し直す。"""
+    全部の照合は前の照合結果と記録を先に消すので、止まれば照合結果も記録も無く（作りかけの __build だけが残る）、
+    次の実行（--mining-only でも）は作りかけを消して全部の指数を照合し直す。"""
     import build_db
     swap = entries_frame(True)
     swap.loc[swap.index[:5], "騎手"] = "乗替騎手"

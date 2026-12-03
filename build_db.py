@@ -1085,7 +1085,8 @@ def build_xjoin(con: sqlite3.Connection, entries_table: str, families=None, reco
       2. {xname}__build に入れる（insert_hits。XJOIN_PROGRESS_EVERY 頭・XJOIN_COMMIT_ROWS 行ごとに commit と WAL の切り詰め）。
          成績表の写しは別の一時 SQLite ファイル（XjoinTempDB）に置き、照合が終わったら索引を作る前に切り離して消す
       3. 索引を1本作るごとに commit と WAL の切り詰め
-      4. ALTER TABLE {xname}__build RENAME TO {xname} → 記録（record。省くと今の出馬表・成績表から作る）→ commit → 切り詰め
+      4. BEGIN → ALTER TABLE {xname}__build RENAME TO {xname} → 記録（record。省くと今の出馬表・成績表から作る）→ commit → 切り詰め
+         （名前の付け替えと記録は1つのトランザクション。BEGIN を明示しないと、Python の sqlite3 は ALTER TABLE を単独で確定する）
     戻り値: __tables_meta__ の行。"""
     families = tuple(families or fam_registry.active_names())
     xname = xjoin_table_for(entries_table)
@@ -1147,7 +1148,8 @@ def match_signatures(con: sqlite3.Connection, entries_table: str) -> dict:
 
 def xjoin_record(con: sqlite3.Connection, entries_table: str) -> dict:
     """照合結果（xjoin）が何から作られたか: 成績表の印（unified_stamp）と、出馬表の照合を決める値のハッシュ。
-    照合結果と同じトランザクションで __build_info__ に残す（途中で止まった実行の照合結果には、古い記録が残るか記録が無い）。"""
+    __build_info__ に残す: 一部の作り直しは照合結果の行と同じトランザクション、全部の照合は名前の付け替え（公開）と同じトランザクション
+    （途中で止まった実行の照合結果には、古い記録が残るか記録が無い）。"""
     return {"unified": get_info(con, UNIFIED_STAMP), "rules": rules_digest(), **match_signatures(con, entries_table)}
 
 
@@ -1394,7 +1396,7 @@ def main(argv=None) -> int:
         entries = load_entries_tables(con, Path(args.entries_dir), marks_dir=args.marks_dir, no_marks=args.no_race_marks,
                                       baba_turf=args.baba_turf, baba_dirt=args.baba_dirt, baba_place=args.baba_place)
         build_entries_all(con, entries)
-        con.commit()                         # 出馬表はここまでで確定（照合結果は下で、テーブルごとに1つのトランザクション）
+        con.commit()                         # 出馬表はここまでで確定（照合結果は下で。全部の照合は分けて確定し、一部の作り直しは1つのトランザクション）
         gc.collect()                         # 正規化に使った DataFrame を手放してから照合に入る（照合がいちばんメモリを使う）
         keep |= {t["table_name"] for t in entries} | {ENTRIES_ALL}
         meta_rows = list(entries)
