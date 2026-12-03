@@ -1108,6 +1108,9 @@ def build_xjoin(con: sqlite3.Connection, entries_table: str, families=None, reco
         _commit_checkpoint(con)
         ext.close(commit=True)                  # 写しの一時ファイルを消して空きを返してから、索引を作る
         _create_xjoin_indexes(con, xname, build, step=lambda: _commit_checkpoint(con))
+        # 名前の付け替えと記録は1つのトランザクション（BEGIN を明示する。Python の sqlite3 は ALTER TABLE の前に BEGIN を
+        # 出さないので、明示しないと RENAME だけが先に確定し、その直後に止まると記録の無い照合結果が公開されたまま残る）
+        con.execute("BEGIN")
         con.execute(f"ALTER TABLE {q(build)} RENAME TO {q(xname)}")
         set_info(con, XJOIN_INFO + xname, json.dumps(record, ensure_ascii=False))
         _commit_checkpoint(con)

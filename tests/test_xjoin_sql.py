@@ -977,3 +977,112 @@ def test_prune_drops_old_entries_tables_before_the_xjoin_is_built(xdb, tmp_path,
         meta = {r[0] for r in con.execute("SELECT table_name FROM __tables_meta__ WHERE kind != 'foragg'")}
         assert {TABLE, XJOIN} <= meta and not {"entries_old_1", "entries_xjoin_old_1"} & meta
         assert not {"entries_old_1", "entries_xjoin_old_1"} & _names(con)
+
+
+def test_rerun_drops_an_orphan_build_table_of_another_entries_table(xdb, tmp_path, capsys):
+    """前に止まった全部の照合の作りかけが、今回は作り直さない出馬表（先週のファイルなど）のものでも、次の --entries-only が消す
+    （--prune なしでも。作りかけは何十GB にもなりうる）。今回の出馬表の照合結果はそのまま作り直す。"""
+    import build_db
+    db = _copy(xdb, tmp_path)
+    orphan = "entries_xjoin_shisu_old_week" + build_db.XJOIN_BUILD_SUFFIX
+    with sqlite3.connect(xdb / "racing.db") as con:
+        want = con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall()
+    with sqlite3.connect(db) as con:
+        con.execute(f'CREATE TABLE "{orphan}" AS SELECT * FROM "{XJOIN}" LIMIT 100')
+        con.commit()
+    capsys.readouterr()
+    assert build_db.main(["--entries-only", "--db-path", str(db)]) == 0
+    log = capsys.readouterr().out
+    assert f"[INFO] 前に止まった照合の作りかけのテーブル 1 本を消しました（例: {orphan}）" in log
+    with sqlite3.connect(db) as con:
+        names = _names(con)
+        assert orphan not in names and not [n for n in names if n.endswith(build_db.XJOIN_BUILD_SUFFIX)]
+        assert con.execute(f'SELECT * FROM "{XJOIN}" ORDER BY rowid').fetchall() == want
+    # 照合しない実行（--no-xjoin）でも作りかけは消す
+    with sqlite3.connect(db) as con:
+        con.execute(f'CREATE TABLE "{orphan}" (x)')
+        con.commit()
+    assert build_db.main(["--entries-only", "--no-xjoin", "--db-path", str(db)]) == 0
+    with sqlite3.connect(db) as con:
+        assert orphan not in _names(con)
+
+
+@pytest.mark.parametrize("where", ["match", "rename"])
+def test_crash_inside_the_full_xjoin_removes_the_temp_file_and_never_publishes_without_the_record(xdb, tmp_path, monkeypatch,
+                                                                                                  where):
+    """全部の照合が、写しの一時ファイルを開いたまま照合の途中で止まっても（match）、一時ファイルは消える（finally）。
+    名前の付け替えの直後・記録を書く前に止まっても（rename）、名前の付け替えは記録と同じトランザクションなので取り消され、
+    記録の無い照合結果は公開されない（{xname} は無く、作りかけの {xname}__build が残る）。"""
+    import build_db
+    db = _copy(xdb, tmp_path / "db")
+    tmpd = tmp_path / "sqlite_tmp"
+    tmpd.mkdir()
+    monkeypatch.setenv("SQLITE_TMPDIR", str(tmpd))
+    monkeypatch.setenv("SHISU_XJOIN_EXTRACT", "1")
+    monkeypatch.setenv("SHISU_XJOIN_CHUNK", "50")
+    build = XJOIN + build_db.XJOIN_BUILD_SUFFIX
+    seen, now = [], {"table": None}
+    real_build = build_db.build_xjoin
+
+    def building(con, entries_table, families=None, record=None, log=print):
+        now["table"] = entries_table
+        return real_build(con, entries_table, families, record, log)
+
+    monkeypatch.setattr(build_db, "build_xjoin", building)
+    if where == "match":
+        real = build_db.match_chunk
+
+        def dies(con, cands, source=build_db.UNIFIED, has_cats=False, limit=build_db.DEFAULT_LIMIT):
+            if now["table"] == TABLE:                                  # 統合の出馬表の照合の途中で止める
+                seen.append(_temp_files(tmpd))
+                if len(seen) == 3:
+                    raise KeyboardInterrupt
+            return real(con, cands, source, has_cats, limit)
+
+        monkeypatch.setattr(build_db, "match_chunk", dies)
+    else:
+        real = build_db.set_info
+
+        def dies(con, key, value):
+            if key == "xjoin_of:" + XJOIN:
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(con, key, value)
+
+        monkeypatch.setattr(build_db, "set_info", dies)
+    with pytest.raises((KeyboardInterrupt, sqlite3.OperationalError)):
+        build_db.main(["--entries-only", "--db-path", str(db)])
+    import gc
+    gc.collect()
+    if where == "match":
+        assert seen[2] and seen[2][0].startswith(build_db.XJOIN_TEMP_PREFIX)        # 照合の途中では一時ファイルがあった
+    assert list(tmpd.iterdir()) == []                                             # 一時ファイルは消えている
+    with sqlite3.connect(db) as con:
+        names = _names(con)
+        assert XJOIN not in names and build in names
+        assert build_db.load_xjoin_record(con, XJOIN) is None
+        if where == "rename":                                                      # 索引は作りかけの表についたまま
+            assert {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", (build,))} \
+                == {f"idx_{XJOIN}_cat", f"idx_{XJOIN}_wedge"}
+
+
+def test_clean_stale_temp_files_removes_files_of_this_process_number(tmp_path, monkeypatch):
+    """Docker では build_db.py が毎回 プロセス番号 1 で動くので、強制終了で残った一時ファイルは次の実行と同じ番号になる。
+    自分と同じ番号のファイル（今は照合していない）も、止まった実行の残りとして消す。ほかの名前のファイルには触らない。"""
+    import os
+    import subprocess
+
+    import build_db
+    monkeypatch.setenv("SQLITE_TMPDIR", str(tmp_path))
+    p = subprocess.Popen(["true"])
+    p.wait()
+    own = tmp_path / f"{build_db.XJOIN_TEMP_PREFIX}{os.getpid()}_stale.db"
+    dead = tmp_path / f"{build_db.XJOIN_TEMP_PREFIX}{p.pid}_x.db-journal"
+    live = tmp_path / f"{build_db.XJOIN_TEMP_PREFIX}{os.getppid()}_y.db"
+    other = tmp_path / f"{build_db.XJOIN_TEMP_PREFIX}abc.db"
+    for f in (own, dead, live, other):
+        f.write_bytes(b"x")
+    logs = []
+    assert build_db.clean_stale_temp_files(log=logs.append) == 2
+    assert sorted(f.name for f in tmp_path.iterdir()) == sorted([live.name, other.name])
+    assert logs and "前に止まった照合の一時ファイル 2 本" in logs[0]
+    assert build_db.clean_stale_temp_files(log=logs.append) == 0 and len(logs) == 1

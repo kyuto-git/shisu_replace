@@ -953,6 +953,7 @@ def check_parity(w, d, truth, qd, mode, hit, min_n=100):
         total = sum(weights[t["race"]["date"]] for t in placed)
         front = sum(weights[t["race"]["date"]] for t in placed if t_pos3(t) == "前")
         assert x["n"] == len(placed) and x["total"] == pytest.approx(total) and x["front"] == pytest.approx(front)
+        assert x["n_front"] == sum(t_pos3(t) == "前" for t in placed)                 # 「うち前」は前だけ（中は数えない）
         if total:
             assert x["ratio"] == pytest.approx(front / total)
             assert x["verdict"] == ("前有利" if front / total >= 0.7 else "差し有利" if front / total <= 0.3 else "フラット")
@@ -2029,7 +2030,7 @@ def test_page_switches_the_hit_definition_and_shows_usual_rates_and_the_guide(cl
     sashi = an.result["sashi"]
     assert f"差しバイアス発生レース：成立 {sashi['n']} R / 対象 {sashi['of']} R（{sashi['ratio'] * 100:.1f}%）" in text
     nc = an.result["nige"]
-    assert "逃げ vs 先行（逃げ除く前）チェック（全体・クラス別・ペース別）" in text and f"判定（全体）: <span class" in text
+    assert "逃げ vs 先行（逃げ除く前）チェック（全体・クラス別・ペース別）" in text and "判定（全体）: <span class" in text
     assert html.escape(nc["all"]["signal"]["text"]) in text
     for first in ("<th>区分</th>", "<th>クラス層：区分</th>", "<th>ペース：区分</th>"):
         assert first in text, first
@@ -2460,6 +2461,10 @@ def test_real_format_end_to_end(tmp_path):
                     "2026010506010201": "H系", "2026010506010202": "M", "2026010506010203": "S系"}
     assert d.info["style"] == sum(t["style"] != "" for t in truth) and d.info["pace"] == 7
     assert dict(zip(d.races["rid16"], d.races["cushion"]))["2026010406010101"] == 9.4
+    # コース区分 は全角の「Ｃ」（芝だけ）→ 仮柵 C。ダートは空
+    assert d.has_fence
+    fence = dict(zip(d.races["rid16"], d.races["fence"]))
+    assert {k: v for k, v in fence.items()} == {r: ("" if r == "2026010406010103" else "C") for r in fence}
     # キャッシュから読み直しても同じ表
     d2 = bias.load(csv_dir=csv_dir, marks_dir=marks, ext_dir=tmp_path / "ext", matrix_path=tmp_path / "m.csv",
                    master_dir=tmp_path / "master_csv")
@@ -2501,8 +2506,67 @@ def test_real_format_end_to_end(tmp_path):
     assert [g["rows"][0]["n"] for g in r["nige"]["pace"]] == [
         sum(t["style"] == "逃げ" and t["pace"] == p for t in turf) for p in ("S系", "M", "H系")]
     assert len(races) == 6
+    # 仮柵 C で絞っても芝の6レースは全部残り、A では0（全角の Ｃ を C として読んでいる）
+    assert bias.analyze(d2, bias.Query(place="中山", surface="芝", goings=("良", "稍"), shinba=True, min_n=0, min_e=0,
+                                       fences=("C",))).result["n_races"] == 6
+    assert bias.search(d2, bias.Query(place="中山", surface="芝", goings=("良", "稍"), shinba=True, fences=("A",))).days == []
     md = bias.to_markdown(an)
     assert md == bias.to_markdown(bias.analyze(d, q))           # 作った表とキャッシュの表で同じ Markdown
     for line in ("## 脚質・枠（好走の定義: バイアス好走）", "差しバイアス発生レース：成立", "### 逃げ vs 先行（逃げ除く前）チェック",
                  "| 4角 前 |", "| S系：逃げ |", "| H系：先行（逃げ除く前） |"):
         assert line in md, line
+
+
+def test_rule7_front_count_and_the_position_card_on_the_page(client, site):
+    """7割ルールの「うち前」は新定義の「前」（12頭なら4角1〜4番手）だけを数える（中は数えない）。画面の「1. 脚質・枠」のカード
+    （Markdown の textarea の外）に、頭数別の1/3の説明と「差しバイアス発生レース」の行が出る。"""
+    import re
+    # 12頭（k = 4）: 1着 4角1（前）・2着 4角5（中）・3着 4角6（中）。2着内の「後」がいないので差しバイアスは不成立
+    rows = [(1, 1, 1), (2, 5, 2), (3, 6, 3), (4, 2, 4), (5, 3, 5), (6, 4, 6), (7, 7, 7), (8, 8, 8), (9, 9, 9), (10, 10, 10),
+            (11, 11, 11), (12, 12, 12)]
+    hs = [horse(u, f, c4=c, pop=p, waku=min(8, (u - 1) * 8 // 12 + 1)) for u, (f, c, p) in enumerate(rows, 1)]
+    w = day_of(site, [dict(heads=12, horses=hs)])
+    ready(client)
+    d = bias.STORE.snapshot().data
+    x = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0, hit_mode="top3")).result["rule7"][0]
+    assert (x["n"], x["n_front"], x["verdict"]) == (3, 1, "フラット") and x["ratio"] == pytest.approx(1 / 3)
+    text = page(client, "/bias?place=東京&sd=芝&going=良&hit=top3&min_n=0&min_e=0")
+    tabs = _Tables(text).tables
+    rule = next(tb for tb in tabs if tb[0][0][2].startswith("7割ルール"))
+    assert [c for _t, _c, c in rule[0]] == ["7割ルール（3着以内）", "判定", "前の割合", "3着内（4角あり）", "うち前"]
+    assert [c for _t, _c, c in rule[1]] == ["全体", "フラット", "33.3%", "3", "1"]
+    body = re.sub(r'<textarea id="mdtext".*?</textarea>', "", text, flags=re.S)      # Markdown の中の同じ文を除く
+    assert "4角の位置 = 頭数別の1/3（前 = 先頭 k 頭・後 = 最後の k 頭・中 = その間。k = 18頭 6・15〜17頭 5・11〜14頭 4・" \
+           "6〜10頭 3。5頭以下・4角不明は対象外）" in body
+    assert "差しバイアス発生レース：成立 0 R / 対象 1 R（0.0%）（差しバイアス成立 = 4角「後」の馬が1〜5着に2頭以上 かつ " \
+           "1〜2着に1頭以上）" in body
+    assert w is not None
+
+
+def test_pace_is_one_value_per_race_even_when_the_rows_disagree(tmp_path):
+    """レース印３ は同じレースの全馬で同じ値のはずだが、値が割れていても、そのレースで最初に値のある行の値にそろえる
+    （空の行に pace*.csv の値を混ぜない）。そのレースに値が1つも無いときだけ pace*.csv で補う。"""
+    hs = [horse(u, u, c4=u, pop=u, style="逃げ" if u == 1 else "先行") for u in range(1, 13)]
+    w = day_of(tmp_path, [dict(heads=12, horses=[dict(h) for h in hs], pace_mark="S"),
+                          dict(heads=12, horses=[dict(h) for h in hs], pace_mark="S"),
+                          dict(heads=12, horses=[dict(h) for h in hs], pace_mark="H")])
+    head, rows = base_rows(w.races)
+    col, rid = head.index("レース印３"), head.index("レースID(新)")
+    for row in rows:
+        r, uma = row[rid][:16], int(row[rid][16:])
+        if r == w.races[0]["rid16"]:
+            row[col] = "" if uma <= 2 else " Ｈ "        # 1〜2番は空・3〜12番は H → レースは H系（pace*.csv の S は使わない）
+        elif r == w.races[1]["rid16"]:
+            row[col] = " SS " if uma <= 3 else "HHH"     # 割れている → 最初の行の値（S系）
+        else:
+            row[col] = ""                                # 全部空 → pace*.csv の H
+    write_csv(tmp_path / "csv_files" / "全場_タイムM.csv", head, rows)
+    d = w.load()
+    got = {r: sorted(set(d.df.loc[d.df["rid16"] == r, "pace"])) for r in d.races["rid16"]}
+    want = {w.races[0]["rid16"]: ["H系"], w.races[1]["rid16"]: ["S系"], w.races[2]["rid16"]: ["H系"]}
+    assert got == want
+    assert dict(zip(d.races["rid16"], d.races["pace"])) == {k: v[0] for k, v in want.items()}
+    # 逃げ残りチェックのペース別も、そのレースの値で数える（各レースに逃げ1頭: S系 1・M 0・H系 2）
+    r = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0, hit_mode="top3")).result
+    assert [g["rows"][0]["n"] for g in r["nige"]["pace"]] == [1, 0, 2]
+    assert [g["rows"][1]["n"] for g in r["nige"]["pace"]] == [3, 0, 6]          # 先行（逃げ除く前）= 4角2〜4番手
