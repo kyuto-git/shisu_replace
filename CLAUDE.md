@@ -465,7 +465,7 @@ caffeinate -di docker run --rm -e SQLITE_TMPDIR=/app/tmp -v "$(pwd)":/app csv_pr
   - 絞り込みは選択だけ: オッズ帯（既定「通常」。「すべて」も可）、指数、パターン（family）、馬番。並べ替え: adjusted_WEDGE（既定）・WEDGE・WIN・EDGE・件数・adjusted_WEDGE_件数・馬番。空欄は常に最後
   - 上に「馬 × 指数」の要約（その馬・指数で該当したキーの adjusted_WEDGE 最大／WEDGE 最大・該当数、馬ごとの adj 最大・adj 平均・バレル率・WEDGE 最大・WEDGE 平均）。色: 1.00以上・0.80以上・0.62以上・0.50未満
   - **バレル率（2026-12-05〜。`wedge_matrix`・`wedge_matrix_sql` の `barrel_th`）**: 列 `バレル率 (≧0.80)`（adj 平均 の右隣。見出しの閾値は選択中の値を小数2桁で）
-    - 行の集まり = adj 平均と同じ（その馬の、表に出す指数（`matrix_bases`）の行のうち adjusted_WEDGE が数の行）。`adj_n` = その行数、`barrel_n` = そのうち adjusted_WEDGE ≧ 閾値（ちょうども入る）、`barrel_rate` = barrel_n / adj_n（adj_n = 0 なら None）。数でない値（NULL・文字）は分母にも入れない（SQL は `_numexpr`、Python は `_num`）
+    - 行の集まり = adj 平均と同じ（その馬の、表に出す指数（`matrix_bases`）の行のうち adjusted_WEDGE が数の行）。`adj_n` = その行数、`barrel_n` = そのうち adjusted_WEDGE ≧ 閾値（ちょうども入る）、`barrel_rate` = barrel_n / adj_n（adj_n = 0 なら None）。数でない値（NULL・文字・blob）は分母にも入れない（SQL は `_numexpr`、Python は `_dbnum`。同じ見方）
     - 閾値は GET の `barrel_th`（`BARREL_THRESHOLDS` = 0.60 / 0.65 / 0.70 / 0.75 / 0.80 / 0.90 / 1.00、既定 `DEFAULT_BARREL_THRESHOLD` = 0.80。`parse_barrel_threshold`: 数として一覧のどれかと等しい値だけ受ける（0.8 も 0.80 も）。空・読めない値・一覧に無い値は 0.80）。上の絞り込みの行の「バレル閾値」のプルダウン（`0.80（既定）`）。`WEDGE_QUERY_KEYS` に入れたので、「指数・パターンの選択を外す」・CSV のリンクにも残る（CSV の中身は閾値に依らない）
     - 表示: `fmt_rate` で % 小数1桁（値なしは —）、その下に `barrel_n/adj_n件`（adj_n = 0 なら出さない）。色 `barrel_class`: 20%以上 `w-top`・10%以上 `w-good`・5%以上 `w-avg`・1%未満 `w-low`・1〜5% と値なしは色なし。説明は「WEDGE の見方」（`<details class="filters">`）に（10〜50倍・50倍以上では閾値を 0.60〜0.70 に下げて比べる目安も）
     - 引数を渡さなければ 0.80（`wedge_matrix(race, hits, bases)`・`wedge_matrix_sql(con, st, where, params, race, bases)`・`barrel_th` の無い `_wedge_data` の p。前の呼び方のまま）
@@ -473,7 +473,7 @@ caffeinate -di docker run --rm -e SQLITE_TMPDIR=/app/tmp -v "$(pwd)":/app csv_pr
   - 画面の表は先頭3000行まで。`/entries/wedge.csv` は同じ条件の全行（UTF-8 BOM 付き）
   - **SQLite 側で絞り込み・集計・並べ替え（2026-12-02〜。`_wedge_data`・`_wedge_sql_ok`）**: 照合結果に区分の列がある（＝ 一括照合で作った。行が一意）ときは、1レースの全行を Python に読まない
     - 絞り込み（`_wedge_where`）= `filter_wedge_hits` と同じ: オッズ帯（通常は `odds_mode` が normal・空・NULL）・指数 `base IN (…)`・パターン `family IN (…)`・馬番（`COALESCE(CAST("馬番" AS TEXT), 'None') = ?` ＝ `str(h.get("馬番"))`）
-    - 「馬 × 指数」（`wedge_matrix_sql`）: `GROUP BY 馬番, base` の `COUNT(*)`・`MAX(adjusted_WEDGE)`・`MAX(WEDGE)`（数でない値は `_numexpr` で NULL ＝ `_num` と同じ）を、絞り込んだ全行（WEDGE の低い行・値なしの行も）から。総件数はその合計。馬ごとの平均は `GROUP BY 馬番` の合計（Python の集約関数 `shisu_fsum` ＝ `math.fsum`）÷ 件数。同じ集計の1列 `SUM(CASE WHEN (adjusted_WEDGE の数) >= ? THEN 1 ELSE 0 END)` がバレル率の barrel_n（2026-12-05〜。問い合わせは2本のまま。`?` は select の列なので、渡す値は [閾値] ＋ 絞り込みの値 ＋ 表に出す指数 の順。集計用の索引 `idx_{表}_wedge` だけを読む `USING COVERING INDEX` のまま）。**平均は足す順に依らない合計に変えた**（`wedge_matrix` も `sum` → `math.fsum`。それまでは行の並び（並べ替えの指定）で最後の桁が変わりえた。最大・該当数は変えていない）
+    - 「馬 × 指数」（`wedge_matrix_sql`）: `GROUP BY 馬番, base` の `COUNT(*)`・`MAX(adjusted_WEDGE)`・`MAX(WEDGE)`（数でない値は `_numexpr` で NULL ＝ Python の経路の `_dbnum` と同じ。2026-12-05 までは Python の経路が `_num`（float() で読める文字も数にする）で、手で直した DB の 'inf'・'1_0'・全角の数字・blob の値だけ、2つの経路で並び・要約が違った）を、絞り込んだ全行（WEDGE の低い行・値なしの行も）から。総件数はその合計。馬ごとの平均は `GROUP BY 馬番` の合計（Python の集約関数 `shisu_fsum` ＝ `math.fsum`）÷ 件数。同じ集計の1列 `SUM(CASE WHEN (adjusted_WEDGE の数) >= ? THEN 1 ELSE 0 END)` がバレル率の barrel_n（2026-12-05〜。問い合わせは2本のまま。`?` は select の列なので、渡す値は [閾値] ＋ 絞り込みの値 ＋ 表に出す指数 の順。集計用の索引 `idx_{表}_wedge` だけを読む `USING COVERING INDEX` のまま。パターン（family）で絞ったときは、family が索引に無いので前から行の本体も読む `USING INDEX`。どちらも列を足す前と同じ計画）。**平均は足す順に依らない合計に変えた**（`wedge_matrix` も `sum` → `math.fsum`。それまでは行の並び（並べ替えの指定）で最後の桁が変わりえた。最大・該当数は変えていない）
     - 全該当キーの表（`_wedge_order`）: `sort_wedge_hits` と同じ並びを `ORDER BY … LIMIT 3000` で（空欄は最後・同値は WEDGE → 馬番（`shisu_to_int` ＝ `to_int`）→ 指数・パターン・キー・集計表 → rowid）
     - `/entries/wedge.csv`: 同じ `ORDER BY`（LIMIT なし）のカーソルから `WEDGE_CSV_CHUNK`（2,000）行ずつ返す（`Response(stream())`。全行をリストに持たない）。「区分」列は、`cats_ok` なら照合結果の `hit_cat`、そうでなければ `hit_category` で計算
     - 使わない場合（全行を読む今までの経路。結果は同じ）: 区分の列の無い照合結果・その場照合・SQL に渡す値が `XJOIN_SQL_MAX_PARAMS`（900）を超える絞り込み（数えるのは レース 1 ＋ 指数 ＋ パターン ＋ 表に出す指数 ＋ バレル閾値 1）・`app.XJOIN_SQL = False`（テストが2つの経路を突き合わせるのに使う）
@@ -1289,9 +1289,11 @@ aggregate が master を過去レースの**確定単勝オッズ**で絞って�
   - `tests/test_xjoin_sql.py`・`tests/test_mining_only.py`（照合の低ディスク化）: 写しは SQLITE_TMPDIR の一時ファイルにあり、索引を作る前に切り離して消えていること（空きが足りず作らないときも残さない）・全部の照合の手順（最初に前の照合結果と記録を消して確定・`__build` に入れながら何度も確定・索引1本ごとに確定・名前を変えて公開。どの確定のあとも WAL は 0 バイト）・索引の途中で止まったとき（公開しない・一時ファイルは消える・画面はその場照合で同じ中身・次の実行が作りかけと死んだプロセスの一時ファイルを消して作り直す・動いているプロセスの一時ファイルは残す）・ほかの出馬表の作りかけ（--prune なし・--no-xjoin でも消す）・一部の作り直しの途中で止まったとき（前の照合結果と記録に戻る・一時ファイルは消える）・索引は `_cat`・`_wedge` の2本で、1レースの全行を読む SELECT も索引で引く・前の版の `_race` は全部の照合でも一部の作り直しでも消える・`--prune` は照合の前に古い表を消す・全部の照合が照合の途中で止まっても写しの一時ファイルが消えること（finally）・名前の付け替えのあと記録を書く前に止まっても、付け替えが取り消されて記録の無い照合結果を公開しないこと・自分と同じプロセス番号の一時ファイル（Docker では毎回 1）を止まった実行の残りとして消すこと
 - 2026-12-05 の分（`tests/test_xjoin_sql.py`。/entries/wedge のバレル率）:
   - 照合結果の adjusted_WEDGE を、境目（0.60・0.80・1 ちょうどと 0.5999・0.7999・0.9999）・値なし・文字（'x'・''・'—'・'abc'）・空白つきの数（REAL の列で数になる）に書き換えた DB で、SQL の経路と全行を読む経路の barrel_rate・barrel_n・adj_n が一致（オッズ帯 5 × 指数・パターン・馬番の絞り込み × 閾値 0.60・0.80・1.00）、別に数えた値（app の `_num` を使わない）とも一致、決めた馬は 10行中 9・6・2 行、分母が adj 平均の行と同じ、`barrel_th` の無い呼び方は 0.80
-  - 実際に発行する馬ごとの集計（`SUM(CASE WHEN`）の `EXPLAIN QUERY PLAN` が `USING COVERING INDEX idx_…_wedge`・問い合わせは2本・`?` の値の並び、`_wedge_sql_ok` の値の数（ちょうどなら SQL の経路、1つ足りなければ全行を読む経路）
-  - `barrel_class` の境目（0.20・0.10・0.05・0.01）・`fmt_rate`・`parse_barrel_threshold`（0.8／0.80／1／abc／99／空／nan／inf／一覧に無い値）
-  - ページ: 見出し `バレル率 (≧0.80)` が adj 平均 の右隣・プルダウンの7つと既定の選択・セル（60.0%・6/10件・w-top、分母 0 は — だけ）・どの馬のセルも要約の値から作った文字と同じ・説明が「WEDGE の見方」の中・0.70／1.00 への切り替え・読めない値と一覧に無い値は 0.80 のページ（リンクの引数のほかは引数なしと同じ）・「指数・パターンの選択を外す」のリンクが閾値を残す・CSV は閾値に依らない。どれも SQL の経路と全行を読む経路で同じバイト列
+  - SQLite は数と見なさないが Python の float() は読める値（'inf'・'Infinity'・'1_0'・全角の数字・全角の空白つき・blob）を adjusted_WEDGE・WEDGE に混ぜた DB でも、2つの経路の要約・バレル率・ページ（並べ替え4通り）・CSV が同じ（`_dbnum`）
+  - 7つの閾値の全部（通常・すべて）で2つの経路と別に数えた値が一致（決めた馬は 9・8・7・7・6・4・2 行）、分母なし・0件・全部・一部のどれも出ていること、0件の馬（全部 0.5）の `0.0%`・`0/m件`・`w-low`、`wedge_matrix_sql`・`wedge_matrix` を閾値なしで呼ぶと 0.80 と同じ（0.60・1.00 とは違う）
+  - 実際に発行する馬ごとの集計（`SUM(CASE WHEN`）の `EXPLAIN QUERY PLAN` が、バレル率の列を除いた同じ SQL（＝ 前の集計）と同じ計画で、パターンで絞らなければ `USING COVERING INDEX idx_…_wedge`（7つの閾値 × オッズ帯・指数・馬番の絞り込み）・問い合わせは2本・`?` の値の並び、`_wedge_sql_ok` の値の数（ちょうどなら SQL の経路、1つ足りなければ全行を読む経路）
+  - `barrel_class` の境目（0.20・0.10・0.05・0.01）・`fmt_rate`・`parse_barrel_threshold`（0.8／0.80／0.800／1／abc／99／空／nan／inf／一覧に近い値 0.61・0.604・0.596・0.801・0.7999・0.6000001 など）
+  - ページ: 見出し `バレル率 (≧0.80)` が adj 平均 の右隣・プルダウンの7つと既定の選択・セル（60.0%・6/10件・w-top、分母 0 は — だけ）・どの行も td の数 = th の数で、バレル率のセルは見出しと同じ位置（左隣が adj 平均・右隣が WEDGE 最大）・どの馬のセルも要約の値から作った文字と同じ（閾値3つ × オッズ帯・指数の絞り込み）・説明が「WEDGE の見方」の中・0.70／1.00 への切り替え・読めない値と一覧に無い値は 0.80 のページ（リンクの引数のほかは引数なしと同じ）・「指数・パターンの選択を外す」のリンクが閾値を残す・CSV は閾値に依らない。どれも SQL の経路と全行を読む経路で同じバイト列
 - 件数: 836件（pandas 2.3.3・pandas 3.0.5・Docker（Python 3.11.18）で全件パス。2026-12-04）
 
 ---
@@ -1411,8 +1413,12 @@ aggregate が master を過去レースの**確定単勝オッズ**で絞って�
 ### 2026-12-05 /entries/wedge の「馬 × 指数」にバレル率
 - 背景: adj 最大・adj 平均だけでは、高い adjusted_WEDGE のキーが「たまたま1本」なのか「何本も当たっている」のかが分からない（ユーザーの依頼。app.py・テスト・文書だけで、racing.db・entries_xjoin_*・unified_all・agg_csv/ は作り直さない範囲で）
 - app.py: `BARREL_THRESHOLDS`・`DEFAULT_BARREL_THRESHOLD`・`parse_barrel_threshold`・`barrel_class`・`fmt_rate`。`wedge_matrix`・`wedge_matrix_sql` に `barrel_th`（既定 0.80）と `adj_n`・`barrel_n`・`barrel_rate`。SQL の経路は馬ごとの集計に1列（`SUM(CASE WHEN … >= ?)`）を足すだけ（問い合わせの数・索引の使い方は同じ）。`_wedge_sql_ok` の値の数に +1。`_wedge_request` の `barrel_th`・`WEDGE_QUERY_KEYS`。画面のプルダウン・列・説明
-- 影響: DB・照合結果・成績表の作り直しは要らない（app の再起動だけ）。前からある列の値と CSV は変わらない
-- テスト: test_xjoin_sql.py に4本
+- 影響: DB・照合結果・成績表の作り直しは要らない（app の再起動だけ）。前からある列の値と CSV は変わらない（下の手で直した DB の文字の値を除く）
+- 検証（計算の一致・画面と引数・テストの強さ（変異試験）の3観点を、指摘役が別に数えた値との突き合わせ・変異・再現つきで確かめ、反証役が1件ずつ再現。16体・全部完了）: 製品コードの欠陥の指摘は無し（SQL の経路と全行を読む経路のバレル率は、数の値だけなら馬 × 閾値 × 絞り込みの全部で一致。td の数は th の数と全部の行で一致。`COVERING INDEX` のまま）。反映したもの:
+  - 前からの経路の食い違い: SQLite が数と見なさない文字（'inf'・'1_0'・全角の数字・blob。build_db の書く DB には入らず、手で直した DB だけ）を、全行を読む経路は `_num`（float()）で数にしていたので、adj 最大・平均・並べ替えに加えてバレル率と `n/m件` が2つの経路で違った → WEDGE 一覧の並べ替え・要約は `_dbnum`（数の型だけ ＝ `_numexpr` と同じ）に。照合結果の数の列は 2026-11 から REAL の型（`_SQL_TYPES`）なので、数として読める文字は入れたときに数になっており、前の形の照合結果でも値は変わらない。出馬表の文字の値を読む `_num` はそのまま
+  - テストの穴（変異が通っていた）: 副表示を `barrel_n` で出し分ける（0件の馬の `0/m件` が消える）・`wedge_matrix_sql` の閾値の既定値・バレル率の td の位置（見出しだけ見ていた）・0.65・0.75 の閾値（小数1桁に丸める変異）・一覧に近い値（0.61・0.604）を寄せる引数の読み方 → それぞれ落ちるテストに
+  - 指摘のうち欠陥でないと判定されたもの: 表示の丸めと色の境目（19.95% が「20.0%」で w-good。色は丸める前の割合で決める仕様どおり）・`_wedge_sql_ok` の値の数に オッズ帯・馬番 の値が入っていない（前から。900 の上限に十分な余裕がある）
+- テスト: test_xjoin_sql.py に5本
 
 ### 2026-12-04 /bias の前・中・後（頭数別の1/3）・逃げ残りチェック・差しバイアス成立と、照合（xjoin）の低ディスク化
 - 背景: /bias の4角の「前」（頭数ごとの番手）と「後」（後ろから ⌊n/3⌋ 頭）・掛け合わせの前/後の2区分・バイアス好走の後方の除外（4角10番手以下の単独）で、基準がそろっていなかった。逃げだけが残る馬場か、ペースが遅かっただけかを見分ける表が無かった。実データ（racing.db 136GB・照合結果 4,532万行）の `build_db --entries-only --prune` が、最後の索引を作るところで `disk I/O error` で止まった（ホストの空き 14〜30GB）。前の照合結果の削除から索引3本・記録までが1つのトランザクションで、WAL が新しい照合結果と索引の大きさまで膨らみ、写しの一時ファイルも接続を閉じるまで残っていた（ユーザーの依頼。unified_all・agg_csv/・master_csv/master_* の作り直しが要らない範囲で）

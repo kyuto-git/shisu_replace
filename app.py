@@ -1423,6 +1423,16 @@ def _num(v) -> float | None:
     return None if f != f else f
 
 
+def _dbnum(v) -> float | None:
+    """WEDGE 一覧の並べ替え・要約で使う数の見方 = SQL の経路の _numexpr と同じ: 数の型（int・float）ならその値、
+    それ以外（None・文字・bytes）は値なし。照合結果・成績表の数の列は REAL なので、数として読める文字は入れたときに数に
+    なっている。残っている文字（'inf'・'1_0'・全角の数字 など。手で直した DB）は SQLite が数と見なさないので、Python の
+    float() が読めても数えない（_num は読むので、2つの経路で並び・要約・バレル率が変わっていた）。"""
+    if isinstance(v, (int, float)) and v == v:
+        return float(v)
+    return None
+
+
 def dedupe_hits(hits: list[dict]) -> list[dict]:
     """同じ馬・指数・family・キー・集計表の重複を除く（classify_hits と同じ同一性）。"""
     out, seen = [], set()
@@ -1458,13 +1468,13 @@ def sort_wedge_hits(hits: list[dict], sort: str = "adjusted_WEDGE", desc: bool =
 
     if sort == "馬番":                     # 馬番の若い順に並べ、馬の中は adjusted_WEDGE の大きい順（順序の指定は使わない）
         def key(h):
-            a = _num(h.get("adjusted_WEDGE"))
+            a = _dbnum(h.get("adjusted_WEDGE"))
             return (to_int(h.get("馬番")), a is None, -(a or 0)) + tail(h)
         return sorted(hits, key=key)
 
     def key(h):
-        v = _num(h.get(sort))
-        w = _num(h.get("WEDGE"))
+        v = _dbnum(h.get(sort))
+        w = _dbnum(h.get("WEDGE"))
         return (v is None, -(v or 0) if desc else (v or 0), w is None, -(w or 0)) + tail(h)
     return sorted(hits, key=key)
 
@@ -1489,7 +1499,8 @@ def wedge_matrix(race: list[dict], hits: list[dict], bases: list[str],
                  barrel_th: float = DEFAULT_BARREL_THRESHOLD) -> list[dict]:
     """馬 × 指数の要約（その馬・指数で該当したキーの adjusted_WEDGE / WEDGE の最大と該当数）。
     バレル率 = adj 平均と同じ行（表に出す指数の行のうち adjusted_WEDGE が数の行。件数 adj_n）のうち、
-    adjusted_WEDGE が barrel_th 以上（ちょうども入る）の行（barrel_n）の割合。adj_n が 0 なら None。"""
+    adjusted_WEDGE が barrel_th 以上（ちょうども入る）の行（barrel_n）の割合。adj_n が 0 なら None。
+    数の見方は _dbnum（SQL の経路と同じ。数でない値は分母にも入れない）。"""
     by: dict[tuple, list[dict]] = {}
     for h in hits:
         by.setdefault((str(h.get("馬番")), h.get("base")), []).append(h)
@@ -1500,11 +1511,11 @@ def wedge_matrix(race: list[dict], hits: list[dict], bases: list[str],
         for b in bases:
             hs = by.get((uma, b), [])
             all_hits.extend(hs)
-            adj = [x for x in (_num(h.get("adjusted_WEDGE")) for h in hs) if x is not None]
-            wed = [x for x in (_num(h.get("WEDGE")) for h in hs) if x is not None]
+            adj = [x for x in (_dbnum(h.get("adjusted_WEDGE")) for h in hs) if x is not None]
+            wed = [x for x in (_dbnum(h.get("WEDGE")) for h in hs) if x is not None]
             cells[b] = {"n": len(hs), "adj": max(adj) if adj else None, "wedge": max(wed) if wed else None}
-        adj = [x for x in (_num(h.get("adjusted_WEDGE")) for h in all_hits) if x is not None]
-        wed = [x for x in (_num(h.get("WEDGE")) for h in all_hits) if x is not None]
+        adj = [x for x in (_dbnum(h.get("adjusted_WEDGE")) for h in all_hits) if x is not None]
+        wed = [x for x in (_dbnum(h.get("WEDGE")) for h in all_hits) if x is not None]
         # 平均は、足す順に依らない合計（math.fsum）から（行の並び・SQL で集計する経路でも同じ値になるように）
         rows.append({"uma": uma, "waku": r.get("枠番", ""), "name": r.get("馬名", ""), "jockey": r.get("騎手", ""),
                      "cells": cells, "n": len(all_hits),
@@ -1520,7 +1531,7 @@ _UMA_SQL = "COALESCE(CAST(\"馬番\" AS TEXT), 'None')"          # str(h.get("�
 
 
 def _numexpr(col: str) -> str:
-    """_num() と同じ見方の SQL: 数（integer・real）ならその値、それ以外（NULL・文字）は NULL。"""
+    """_dbnum() と同じ見方の SQL: 数（integer・real）ならその値、それ以外（NULL・文字・blob）は NULL。"""
     return f"CASE WHEN typeof({q(col)}) IN ('integer', 'real') THEN {q(col)} END"
 
 
