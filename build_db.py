@@ -40,6 +40,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 import uuid
 import zlib
@@ -92,9 +93,13 @@ XJOIN_BATCH = 5_000             # この行数ごとに INSERT する（1頭ぶ�
 XJOIN_CHUNK = 100_000           # 1回の一括照合に入れる候補（結合データ, family, 指数）の数（重複なし。SHISU_XJOIN_CHUNK で変えられる）
 XJOIN_EXTRACT_MIN_ROWS = 5_000_000   # 成績表がこの行数以上なら、照合の前に「要る行だけの写し」を作る（SHISU_XJOIN_EXTRACT=1/0 で決められる）
 XJOIN_EXTRACT_ROW_BYTES = 800   # 写しの1行のおよその大きさ（索引込み。一時ファイルの置き場所の空きの見積もりに使う）
-XJOIN_PROGRESS_EVERY = 50       # 何頭ごとに進み具合を出すか
-XJ_WANT, XJ_CAND, XJ_UID, XJ_EXT = "xj_want", "xj_cand", "xj_uid", "xj_ext"   # 照合の一時テーブル（temp スキーマ）
-XJ_TEMP_TABLES = (XJ_WANT, XJ_CAND, XJ_UID, XJ_EXT)
+XJOIN_PROGRESS_EVERY = 50       # 何頭ごとに進み具合を出すか（全部の照合では、このたびに commit して WAL を切り詰める）
+XJOIN_COMMIT_ROWS = 2_000_000   # 全部の照合で、この行数を INSERT するごとにも commit して WAL を切り詰める
+XJ_WANT, XJ_CAND, XJ_UID, XJ_EXT = "xj_want", "xj_cand", "xj_uid", "xj_ext"   # 照合の一時テーブル
+XJ_TEMP_TABLES = (XJ_WANT, XJ_CAND, XJ_UID, XJ_EXT)     # temp スキーマに置くのは xj_want だけ（前の版の名残も消す）
+XJ_SCHEMA = "xjx"               # 成績表の写し（xj_cand・xj_uid・xj_ext）を置く一時 SQLite ファイルの ATTACH 名
+XJOIN_TEMP_PREFIX = "shisu_xjoin_"   # その一時ファイルの名前（+ プロセス番号 _ 乱数 .db）
+XJOIN_BUILD_SUFFIX = "__build"  # 全部の照合は {xname}__build に作り、索引まで作ってから {xname} に名前を変えて公開する
 ENTRIES_ALL_COLUMNS = ("日付", "レースID(新)", "レースID(新/馬番無)", "場 R", "場所", "芝・ダ", "距離",
                        "芝(内・外)", "クラス名", "重量種別", "頭数", "枠番", "枠番グループ", "馬番", "馬名",
                        "騎手", "source_table")
@@ -692,6 +697,112 @@ def _drop_temp(con) -> None:
             pass
 
 
+def _commit_checkpoint(con) -> None:
+    """commit して WAL を切り詰める（PRAGMA wal_checkpoint(TRUNCATE)。ほかの接続が読んでいて切り詰められなくても続ける）。"""
+    con.commit()
+    try:
+        con.execute("PRAGMA main.wal_checkpoint(TRUNCATE)").fetchall()
+    except sqlite3.DatabaseError:
+        pass
+
+
+def _temp_dir() -> str:
+    """一時ファイルを置くフォルダ: SQLITE_TMPDIR → TMPDIR → /var/tmp → /usr/tmp → /tmp → .（SQLite の一時ファイルと同じ順）の、
+    書き込めるもの。"""
+    for d in [os.environ.get("SQLITE_TMPDIR"), os.environ.get("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp", "."]:
+        if d and os.path.isdir(d) and os.access(d, os.W_OK):
+            return d
+    return "."
+
+
+def _unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+class XjoinTempDB:
+    """成績表の写し（xj_cand・xj_uid・xj_ext）を置く一時 SQLite ファイル（_temp_dir() の shisu_xjoin_{pid}_….db）。
+    open() で ATTACH DATABASE … AS xjx（journal_mode=OFF・synchronous=OFF。中身は捨てるもの）、close() で DETACH して
+    os.unlink する（何度呼んでもよい）。DETACH はトランザクションの中ではできないので、close(commit=True) は終わっていない
+    トランザクションを commit してから、close(commit=False)（例外のとき）は取り消してから切り離す。"""
+
+    def __init__(self, con, log=print):
+        self.con, self.log, self.path = con, log, None
+
+    def open(self) -> str:
+        if self.path is None:
+            if self.con.in_transaction:      # ATTACH・PRAGMA synchronous はトランザクションの中ではできない（写しも終わりに commit する）
+                self.con.commit()
+            fd, path = tempfile.mkstemp(prefix=f"{XJOIN_TEMP_PREFIX}{os.getpid()}_", suffix=".db", dir=_temp_dir())
+            os.close(fd)
+            try:
+                self.con.execute(f"ATTACH DATABASE ? AS {XJ_SCHEMA}", (path,))
+            except BaseException:
+                _unlink(path)
+                raise
+            self.path = path
+            self.con.execute(f"PRAGMA {XJ_SCHEMA}.journal_mode=OFF").fetchall()
+            self.con.execute(f"PRAGMA {XJ_SCHEMA}.synchronous=OFF").fetchall()
+        return XJ_SCHEMA
+
+    def close(self, commit: bool = True) -> None:
+        path, self.path = self.path, None
+        if path is None:
+            return
+        con = self.con
+        try:
+            if con.in_transaction:
+                con.commit() if commit else con.rollback()
+        except sqlite3.Error:
+            pass
+        try:
+            con.execute(f"DETACH DATABASE {XJ_SCHEMA}")
+        except sqlite3.Error as e:
+            self.log(f"[WARN] 照合の一時ファイル（{path}）を切り離せませんでした（{e}）。ファイルは消します"
+                     "（空きは build_db.py が終わったときに戻ります）")
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            _unlink(path + suffix)
+
+
+def clean_stale_temp_files(log=print) -> int:
+    """前に止まった build_db.py（強制終了・メモリ不足など）が残した照合の一時ファイル（_temp_dir() の shisu_xjoin_{pid}_….db）を消す。
+    そのプロセスがもう動いていないもの（と、このプロセスの番号のもの: コンテナの中では前の実行と同じ番号になる）だけ。戻り値: 消した数。"""
+    d = _temp_dir()
+    pat = re.compile(re.escape(XJOIN_TEMP_PREFIX) + r"(\d+)_.*\.db(-journal|-wal|-shm)?$")
+    gone, size = 0, 0
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+    for name in names:
+        m = pat.match(name)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        alive = pid != os.getpid()
+        if alive:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+            except (PermissionError, OSError):
+                alive = True
+        if alive:
+            continue
+        path = os.path.join(d, name)
+        try:
+            size += os.path.getsize(path)
+            os.unlink(path)
+            gone += 1
+        except OSError:
+            pass
+    if gone:
+        log(f"[INFO] 前に止まった照合の一時ファイル {gone} 本（{size / 1e9:.1f}GB）を消しました（{d}）")
+    return gone
+
+
 XJOIN_CATS_BATCH = 20_000        # 区分（hit_cat・low_tail_cat）をまとめて判定する行数
 
 
@@ -729,14 +840,11 @@ def match_chunk(con, cands: list[tuple[str, str, str]], source: str = UNIFIED, h
 
 
 def _temp_free() -> int | None:
-    """SQLite が一時ファイルを置くフォルダの空き（バイト）。分からなければ None。"""
-    for d in [os.environ.get("SQLITE_TMPDIR"), os.environ.get("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp", "."]:
-        if d and os.path.isdir(d) and os.access(d, os.W_OK):
-            try:
-                return shutil.disk_usage(d).free
-            except OSError:
-                return None
-    return None
+    """照合の一時ファイルを置くフォルダ（_temp_dir()）の空き（バイト）。分からなければ None。"""
+    try:
+        return shutil.disk_usage(_temp_dir()).free
+    except OSError:
+        return None
 
 
 def use_extract(con) -> bool:
@@ -751,8 +859,9 @@ def use_extract(con) -> bool:
     return n >= XJOIN_EXTRACT_MIN_ROWS
 
 
-def build_extract(con, rows: list[dict], bases: list[str], families: tuple, log=print, label: str = "") -> bool:
-    """照合に要る成績表の行だけの写し temp.xj_ext を作る（作れたら True。作らなかったら False ＝ unified_all を直接引く）。
+def build_extract(con, rows: list[dict], bases: list[str], families: tuple, log=print, label: str = "",
+                  ext: XjoinTempDB | None = None) -> bool:
+    """照合に要る成績表の行だけの写し xjx.xj_ext を作る（作れたら True。作らなかったら False ＝ unified_all を直接引く）。
 
     成績表が大きい（100GB 級）と、候補を1つずつ・馬の順に引く照合は、索引と行をばらばらの場所から読むことになり、
     読み込みの待ちが時間のほとんどを占める。そこで照合の前に、
@@ -760,21 +869,24 @@ def build_extract(con, rows: list[dict], bases: list[str], families: tuple, log=
       2. 索引（idx_unified_match）だけを、その順に1回たどって、当たる行の番号（rowid）を集める（行の本体は読まない）
       3. 行の本体を、番号の順に1回だけ読んで写す（同じ行を何頭ぶんも読み直さない・前から後ろへ読む）。区分（hit_cat・
          low_tail_cat）も、このときに1行につき1回だけ計算する
-    としておき、照合は小さな写しに対して行う。写しは SQLite の一時ファイル（SQLITE_TMPDIR・TMPDIR・/var/tmp・/tmp）に
-    置くので、メモリは使わない。空きが足りなそうなら作らない。結果は unified_all を直接引いたときと同じ
-    （行の番号をそのまま持つので、同点の並びも同じ）。"""
-    if (con.execute("PRAGMA temp_store").fetchone() or [0])[0] == 2:      # 一時テーブルがメモリに載る設定では作らない
-        return False
+    としておき、照合は小さな写しに対して行う。写しは ext（XjoinTempDB）の一時 SQLite ファイル（SQLITE_TMPDIR・TMPDIR・
+    /var/tmp・/tmp。2026-12-04〜。それまでは接続の temp スキーマ）に ATTACH して置くので、メモリは使わず、照合が終わったら
+    ファイルごと消して空きを返せる（ext.close()）。空きが足りなそうなら作らない（ファイルもすぐ消す）。結果は unified_all を
+    直接引いたときと同じ（行の番号をそのまま持つので、同点の並びも同じ）。
+    終わりに commit する（写しの書き込みを確定する）ので、照合結果を書くトランザクションの前に呼ぶ。"""
+    if ext is None:
+        raise TypeError("build_extract には一時ファイル（ext=XjoinTempDB(con)）を渡してください")
     t0 = time.monotonic()
     chunk = max(1, _env_int("SHISU_XJOIN_CHUNK", XJOIN_CHUNK))
-    con.execute(f"CREATE TEMP TABLE {XJ_CAND} (k TEXT NOT NULL, f TEXT NOT NULL, i TEXT NOT NULL, "
+    x = ext.open()
+    con.execute(f"CREATE TABLE {x}.{XJ_CAND} (k TEXT NOT NULL, f TEXT NOT NULL, i TEXT NOT NULL, "
                 "PRIMARY KEY (k, f, i)) WITHOUT ROWID")
     pending: set[tuple] = set()
     n_all = 0
 
     def flush() -> None:
         if pending:
-            con.executemany(f"INSERT OR IGNORE INTO temp.{XJ_CAND}(i, f, k) VALUES (?, ?, ?)",
+            con.executemany(f"INSERT OR IGNORE INTO {x}.{XJ_CAND}(i, f, k) VALUES (?, ?, ?)",
                             sorted(pending, key=lambda c: (c[2], c[1], c[0])))
             pending.clear()
 
@@ -785,24 +897,23 @@ def build_extract(con, rows: list[dict], bases: list[str], families: tuple, log=
             if len(pending) >= chunk:
                 flush()
     flush()
-    n_cand = con.execute(f"SELECT COUNT(*) FROM temp.{XJ_CAND}").fetchone()[0]
-    con.execute(f"CREATE TEMP TABLE {XJ_UID} (uid INTEGER PRIMARY KEY)")
-    con.execute(f'INSERT OR IGNORE INTO temp.{XJ_UID}(uid) SELECT s.rowid FROM temp.{XJ_CAND} c CROSS JOIN {UNIFIED} s '
+    n_cand = con.execute(f"SELECT COUNT(*) FROM {x}.{XJ_CAND}").fetchone()[0]
+    con.execute(f"CREATE TABLE {x}.{XJ_UID} (uid INTEGER PRIMARY KEY)")
+    con.execute(f'INSERT OR IGNORE INTO {x}.{XJ_UID}(uid) SELECT s.rowid FROM {x}.{XJ_CAND} c CROSS JOIN {UNIFIED} s '
                 'ON s."結合データ" = c.k AND s."family" = c.f AND s."indicator" = c.i')
-    n_uid = con.execute(f"SELECT COUNT(*) FROM temp.{XJ_UID}").fetchone()[0]
+    n_uid = con.execute(f"SELECT COUNT(*) FROM {x}.{XJ_UID}").fetchone()[0]
     free = _temp_free()
     if free is not None and free < n_uid * XJOIN_EXTRACT_ROW_BYTES * 1.2:
         log(f"[WARN] {label}一時ファイルの置き場所の空き（{free / 1e9:.1f}GB）が、成績表の写し（{n_uid} 行・およそ "
             f"{n_uid * XJOIN_EXTRACT_ROW_BYTES / 1e9:.1f}GB）に足りないので、写しを作らずに unified_all を直接引きます"
             "（結果は同じ。時間はかかります。SQLITE_TMPDIR で空きのあるフォルダを指定できます）")
-        con.execute(f"DROP TABLE temp.{XJ_CAND}")
-        con.execute(f"DROP TABLE temp.{XJ_UID}")
+        ext.close(commit=True)                   # 候補・行の番号の表ごと、一時ファイルを消す
         return False
     coldefs = (["uid INTEGER PRIMARY KEY", f"{q('結合データ')} TEXT"]
                + [f"{q(c)} {_SQL_TYPES.get(c, 'TEXT')}" for c in _SRC_COLS] + ["hit_cat TEXT", "low_tail_cat TEXT"])
-    con.execute(f"CREATE TEMP TABLE {XJ_EXT} ({', '.join(coldefs)})")
-    ins = f"INSERT INTO temp.{XJ_EXT} VALUES ({', '.join('?' * (len(_SRC_COLS) + 4))})"
-    cur = con.execute(f'SELECT s.rowid, s."結合データ", {_SRC_SELECT} FROM temp.{XJ_UID} h CROSS JOIN {UNIFIED} s '
+    con.execute(f"CREATE TABLE {x}.{XJ_EXT} ({', '.join(coldefs)})")
+    ins = f"INSERT INTO {x}.{XJ_EXT} VALUES ({', '.join('?' * (len(_SRC_COLS) + 4))})"
+    cur = con.execute(f'SELECT s.rowid, s."結合データ", {_SRC_SELECT} FROM {x}.{XJ_UID} h CROSS JOIN {UNIFIED} s '
                       'ON s.rowid = h.uid')
     while True:
         got = cur.fetchmany(XJOIN_CATS_BATCH)
@@ -810,17 +921,32 @@ def build_extract(con, rows: list[dict], bases: list[str], families: tuple, log=
             break
         cats = hit_cats_many([r[1] for r in got], [r[2:] for r in got], _SRC_COLS)
         con.executemany(ins, [tuple(r) + c for r, c in zip(got, cats)])
-    con.execute(f'CREATE INDEX temp.{XJ_EXT}_match ON {XJ_EXT}("結合データ", "family", "indicator")')
-    con.execute(f"DROP TABLE temp.{XJ_CAND}")
-    con.execute(f"DROP TABLE temp.{XJ_UID}")
+    con.execute(f'CREATE INDEX {x}.{XJ_EXT}_match ON {XJ_EXT}("結合データ", "family", "indicator")')
+    con.execute(f"DROP TABLE {x}.{XJ_CAND}")
+    con.execute(f"DROP TABLE {x}.{XJ_UID}")
+    con.commit()
     log(f"[xjoin] {label}候補 {n_all} 件（重複なし {n_cand} 件）に当たる成績表の行 {n_uid} 行を写しました"
         f"（{time.monotonic() - t0:.1f} 秒）")
     return True
 
 
+def prepare_source(con, rows: list[dict], bases: list[str], families: tuple, ext: XjoinTempDB,
+                   label: str = "") -> tuple[str, bool]:
+    """照合で引く表: 成績表が大きければ（use_extract）写し xjx.xj_ext を作ってそれ、作らなければ unified_all。
+    戻り値: (表の名前, 区分の列（hit_cat・low_tail_cat）を持っているか)。"""
+    if use_extract(con) and build_extract(con, rows, bases, families, label=label, ext=ext):
+        return f"{XJ_SCHEMA}.{XJ_EXT}", True
+    return UNIFIED, False
+
+
 def insert_hits(con: sqlite3.Connection, xname: str, rows: list[dict], bases: list[str], entries_table: str,
-                families: tuple, progress: bool = False) -> int:
+                families: tuple, progress: bool = False, checkpoint: bool = False, ext: XjoinTempDB | None = None,
+                source: tuple[str, bool] | None = None, label: str | None = None) -> int:
     """rows（出馬表の馬）× bases（指数）を unified_all と照合して xname に INSERT する。戻り値: 入れた行数。
+    source = 引く表（prepare_source の戻り値）。省くとここで用意する（写しの一時ファイルは ext。ext も省くと、ここで作って
+    終わりに消す）。checkpoint = 進み具合を出すたび（XJOIN_PROGRESS_EVERY 頭）と XJOIN_COMMIT_ROWS 行ごとに commit して
+    WAL を切り詰める（全部の照合の {xname}__build で使う。途中で止まっても公開していない表なので、書きかけを確定してよい）。
+    label = 進み具合に出す名前（省くと xname）。
 
     一括照合（2026-12-02〜。それまでは候補1つにつき1回の SELECT を、馬 × 指数 × family の数だけ発行していた）:
     ・馬をまとまり（重複の無い候補が XJOIN_CHUNK 件になるまで）に分け、まとまりの候補 (結合データ, family, 指数) を
@@ -834,6 +960,7 @@ def insert_hits(con: sqlite3.Connection, xname: str, rows: list[dict], bases: li
     families = tuple(families)
     if not bases or not rows:
         return 0
+    label = label or xname
     chunk = max(1, _env_int("SHISU_XJOIN_CHUNK", XJOIN_CHUNK))
     ins = (f"INSERT INTO {q(xname)} ({', '.join(q(c) for c in XJOIN_COLUMNS)}) "
            f"VALUES ({', '.join('?' * len(XJOIN_COLUMNS))})")
@@ -844,19 +971,30 @@ def insert_hits(con: sqlite3.Connection, xname: str, rows: list[dict], bases: li
     # 同じ馬（レース・馬番）が出馬表に2行以上あるときだけ、行をまたいで同じ行を見分ける（ふつうは1行。馬ごとの集合で足りる）
     twice = collections.Counter(horse_id(r) for r in rows)
     shared: dict[tuple, set] = {k: set() for k, n in twice.items() if n > 1}
-    label = f"{xname}: "
     _drop_temp(con)
-    total, batch = 0, []
+    total, batch, since = 0, [], 0
     group: list[tuple] = []           # (馬の値, その馬の「もう書いた行」の集合, 候補 [(指数, family, キー)…])。1頭が2つに分かれることもある
     uniq: set[tuple] = set()          # まとまりの候補（重複なし。group の候補と同じタプル）
+    own = XjoinTempDB(con) if ext is None and source is None else None
+    done = False
     try:
-        source, has_cats = UNIFIED, False
-        if use_extract(con) and build_extract(con, rows, bases, families, label=label):
-            source, has_cats = f"temp.{XJ_EXT}", True
+        if source is None:
+            source = prepare_source(con, rows, bases, families, ext or own, f"{label}: ")
+        source, has_cats = source
         con.execute(f"CREATE TEMP TABLE {XJ_WANT} (cid INTEGER PRIMARY KEY, k TEXT, f TEXT, i TEXT)")
 
+        def write(force: bool = False) -> None:
+            nonlocal total, since
+            if batch:
+                con.executemany(ins, batch)
+                total += len(batch)
+                since += len(batch)
+                batch.clear()
+            if checkpoint and (force or since >= XJOIN_COMMIT_ROWS):
+                _commit_checkpoint(con)
+                since = 0
+
         def flush() -> None:
-            nonlocal total
             if not group:
                 return
             order = sorted(uniq, key=lambda c: (c[2], c[1], c[0]))          # (結合データ, family, 指数) の順 ＝ 照合の索引の順
@@ -876,9 +1014,7 @@ def insert_hits(con: sqlite3.Connection, xname: str, rows: list[dict], bases: li
                         seen.add(ident)
                         batch.append(head + h)
                         if len(batch) >= XJOIN_BATCH:
-                            con.executemany(ins, batch)
-                            total += len(batch)
-                            batch.clear()
+                            write()
             group.clear()
             uniq.clear()
 
@@ -899,40 +1035,91 @@ def insert_hits(con: sqlite3.Connection, xname: str, rows: list[dict], bases: li
                 group.append((horse, seen, mine))
             if i == len(rows):
                 flush()
-            if progress and (i % XJOIN_PROGRESS_EVERY == 0 or i == len(rows)):
-                print(f"[xjoin] {xname}: {i}/{len(rows)} 頭, hits {total + len(batch)}", flush=True)
-        if batch:
-            con.executemany(ins, batch)
-            total += len(batch)
-            batch.clear()
+            if i % XJOIN_PROGRESS_EVERY == 0 or i == len(rows):
+                if progress:
+                    print(f"[xjoin] {label}: {i}/{len(rows)} 頭, hits {total + len(batch)}", flush=True)
+                if checkpoint:
+                    write(force=True)
+        write()
+        done = True
     finally:
         _drop_temp(con)
+        if own is not None:
+            own.close(commit=done)
     return total
 
 
-def _create_xjoin_indexes(con: sqlite3.Connection, xname: str) -> None:
+def _create_xjoin_indexes(con: sqlite3.Connection, xname: str, table: str | None = None, step=None) -> None:
+    """照合結果の索引（2本）。table = 索引を作る表（全部の照合では {xname}__build。名前を変えたあとも索引の名前は
+    idx_{xname}_… のまま、表 xname の索引になる）。step = 1本作るごとに呼ぶ関数（commit と WAL の切り詰め）。
+    レースID(新/馬番無) だけの索引（idx_{xname}_race）は 2026-12-04 に廃止（2本とも先頭の列が レースID(新/馬番無) なので、
+    1レースの全行を引く SELECT もこの2本で足りる）。"""
+    table = table or xname
     rid = q("レースID(新/馬番無)")
-    con.execute(f'CREATE INDEX {q("idx_" + xname + "_race")} ON {q(xname)}({rid})')
     # /entries/hits: 区分のある行（hit_cat・low_tail_cat が空でない行）だけを、行の本体を読まずに選ぶ
-    con.execute(f'CREATE INDEX {q("idx_" + xname + "_cat")} ON {q(xname)}({rid}, "hit_cat", "low_tail_cat")')
+    con.execute(f'CREATE INDEX {q("idx_" + xname + "_cat")} ON {q(table)}({rid}, "hit_cat", "low_tail_cat")')
+    if step:
+        step()
     # /entries/wedge: 馬 × 指数の集計（件数・最大）と絞り込み。adjusted_WEDGE・WEDGE も持たせて、集計では行の本体を読まない
-    con.execute(f'CREATE INDEX {q("idx_" + xname + "_wedge")} ON {q(xname)}'
+    con.execute(f'CREATE INDEX {q("idx_" + xname + "_wedge")} ON {q(table)}'
                 f'({rid}, "odds_mode", "base", "馬番", "adjusted_WEDGE", "WEDGE")')
+    if step:
+        step()
 
 
-def build_xjoin(con: sqlite3.Connection, entries_table: str, families=None) -> dict:
-    """entries_table の全馬を unified_all と照合して entries_xjoin_* に保存する。"""
+def _drop_xjoin(con: sqlite3.Connection, xname: str) -> None:
+    """照合結果 xname・作りかけの {xname}__build・その記録を消す（呼び出し側で commit）。"""
+    if table_exists(con, BUILD_INFO):
+        con.execute(f"DELETE FROM {BUILD_INFO} WHERE key = ?", (XJOIN_INFO + xname,))
+    con.execute(f"DROP TABLE IF EXISTS {q(xname)}")
+    con.execute(f"DROP TABLE IF EXISTS {q(xname + XJOIN_BUILD_SUFFIX)}")
+
+
+def build_xjoin(con: sqlite3.Connection, entries_table: str, families=None, record: dict | None = None,
+                log=print) -> dict:
+    """entries_table の全馬を unified_all と照合して entries_xjoin_* に保存する（全部の照合）。
+    少ないディスクで済む手順（2026-12-04〜。実データの 136GB の DB で、索引を作るところで disk I/O error になったため）:
+      1. 前の照合結果 {xname}・作りかけの {xname}__build・その記録を先に消して commit → WAL を切り詰める
+         （前の照合結果のページが DB の空きページに戻り、次の INSERT がファイルを大きくせずに使い直す。前の照合結果と新しい
+         照合結果を同時に持たない。途中で止まっても {xname} が無いので、画面は作りかけの表を読まずにその場照合に切り替わる）
+      2. {xname}__build に入れる（insert_hits。XJOIN_PROGRESS_EVERY 頭・XJOIN_COMMIT_ROWS 行ごとに commit と WAL の切り詰め）。
+         成績表の写しは別の一時 SQLite ファイル（XjoinTempDB）に置き、照合が終わったら索引を作る前に切り離して消す
+      3. 索引を1本作るごとに commit と WAL の切り詰め
+      4. BEGIN → ALTER TABLE {xname}__build RENAME TO {xname} → 記録（record。省くと今の出馬表・成績表から作る）→ commit → 切り詰め
+         （名前の付け替えと記録は1つのトランザクション。BEGIN を明示しないと、Python の sqlite3 は ALTER TABLE を単独で確定する）
+    戻り値: __tables_meta__ の行。"""
     families = tuple(families or fam_registry.active_names())
     xname = xjoin_table_for(entries_table)
-    con.execute(f"DROP TABLE IF EXISTS {q(xname)}")
+    build = xname + XJOIN_BUILD_SUFFIX
+    if record is None:
+        record = xjoin_record(con, entries_table)
+    _drop_xjoin(con, xname)
+    _commit_checkpoint(con)
     coldefs = [f"{q(c)} {_SQL_TYPES.get(c, 'TEXT')}" for c in XJOIN_COLUMNS]
-    con.execute(f"CREATE TABLE {q(xname)} ({', '.join(coldefs)})")
+    con.execute(f"CREATE TABLE {q(build)} ({', '.join(coldefs)})")
     cur = con.execute(f"SELECT * FROM {q(entries_table)}")
     names = [d[0] for d in cur.description]
     rows = [dict(zip(names, r)) for r in cur.fetchall()]
     bases = match_bases(names, families)       # 条件のみの family があれば、指数の名前「条件のみ」でも1回照合する
-    total = insert_hits(con, xname, rows, bases, entries_table, families, progress=True)
-    _create_xjoin_indexes(con, xname)
+    ext = XjoinTempDB(con, log)
+    ok = False
+    try:
+        total = insert_hits(con, build, rows, bases, entries_table, families, progress=True, checkpoint=True, ext=ext,
+                            label=xname)
+        _commit_checkpoint(con)
+        ext.close(commit=True)                  # 写しの一時ファイルを消して空きを返してから、索引を作る
+        _create_xjoin_indexes(con, xname, build, step=lambda: _commit_checkpoint(con))
+        # 名前の付け替えと記録は1つのトランザクション（BEGIN を明示する。Python の sqlite3 は ALTER TABLE の前に BEGIN を
+        # 出さないので、明示しないと RENAME だけが先に確定し、その直後に止まると記録の無い照合結果が公開されたまま残る）
+        con.execute("BEGIN")
+        con.execute(f"ALTER TABLE {q(build)} RENAME TO {q(xname)}")
+        set_info(con, XJOIN_INFO + xname, json.dumps(record, ensure_ascii=False))
+        _commit_checkpoint(con)
+        ok = True
+    finally:
+        if not ok and con.in_transaction:      # 例外のとき: 書きかけを取り消す（{xname}__build は公開していない）
+            con.rollback()
+        ext.close(commit=ok)                    # 一時ファイルを切り離して消す
     return {"table_name": xname, "source_file": entries_table, "kind": "xjoin", "n_rows": total,
             "indicator": ",".join(bases)}
 
@@ -961,7 +1148,8 @@ def match_signatures(con: sqlite3.Connection, entries_table: str) -> dict:
 
 def xjoin_record(con: sqlite3.Connection, entries_table: str) -> dict:
     """照合結果（xjoin）が何から作られたか: 成績表の印（unified_stamp）と、出馬表の照合を決める値のハッシュ。
-    照合結果と同じトランザクションで __build_info__ に残す（途中で止まった実行の照合結果には、古い記録が残るか記録が無い）。"""
+    __build_info__ に残す: 一部の作り直しは照合結果の行と同じトランザクション、全部の照合は名前の付け替え（公開）と同じトランザクション
+    （途中で止まった実行の照合結果には、古い記録が残るか記録が無い）。"""
     return {"unified": get_info(con, UNIFIED_STAMP), "rules": rules_digest(), **match_signatures(con, entries_table)}
 
 
@@ -993,9 +1181,12 @@ def partial_blocker(rec: dict | None, now: dict, targets) -> str | None:
     return None
 
 
-def refresh_xjoin(con: sqlite3.Connection, entries_table: str, targets: list[str], families=None) -> dict | None:
+def refresh_xjoin(con: sqlite3.Connection, entries_table: str, targets: list[str], families=None, record: dict | None = None,
+                  log=print) -> dict | None:
     """entries_xjoin_* のうち、base が targets の指数の行だけを作り直す（ほかの指数の行はそのまま）。
-    照合は build_xjoin と同じ insert_hits。xjoin が無い・列の形が今と違うときは None（呼び出し側で全部作り直す）。"""
+    照合は build_xjoin と同じ insert_hits。xjoin が無い・列の形が今と違うときは None（何もしない。呼び出し側で全部作り直す）。
+    行の入れ替えと記録（record。省くと書かない）は1つのトランザクション（途中で止まれば前の照合結果と記録に戻る）。
+    成績表の写しは、そのトランザクションの前に一時ファイルに作り、commit のあとで消す。"""
     families = tuple(families or fam_registry.active_names())
     xname = xjoin_table_for(entries_table)
     if not table_exists(con, xname):
@@ -1007,9 +1198,26 @@ def refresh_xjoin(con: sqlite3.Connection, entries_table: str, targets: list[str
     rows = [dict(zip(names, r)) for r in cur.fetchall()]
     all_bases = indicator_bases(names)
     bases = [b for b in all_bases if b in set(targets)]
-    con.execute(f"DELETE FROM {q(xname)} WHERE base IN ({','.join('?' * len(targets))})", list(targets))
-    total = insert_hits(con, xname, rows, bases, entries_table, families, progress=True)
-    n = con.execute(f"SELECT COUNT(*) FROM {q(xname)}").fetchone()[0]
+    if con.in_transaction:
+        con.commit()
+    ext = XjoinTempDB(con, log)
+    ok = False
+    try:
+        source = prepare_source(con, rows, bases, tuple(families), ext, f"{xname}: ") if bases and rows else (UNIFIED, False)
+        con.execute("BEGIN")
+        # 前の版（2026-12-02〜12-03）が作ったレースIDだけの索引は使わないので消す（空いたページは下の INSERT が使い直す）
+        con.execute(f"DROP INDEX IF EXISTS {q('idx_' + xname + '_race')}")
+        con.execute(f"DELETE FROM {q(xname)} WHERE base IN ({','.join('?' * len(targets))})", list(targets))
+        total = insert_hits(con, xname, rows, bases, entries_table, families, progress=True, source=source)
+        n = con.execute(f"SELECT COUNT(*) FROM {q(xname)}").fetchone()[0]
+        if record is not None:
+            set_info(con, XJOIN_INFO + xname, json.dumps(record, ensure_ascii=False))
+        con.commit()
+        ok = True
+    finally:
+        if not ok and con.in_transaction:      # 例外のとき: 行の入れ替えを取り消す（前の照合結果と記録に戻る）
+            con.rollback()
+        ext.close(commit=ok)                    # 一時ファイルを切り離して消す
     missing = [t for t in targets if t not in all_bases]
     print(f"[xjoin] {xname}: {'・'.join(targets)} の行だけ作り直しました（{len(rows)} 頭, その指数の hits {total}, 全体 {n} 行）"
           + (f" ／ 出馬表に無い指数: {'・'.join(missing)}" if missing else ""), flush=True)
@@ -1188,37 +1396,50 @@ def main(argv=None) -> int:
         entries = load_entries_tables(con, Path(args.entries_dir), marks_dir=args.marks_dir, no_marks=args.no_race_marks,
                                       baba_turf=args.baba_turf, baba_dirt=args.baba_dirt, baba_place=args.baba_place)
         build_entries_all(con, entries)
-        con.commit()                         # 出馬表はここまでで確定（照合結果は下で、テーブルごとに1つのトランザクション）
+        con.commit()                         # 出馬表はここまでで確定（照合結果は下で。全部の照合は分けて確定し、一部の作り直しは1つのトランザクション）
         gc.collect()                         # 正規化に使った DataFrame を手放してから照合に入る（照合がいちばんメモリを使う）
         keep |= {t["table_name"] for t in entries} | {ENTRIES_ALL}
         meta_rows = list(entries)
         status = unified_status(con)
+        if args.prune:
+            # 照合の前に、今回使わない古い出馬表・照合結果を消す（空いたページを照合結果の INSERT が使い直す。
+            # 照合のあとで消すと、そのあいだ古い表のぶんディスクを余計に使う）
+            planned = keep | ({xjoin_table_for(t["table_name"]) for t in entries}
+                              if not args.no_xjoin and status == "ok" else set())
+            prune(con, kinds, planned)
+            _commit_checkpoint(con)
+        stale = [r[0] for r in con.execute(                # 前に止まった全部の照合の作りかけ（公開していない表）
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'entries\\_xjoin\\_%' ESCAPE '\\'")
+            if r[0].endswith(XJOIN_BUILD_SUFFIX)]
+        for name in stale:
+            con.execute(f"DROP TABLE IF EXISTS {q(name)}")
+        if stale:
+            print(f"[INFO] 前に止まった照合の作りかけのテーブル {len(stale)} 本を消しました（例: {stale[0]}）")
+            _commit_checkpoint(con)
+        if not args.no_xjoin and status == "ok":
+            clean_stale_temp_files()
         for t in entries:
             xname = xjoin_table_for(t["table_name"])
             if args.no_xjoin or status != "ok":
-                con.execute(f"DROP TABLE IF EXISTS {q(xname)}")   # 古い照合結果を残さない
-                if table_exists(con, BUILD_INFO):
-                    con.execute(f"DELETE FROM {BUILD_INFO} WHERE key = ?", (XJOIN_INFO + xname,))
+                _drop_xjoin(con, xname)                # 古い照合結果を残さない
                 continue
-            # 照合結果と、それが何から作られたかの記録を1つのトランザクションで書く（途中で止まれば前の照合結果と記録に戻る）
-            if not con.in_transaction:
-                con.execute("BEGIN")
             now = xjoin_record(con, t["table_name"])
             meta = None
             if args.targets:
-                # 一部の作り直しで済ませるのは、ほかの指数の照合結果が変わらないと分かるときだけ
+                # 一部の作り直しで済ませるのは、ほかの指数の照合結果が変わらないと分かるときだけ。
+                # 行の入れ替えと記録は1つのトランザクション（途中で止まれば前の照合結果と記録に戻る）
                 why = partial_blocker(load_xjoin_record(con, xname), now, args.targets)
                 if why is None:
-                    meta = refresh_xjoin(con, t["table_name"], args.targets)
+                    meta = refresh_xjoin(con, t["table_name"], args.targets, record=now)
                     why = None if meta is not None else "照合結果のテーブルが無い・列の形が今の版と違います"
                 if why is not None:
                     print(f"[INFO] {xname}: {why}。全部の指数を照合し直します")
             if meta is None:
-                meta = build_xjoin(con, t["table_name"])
-            set_info(con, XJOIN_INFO + xname, json.dumps(now, ensure_ascii=False))
+                # 全部の照合: 前の照合結果を先に消して {xname}__build に作り、索引まで作ってから名前を変えて公開する
+                # （途中で止まれば照合結果は無い ＝ 画面はその場照合。次の実行が作りかけを消して作り直す）
+                meta = build_xjoin(con, t["table_name"], record=now)
             meta_rows.append(meta)
             keep.add(xname)
-            con.commit()
         replace_meta(con, ("entries", "xjoin"), meta_rows)
         if status == "missing":
             print("[WARN] unified_all がありません。--mode foragg（または both）を先に実行してください（xjoin は作りません）",
@@ -1229,7 +1450,7 @@ def main(argv=None) -> int:
                   "replace → aggregate → build_db.py --fresh で作り直してください（xjoin は作りません）", file=sys.stderr)
             rc = 1
 
-    if args.prune:
+    if args.prune and "entries" not in kinds:   # 出馬表を取り込んだときは、照合の前に消してある
         prune(con, kinds, keep)
     if table_exists(con, BUILD_INFO):         # 消えた照合結果の記録は残さない
         con.execute(f"DELETE FROM {BUILD_INFO} WHERE key LIKE ? AND substr(key, ?) NOT IN "
