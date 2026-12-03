@@ -953,8 +953,9 @@ def test_barrel_rate_on_the_wedge_page(xdb, tmp_path, monkeypatch):
     assert page.count(" selected>0.") + page.count(" selected>1.") == 1
     assert _barrel_cell(page, uma) == '<td class="cell barrel w-top">60.0%<div class="sub">6/10件</div></td>'
     assert _barrel_cell(page, empty) == '<td class="cell barrel ">—</td>'           # 分母 0: 件数を出さない
-    n_low = re.search(r"/(\d+)件", _barrel_cell(page, low)).group(1)
-    assert _barrel_cell(page, low) == f'<td class="cell barrel w-low">0.0%<div class="sub">0/{n_low}件</div></td>'   # 0件でも n/m件
+    cell_low = _barrel_cell(page, low)
+    m_low = re.fullmatch(r'<td class="cell barrel w-low">0\.0%<div class="sub">0/(\d+)件</div></td>', cell_low)
+    assert m_low and int(m_low.group(1)) > 0, cell_low                              # 0件でも「0/m件」を出す
     assert "バレル率 = adjusted_WEDGE が閾値以上の行の割合（既定 0.80。分母は adjusted_WEDGE が空でない該当行数。" \
            "10〜50倍・50倍以上では閾値を 0.60〜0.70 に下げて比較可能）" in page
     g0 = page.index('<details class="filters"><summary>照合:')
