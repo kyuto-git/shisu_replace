@@ -7,6 +7,7 @@ import gzip
 import html
 import itertools
 import json
+import math
 import random
 import re
 import sys
@@ -444,6 +445,26 @@ N_LEVELS = {"pos3": [("pl", "s", "hb", "lab"), ("s", "hb", "lab"), ("s", "lab"),
             "quad": [("s", "hb", "lab"), ("s", "lab"), ("s",)], "vert": [("s", "hb", "lab"), ("s", "lab"), ("s",)],
             "sire": [("s", "lab"), ("s",)], "bms": [("s", "lab"), ("s",)]}
 N_TOP_LEVELS = [("s", "hb", "lab"), ("s", "lab"), ("s",)]
+# 主要5指数・参考指数・対立軸（製品コードの定数を写さずに、依頼の文面から書く）
+N_MAIN = {"stride": ("先行", "追走", "持久", "持続", "瞬発"),
+          "yasui": ("安井_スピード", "安井_スタミナ", "安井_パワー", "安井_根性", "安井_賢さ")}
+N_REF = {"stride": ("SAV", "ST指数", "仕上り", "展開", "合計値"), "yasui": ("安井_ランク", "安井_体力", "安井_やる気")}
+N_PAIRS = {"stride": (("先行", "瞬発"), ("持久", "瞬発"), ("先行", "追走")),
+           "yasui": (("安井_スピード", "安井_スタミナ"), ("安井_スタミナ", "安井_根性"), ("安井_スピード", "安井_パワー"))}
+
+
+def t_pair(t, a, b):
+    """対立軸の「a 優位」: a・b の順位が両方あり、a が1〜3位 かつ a の順位 < b の順位（同順位は入れない）。"""
+    ra, rb = t["ranks"].get(a), t["ranks"].get(b)
+    return ra is not None and rb is not None and ra <= 3 and ra < rb
+
+
+def n_pair_axes(keys):
+    return [f"pair:{x}>{y}" for ps in N_PAIRS.values() for a, b in ps if a in keys and b in keys for x, y in ((a, b), (b, a))]
+
+
+def n_short(ind):
+    return ind.replace("安井_", "")
 
 
 class NBase:
@@ -454,7 +475,7 @@ class NBase:
         self.pop = [t for t in truth if n_valid(t, hit) and (include_shinba or t["race"]["cls"] != "新馬")]
         self.cnt = {}
         for t in self.pop:
-            for axis in list(N_LEVELS) + [f"top:{k}" for k in t["ranks"]]:
+            for axis in list(N_LEVELS) + [f"top:{k}" for k in t["ranks"]] + n_pair_axes(t["ranks"]):
                 for lv in self.levels(axis):
                     key = self.key(t, axis, lv)
                     if key is not None:
@@ -468,12 +489,14 @@ class NBase:
 
     @staticmethod
     def levels(axis):
-        return N_TOP_LEVELS if axis.startswith("top:") else N_LEVELS[axis]
+        return N_TOP_LEVELS if axis.startswith(("top:", "pair:")) else N_LEVELS[axis]
 
     @staticmethod
     def label(t, axis):
         if axis.startswith("top:"):
             return True if t_top(t, axis[4:]) else None
+        if axis.startswith("pair:"):
+            return True if t_pair(t, *axis[5:].split(">")) else None
         return N_LABEL[axis](t)
 
     def key(self, t, axis, lv):
@@ -567,6 +590,87 @@ def same(row, expected):
         assert row["base_rate"] == pytest.approx(e / sw) and row["actual_rate"] == pytest.approx(o / sw), row
     else:
         assert row["base_rate"] is None and row["actual_rate"] is None, row
+
+
+def n_abs_verdict(ok, oe):
+    if not ok or oe is None:
+        return "母数不足"
+    return "有利" if oe >= 1.15 - 1e-9 else "不利" if oe <= 0.85 + 1e-9 else "平常"
+
+
+def check_groups(r, sel, weights, nb, hit, n_chosen, min_n=0, min_e=0, seen=None):
+    """StridePlus・安井式の行（rel_oe・z・判定）・グループの情報（全体倍率）・対立軸バランスを、素朴な計算と突き合わせる。
+    seen = 出てきた判定・場合を数える辞書（テストが「どの場合も通った」ことを確かめるのに使う）。"""
+    seen = {} if seen is None else seen
+    avail = set(sel[0]["ranks"]) if sel else set()
+    races_of = lambda pred: len({t["race"]["rid16"] for t in sel if pred(t)})            # noqa: E731
+
+    def stat(pred, axis):
+        got = n_oe(sel, weights, pred, lambda t: nb.b(t, axis), hit)
+        cnt, o, e, e_raw, _sw = got
+        return got, bool(cnt >= min_n and e_raw >= min_e - 1e-9 and e > 0), (o / e if e > 0 else None)
+    for key in ("stride", "yasui"):
+        rows = {x["label"]: x for x in r[key]}
+        assert list(rows) == list(N_MAIN[key] + N_REF[key])                              # リストの並びは前と同じ
+        meta = r[key + "_meta"]
+        st = {ind: stat(lambda t, ind=ind: t_top(t, ind), "top:" + ind) for ind in rows
+              if ind in avail and races_of(lambda t, ind=ind: t["ranks"][ind] is not None)}
+        valid = [st[i][2] for i in N_MAIN[key] if i in st and st[i][1]]
+        group = sum(valid) / len(valid) if len(valid) >= 3 else None
+        assert meta["n_valid"] == len(valid)
+        assert meta["group_oe"] == (pytest.approx(group) if group is not None else None)
+        assert meta["relative"] == bool(group is not None and group > 0)
+        seen["relative" if meta["relative"] else "fallback"] = seen.get("relative" if meta["relative"] else "fallback", 0) + 1
+        for ind, row in rows.items():
+            assert row["main"] == (ind in N_MAIN[key])
+            if ind not in st:
+                assert row["nodata"] and row["rel_oe"] is None and row["z"] is None and row["verdict"] == "データなし"
+                continue
+            got, ok, oe = st[ind]
+            same(row, got)
+            assert row["ok"] == ok
+            if row["main"] and group is not None and group > 0 and oe is not None:
+                o = e_adj = var = 0.0
+                for t in sel:
+                    if t_top(t, ind) and n_valid(t, hit):
+                        w = weights[t["race"]["date"]]
+                        pr = min(1.0, max(0.0, nb.b(t, "top:" + ind) * group))
+                        o, e_adj, var = o + w * n_y(t, hit), e_adj + w * pr, var + w * w * pr * (1 - pr)
+                z = (o - e_adj) / math.sqrt(var) if var > 0 else 0.0
+                rel = oe / group
+                assert row["rel_oe"] == pytest.approx(rel) and row["z"] == pytest.approx(z, abs=1e-9), (ind, row, rel, z)
+                want = ("母数不足" if not ok else "有利" if rel >= 1.15 - 1e-9 and z >= 1.2 - 1e-9
+                        else "不利" if rel <= 0.85 + 1e-9 and z <= -1.2 + 1e-9 else "平常")
+                if ok and want != n_abs_verdict(ok, oe):
+                    seen["changed"] = seen.get("changed", 0) + 1                        # 素の O/E とは違う判定になった行
+            else:
+                assert row["rel_oe"] is None and row["z"] is None, (ind, row)
+                want = n_abs_verdict(ok, oe)
+            assert row["verdict"] == want, (ind, row, want)
+            seen["row:" + want] = seen.get("row:" + want, 0) + 1
+        assert [(x["a_name"], x["b_name"]) for x in meta["pairs"]] == list(N_PAIRS[key])
+        for x in meta["pairs"]:
+            pa, pb = x["a_name"], x["b_name"]
+            sa, sb = n_short(pa), n_short(pb)
+            assert (x["label"], x["a"]["label"], x["b"]["label"]) == (f"{sa} vs {sb}", f"{sa}優位", f"{sb}優位")
+            assert x["cover"] == (races_of(lambda t: t["ranks"].get(pa) is not None and t["ranks"].get(pb) is not None), n_chosen)
+            assert not any(t_pair(t, pa, pb) and t_pair(t, pb, pa) for t in sel)          # 1頭が両側に入らない
+            (ga, oka, oea), (gb, okb, oeb) = (stat(lambda t: t_pair(t, pa, pb), f"pair:{pa}>{pb}"),
+                                             stat(lambda t: t_pair(t, pb, pa), f"pair:{pb}>{pa}"))
+            same(x["a"], ga)
+            same(x["b"], gb)
+            assert (x["a"]["ok"], x["b"]["ok"]) == (oka, okb)
+            if not (oka and okb):
+                ratio, want = None, "母数不足"
+            elif oeb <= 0:
+                ratio, want = None, (f"{sa}寄り" if oea > 0 else "拮抗")
+            else:
+                ratio = oea / oeb
+                want = f"{sa}寄り" if ratio >= 1.15 - 1e-9 else f"{sb}寄り" if ratio <= 1 / 1.15 + 1e-9 else "拮抗"
+            assert x["ratio"] == (pytest.approx(ratio) if ratio is not None else None) and x["verdict"] == want, (x, ratio, want)
+            kind = "pair:" + ("A寄り" if want == f"{sa}寄り" else "B寄り" if want == f"{sb}寄り" else want)
+            seen[kind] = seen.get(kind, 0) + 1
+    return seen
 
 
 # ---------------------------------------------------------------------------
@@ -990,6 +1094,9 @@ def check_parity(w, d, truth, qd, mode, hit, min_n=100):
         assert row["cover"] == (cover, len(chosen)) and row["main"] == (ind != "安井_体力")
         if cover:
             same(row, oe(lambda t: t_top(t, ind), "top:" + ind))
+    # 主要5指数の相対化（この世界は主要指数が StridePlus 2つ・安井式 1つなので、いつも素の O/E の判定）と対立軸バランス
+    got = check_groups(r, sel, weights, nb, hit, len(chosen))
+    assert "relative" not in got and got["fallback"] == 2
     # 4. 騎手
     for row in r["jockey"]["quad"]:
         same(row, oe(lambda t, k=row["label"]: t["quad"] == k, "quad"))
@@ -2193,12 +2300,21 @@ def test_page_tables_have_the_columns_in_order_and_every_row_fits(client, site):
             text = page(client, SEARCH + f"&hit={hit}&min_n={min_n}")
             tabs = _Tables(text).tables
             oe_tabs = [tb for tb in tabs if any(x == "対象頭数" for _t, _c, x in tb[0])]
-            assert len(oe_tabs) >= 9
+            assert len(oe_tabs) >= 11
             for tb in tabs:
                 width = sum(c for _t, c, _x in tb[0])
                 assert all(sum(c for _t, c, _x in row) == width for row in tb), [r for r in tb if sum(c for _t, c, _x in r) != width][:1]
+            kinds = []
             for tb in oe_tabs:
-                assert [x for _t, _c, x in tb[0][1:8]] == ["対象頭数", word, "期待値", "普段の率", "今回率", "O/E", "判定"]
+                heads = [x for _t, _c, x in tb[0]]
+                kinds.append(heads[0])
+                if heads[0] == "対立軸":                 # 対立軸バランス
+                    assert heads == ["対立軸", "側", "対象頭数", word, "期待値", "普段の率", "今回率", "O/E", "対立判定", "データレース数"]
+                elif heads[0] == "指数":                 # StridePlus・安井式（O/E の右隣に 相対O/E）
+                    assert heads == ["指数", "対象頭数", word, "期待値", "普段の率", "今回率", "O/E", "相対O/E", "判定", "データ"]
+                else:
+                    assert heads[1:8] == ["対象頭数", word, "期待値", "普段の率", "今回率", "O/E", "判定"]
+            assert kinds.count("対立軸") == 2 and kinds.count("指数") == 2
             an = bias.analyze(data, bias.Query(place="東京", surface="芝", goings=bias.GOINGS, min_n=min_n, hit_mode=hit))
             x = an.result["pos"]["rows"][0]
             pos = next(tb for tb in oe_tabs if tb[0][0][2] == "4角")
@@ -2209,7 +2325,17 @@ def test_page_tables_have_the_columns_in_order_and_every_row_fits(client, site):
             assert f"| 区分 | 対象頭数 | {word} | 期待値 | 普段の率 | 今回率 | O/E | 判定 |" in md
             assert (f"| 4角 前 | {x['n']} | {bias.fmt(x['o'])} | {bias.fmt(x['e'], 2)} | {bias.pct(x['base_rate'])} | "
                     f"{bias.pct(x['actual_rate'])} | {bias.fmt(x['oe'], 2)} | {x['verdict']} |") in md
-            assert f"| 指数 | 対象頭数 | {word} | 期待値 | 普段の率 | 今回率 | O/E | 判定 | データ |" in md
+            assert f"| 指数 | 対象頭数 | {word} | 期待値 | 普段の率 | 今回率 | O/E | 相対O/E | 判定 | データ |" in md
+            assert f"| 対立軸 | 側 | 対象頭数 | {word} | 期待値 | 普段の率 | 今回率 | O/E | 対立判定 | データレース数 |" in md
+            tables, cur = [], None                       # Markdown の表も、どの行も見出しと同じ列の数
+            for line in md.splitlines():
+                if line.startswith("|"):
+                    cur = cur if cur is not None else []
+                    cur.append(line.count("|"))
+                elif cur is not None:
+                    tables.append(cur)
+                    cur = None
+            assert tables and all(len(set(tb)) == 1 for tb in tables), [tb for tb in tables if len(set(tb)) != 1][:1]
     # 「データを読み直す」のリダイレクトも 好走の定義 を残す
     loc = client.get(SEARCH + "&hit=top3&refresh=1").headers["Location"]
     assert "hit=top3" in loc and "refresh" not in loc
@@ -2570,3 +2696,558 @@ def test_pace_is_one_value_per_race_even_when_the_rows_disagree(tmp_path):
     r = bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0, hit_mode="top3")).result
     assert [g["rows"][0]["n"] for g in r["nige"]["pace"]] == [1, 0, 2]
     assert [g["rows"][1]["n"] for g in r["nige"]["pace"]] == [3, 0, 6]          # 先行（逃げ除く前）= 4角2〜4番手
+
+
+# ---------------------------------------------------------------------------
+# 主要5指数の相対 O/E ＋ 重みつき z 値・対立軸バランス（2026-12-05）
+# ---------------------------------------------------------------------------
+EXT_STRIDE = {"先行": "senko", "追走": "tsuiso", "持久": "jikyu", "持続": "jizoku", "瞬発": "shunpatsu", "SAV": "sav"}
+EXT_YASUI = {"安井_スピード": "speed", "安井_スタミナ": "stamina", "安井_パワー": "power", "安井_根性": "konjo",
+             "安井_賢さ": "kashikosa", "安井_体力": "tairyoku"}
+
+
+def write_ext_full(world, seed=5):
+    """主要5指数がそろった外部指数: StridePlus の主5 ＋ SAV（形式B: 旧ID, 値, 順位）と 安井式の主5 ＋ 体力（形式A: 値。同値あり）。
+    指数ごとに一部のレースはデータなし。戻り値: {指数: {レースID(新)18桁: 順位}}（出走した馬の、正しい順位）。"""
+    rng = random.Random(seed)
+    truth = {k: {} for k in list(EXT_STRIDE) + list(EXT_YASUI)}
+    files = {k: [] for k in truth}
+    for r in world.races:
+        if r["surface"] == "障":
+            continue
+        hs, ran = r["horses"], world.started(r)
+        for j, ind in enumerate(EXT_STRIDE):
+            if (r["R"] + j) % 7 == 0:
+                continue
+            vals = rng.sample(range(20, 99), len(hs))
+            order = sorted(vals, reverse=True)
+            for h, v in zip(hs, vals):
+                rid = f"{r['rid16']}{h['uma']:02d}"
+                files[ind].append([ext_indices.old_id_from_new(rid), str(v), str(order.index(v) + 1)])
+                if h in ran:
+                    truth[ind][rid] = order.index(v) + 1
+        for j, ind in enumerate(EXT_YASUI):
+            if (r["R"] + 2 * j) % 9 == 0:
+                continue
+            vals = [rng.randint(1, 5) if ind == "安井_体力" else rng.randint(30, 45) for _ in hs]      # 同値（同順位）が出る
+            order = sorted((v for h, v in zip(hs, vals) if h in ran), reverse=True)
+            for h, v in zip(hs, vals):
+                rid = f"{r['rid16']}{h['uma']:02d}"
+                files[ind].append([rid, str(v)])
+                if h in ran and len(set(order)) > 1:
+                    truth[ind][rid] = order.index(v) + 1
+    ext = world.root / "ext_indices"
+    for ind, name in EXT_STRIDE.items():
+        write_csv(ext / "StridePlus" / f"{name}_2026.csv", None, files[ind])
+    for ind, name in EXT_YASUI.items():
+        write_csv(ext / "yasui" / f"yasui_{name}" / f"20260401_yasui_{name}.csv", ["レースID(新)", "ワーク1"], files[ind])
+    return truth
+
+
+@pytest.fixture(scope="module")
+def big5(tmp_path_factory):
+    root = tmp_path_factory.mktemp("bias_big5")
+    w = big_world(root, seed=23, days=14)
+    ranks = write_ext_full(w)
+    return w, w.load(), truth_horses(w, ranks)
+
+
+def test_new_constants_follow_the_request():
+    assert bias.STRIDE_PAIRS == N_PAIRS["stride"] and bias.YASUI_PAIRS == N_PAIRS["yasui"]
+    assert bias.PAIRS == N_PAIRS["stride"] + N_PAIRS["yasui"]
+    assert (bias.STRIDE_MAIN, bias.YASUI_MAIN) == (N_MAIN["stride"], N_MAIN["yasui"])
+    assert (bias.STRIDE_REF, bias.YASUI_REF) == (N_REF["stride"], N_REF["yasui"])
+    assert bias.IND_Z_MIN == 1.2 and bias.IND_GROUP_MIN == 3 and (bias.OE_HIGH, bias.OE_LOW) == (1.15, 0.85)
+    assert bias.VERSION == 3                                           # キャッシュの形は変えていない
+    assert bias.PAIR_TITLE == "対立軸バランス（重複なし：1〜3位かつ相手より上位）"
+    assert [bias.short_name(x) for x in ("先行", "安井_スピード", "安井_根性")] == ["先行", "スピード", "根性"]
+    assert bias.pair_key("先行", "瞬発") == "pair:先行>瞬発"
+
+
+@pytest.mark.parametrize("hit", ["bias", "top3"])
+@pytest.mark.parametrize("mode", ["match", "all"])
+def test_relative_oe_z_and_pair_balance_match_a_naive_calculation(big5, mode, hit):
+    """主要5指数がそろった世界で、全体倍率・相対 O/E・重みつき z・判定・対立軸バランス（各側の O/E・普段の率・比・判定・
+    データレース数）が、1頭ずつ数える素朴な計算と同じ。最低母数は 0 と、既定（対象頭数 10・期待好走数 2.0）の両方。"""
+    w, d, truth = big5
+    seen = {}
+    for qd in PARITY_QUERIES:
+        for min_n, min_e in ((0, 0), (10, 2.0)):
+            q = bias.Query(**qd, min_n=min_n, min_e=min_e, hit_mode=hit)
+            res = bias.search(d, q)
+            dates = sorted(x.date for x in res.exact_days)
+            if not dates:
+                continue
+            weights = {dt: (1.0 if i % 2 == 0 else 0.5) for i, dt in enumerate(dates)}
+            r = bias.analyze(d, q, picked=dates, weights=weights, mode=mode).result
+            in_scope = [x for x in w.races if n_scope(x, q)]
+            chosen = {x["rid16"] for x in in_scope if x["date"] in weights and (mode == "all" or n_match(x, q))}
+            sel = [t for t in truth if t["race"]["rid16"] in chosen]
+            assert (r["n_horses"], r["n_races"]) == (len(sel), len(chosen))
+            nb = NBase(truth, hit, include_shinba=q.shinba and not q.tier)
+            check_groups(r, sel, weights, nb, hit, len(chosen), min_n, min_e, seen)
+    # 相対化した場合・しなかった場合・母数不足・対立軸の3つの判定のどれも通っている
+    assert seen.get("relative", 0) >= 4 and seen.get("fallback", 0) >= 1, seen
+    assert seen.get("row:平常", 0) and seen.get("row:母数不足", 0) and seen.get("pair:母数不足", 0), seen
+    assert seen.get("row:有利", 0) and seen.get("row:不利", 0) and seen.get("changed", 0), seen     # 素の O/E と違う判定の行もある
+    assert seen.get("pair:A寄り", 0) and seen.get("pair:B寄り", 0) and seen.get("pair:拮抗", 0), seen
+
+
+def test_pair_baselines_follow_the_minimum_cell_size(big5, monkeypatch):
+    """対立軸の各側の普段の率も、セルの最低頭数（BASELINE_MIN_N）に従って (芝ダ, 頭数帯) → 芝ダ → 芝ダの全馬 と広げる。"""
+    w, d, truth = big5
+    for min_cell in (1, 15, 40, 100000):
+        monkeypatch.setattr(bias, "BASELINE_MIN_N", min_cell)
+        for hit in ("bias", "top3"):
+            q = bias.Query(**PARITY_QUERIES[0], min_n=0, min_e=0, hit_mode=hit)
+            dates = sorted(x.date for x in bias.search(d, q).exact_days)
+            weights = {dt: 1.0 for dt in dates}
+            r = bias.analyze(d, q, picked=dates, weights=weights, mode="all").result
+            chosen = {x["rid16"] for x in w.races if n_scope(x, q) and x["date"] in weights}
+            sel = [t for t in truth if t["race"]["rid16"] in chosen]
+            check_groups(r, sel, weights, NBase(truth, hit, min_n=min_cell), hit, len(chosen))
+    # 普段の率の配列: その側の馬にだけ値があり、ほかは NaN。全部の組 × 2側がある
+    base = d.baselines("top3")
+    for pa, pb in bias.PAIRS:
+        for x, y in ((pa, pb), (pb, pa)):
+            arr = base.b[bias.pair_key(x, y)]
+            side = d.pair[bias.pair_key(x, y)]
+            assert not np.isnan(arr[side]).any() and np.isnan(arr[~side]).all()
+        assert not (d.pair[bias.pair_key(pa, pb)] & d.pair[bias.pair_key(pb, pa)]).any()
+    sel = bias.select(d, bias.search(d, bias.Query(**PARITY_QUERIES[0])))
+    assert {"b_" + bias.pair_key(a, b) for a, b in bias.PAIRS} | {"b_" + bias.pair_key(b, a) for a, b in bias.PAIRS} <= set(sel.columns)
+
+
+def hand_sel(horses, hit="top3"):
+    """aggregate に直接渡す表（select の結果と同じ列）。horses = [dict(y, w, ranks={指数: 順位}, b={軸: 普段の率}, race, valid)]。
+    12頭立て。普段の率の列（b_…）は、どれかの馬に値のある軸だけ（無い軸は aggregate がランダムの基準 3/12 を使う）。"""
+    n = len(horses)
+    cols = {"w": [float(h.get("w", 1.0)) for h in horses], "n": [12.0] * n, "y": [float(h["y"]) for h in horses],
+            "valid": [bool(h.get("valid", True)) for h in horses], "hit_mode": [hit] * n,
+            "rid16": [h.get("race", f"R{i // 12:05d}") for i, h in enumerate(horses)], "date": ["20260101"] * n,
+            "c4": [np.nan] * n, "fin": [np.nan] * n, "style": [""] * n, "pace": [""] * n, "waku": [np.nan] * n, "tier": [""] * n,
+            "quad": [""] * n, "vert": [""] * n, "sire": [""] * n, "bms": [""] * n, "p_all": [0.25] * n, "ctx_s": [0] * n,
+            "ctx_ps": [0] * n, "p3": [float(h["y"]) for h in horses]}
+    for ind in bias.INDICATORS:
+        cols[bias.rank_col(ind)] = [float(h.get("ranks", {}).get(ind, np.nan)) for h in horses]
+    for axis in sorted({k for h in horses for k in h.get("b", {})}):
+        cols["b_" + axis] = [float(h.get("b", {}).get(axis, np.nan)) for h in horses]
+    return pd.DataFrame(cols)
+
+
+def group_horses(specs, names=None, others=9):
+    """指数ごとの「1〜3位の馬」の集まり。specs = [(頭数, 好走数, 普段の率)]（names の順。4つ目に重みの並びを書ける）。
+    その指数の順位は 1、同じグループのほかの指数の順位は others（データはあるが4位以下）。"""
+    names = names or N_MAIN["stride"]
+    out = []
+    for name, sp in zip(names, specs):
+        k, hits, b = sp[:3]
+        ws = sp[3] if len(sp) > 3 else [1.0] * k
+        for j in range(k):
+            out.append({"y": 1 if j < hits else 0, "w": ws[j], "ranks": {m: (1 if m == name else others) for m in names},
+                        "b": {"top:" + name: b}})
+    return out
+
+
+def rows_of(result, key="stride"):
+    return {x["label"]: x for x in result[key]}
+
+
+def test_a_uniformly_lifted_meeting_is_flat_in_relative_oe():
+    """全体が 1.4 倍に底上げされた開催: 素の O/E は主要5指数とも 1.40（前は全部「有利」）。相対 O/E は 1.00・z は 0 で、
+    「有利」は1つも出ない。全体倍率は 1.40（上位勢が好走しやすい開催）。"""
+    r = bias.aggregate(hand_sel(group_horses([(100, 42, 0.3)] * 5)))
+    meta = r["stride_meta"]
+    assert meta["group_oe"] == pytest.approx(1.4) and meta["n_valid"] == 5 and meta["relative"] is True
+    assert meta["comment"] == "上位勢が好走しやすい開催"
+    for name in N_MAIN["stride"]:
+        x = rows_of(r)[name]
+        assert x["ok"] and x["oe"] == pytest.approx(1.4) and x["oe"] >= 1.2 and bias.verdict(x["oe"]) == "有利"
+        assert x["rel_oe"] == pytest.approx(1.0) and x["z"] == pytest.approx(0.0, abs=1e-9) and x["verdict"] == "平常"
+    assert [x["verdict"] for x in r["stride"]].count("有利") == 0
+    # 行の、前からあるキーはそのまま（rel_oe・z が増えただけ）
+    assert set(rows_of(r)["先行"]) == {"label", "n", "o", "e", "e_raw", "oe", "ok", "base_rate", "actual_rate", "verdict", "main",
+                                     "nodata", "cover", "rel_oe", "z"}
+    # 全体が 0.7 倍に沈んだ開催も同じ（素では全部「不利」・相対では平常）。全体倍率の読み方は 3通り
+    low = bias.aggregate(hand_sel(group_horses([(100, 21, 0.3)] * 5)))
+    assert low["stride_meta"]["group_oe"] == pytest.approx(0.7) and low["stride_meta"]["comment"] == "波乱寄り・上位勢が不振"
+    assert all(bias.verdict(x["oe"]) == "不利" and x["verdict"] == "平常" for x in low["stride"][:5])
+    flat = bias.aggregate(hand_sel(group_horses([(100, 30, 0.3)] * 5)))
+    assert flat["stride_meta"]["comment"] == "普段どおり"
+    assert [bias.group_comment(v) for v in (1.15, 1.1499, 0.85, 0.8501, None)] == [
+        "上位勢が好走しやすい開催", "普段どおり", "波乱寄り・上位勢が不振", "普段どおり", ""]
+
+
+def test_only_the_item_that_really_stands_out_is_favorable():
+    """底上げ（ほかの4指数は素の O/E 1.40）の中で、先行だけ 2.10: 全体倍率 1.54・先行の相対 O/E 1.364・z 3.37 → 先行だけ「有利」。
+    ほかの4指数は相対 0.909・z −0.84 で「平常」（素の O/E なら5つとも「有利」）。逆に1つだけ沈めば、それだけ「不利」。"""
+    r = bias.aggregate(hand_sel(group_horses([(100, 63, 0.3)] + [(100, 42, 0.3)] * 4)))
+    g = (2.1 + 1.4 * 4) / 5
+    assert r["stride_meta"]["group_oe"] == pytest.approx(g) == pytest.approx(1.54)
+    rows = rows_of(r)
+    p = 0.3 * g                                                        # 底上げした普段の率 0.462
+    assert rows["先行"]["rel_oe"] == pytest.approx(2.1 / 1.54)
+    assert rows["先行"]["z"] == pytest.approx((63 - 100 * p) / math.sqrt(100 * p * (1 - p))) == pytest.approx(3.3695, abs=1e-3)
+    assert rows["先行"]["verdict"] == "有利"
+    for name in N_MAIN["stride"][1:]:
+        assert rows[name]["rel_oe"] == pytest.approx(1.4 / 1.54) and rows[name]["verdict"] == "平常"
+        assert rows[name]["z"] == pytest.approx((42 - 100 * p) / math.sqrt(100 * p * (1 - p))) and rows[name]["z"] < 0
+        assert bias.verdict(rows[name]["oe"]) == "有利"
+    # 1つだけ沈む（素の O/E 0.70。ほかは 1.40）: 全体倍率 1.26・相対 0.556・z は大きく負 → それだけ「不利」
+    r = bias.aggregate(hand_sel(group_horses([(100, 42, 0.3)] * 4 + [(100, 21, 0.3)])))
+    rows = rows_of(r)
+    assert rows["瞬発"]["rel_oe"] == pytest.approx(0.7 / 1.26) and rows["瞬発"]["z"] < -1.2 and rows["瞬発"]["verdict"] == "不利"
+    assert [rows[k]["verdict"] for k in N_MAIN["stride"][:4]] == ["平常"] * 4
+    assert all(rows[k]["rel_oe"] == pytest.approx(1.4 / 1.26) for k in N_MAIN["stride"][:4])       # 1.111（1.15 未満）
+
+
+def test_relative_oe_and_z_must_both_clear_their_thresholds():
+    """相対 O/E だけ高くても件数が少なくて z が 1.2 に届かなければ「平常」。z だけ大きくても相対 O/E が 1.15 未満なら「平常」。"""
+    # 先行は 20頭で好走 11（素 1.833・相対 1.233）。z = (11 − 8.92) / √4.94 = 0.936 < 1.2
+    r = bias.aggregate(hand_sel(group_horses([(20, 11, 0.3)] + [(100, 42, 0.3)] * 4)))
+    x = rows_of(r)["先行"]
+    g = (11 / 6 + 5.6) / 5
+    assert x["ok"] and x["rel_oe"] == pytest.approx((11 / 6) / g) and x["rel_oe"] >= 1.15
+    assert x["z"] == pytest.approx((11 - 20 * 0.3 * g) / math.sqrt(20 * 0.3 * g * (1 - 0.3 * g))) and 0.9 < x["z"] < 1.2
+    assert x["verdict"] == "平常"
+    # 先行は 2000頭で好走 960（素 1.60・相対 1.111）。z は 4.3 だが相対 O/E が 1.15 に届かない
+    r = bias.aggregate(hand_sel(group_horses([(2000, 960, 0.3)] + [(100, 42, 0.3)] * 4)))
+    x = rows_of(r)["先行"]
+    assert x["rel_oe"] == pytest.approx(1.6 / 1.44) and x["z"] > 4 and x["verdict"] == "平常"
+    # 不利の側も同じ（相対 0.85 以下でも z が −1.2 より上なら平常）
+    r = bias.aggregate(hand_sel(group_horses([(20, 6, 0.3)] + [(100, 42, 0.3)] * 4)))
+    x = rows_of(r)["先行"]
+    assert x["rel_oe"] <= 0.85 and -1.2 < x["z"] < 0 and x["verdict"] == "平常"
+    # 境目（relative_verdict）
+    rv = bias.relative_verdict
+    assert rv(1.15, 1.2) == "有利" and rv(1.1499, 9.0) == "平常" and rv(9.0, 1.1999) == "平常"
+    assert rv(0.85, -1.2) == "不利" and rv(0.8501, -9.0) == "平常" and rv(0.1, -1.1999) == "平常"
+    assert rv(1.0, 0.0) == "平常" and rv(None, None) == "平常" and rv(1.3, -5.0) == "平常" and rv(0.5, 5.0) == "平常"
+
+
+def test_weighted_variance_uses_squared_weights():
+    """重み 1.0 と 0.5 が混ざるときの z: 期待は Σ w×p・分散は Σ w²×p×(1−p)（手計算と同じ）。"""
+    ws = [1.0] * 50 + [0.5] * 50
+    first = [dict(h) for h in group_horses([(100, 0, 0.3, ws)])]
+    for j, h in enumerate(first):                                      # 重み 1.0 の馬 40頭・重み 0.5 の馬 20頭が好走
+        h["y"] = 1 if j < 40 or 50 <= j < 70 else 0
+    rest = group_horses([(100, 42, 0.3)] * 4, names=N_MAIN["stride"][1:])
+    for h in first:
+        h["ranks"] = {m: (1 if m == "先行" else 9) for m in N_MAIN["stride"]}
+    for h in rest:
+        h["ranks"]["先行"] = 9
+    r = bias.aggregate(hand_sel(first + rest))
+    x = rows_of(r)["先行"]
+    assert x["o"] == pytest.approx(50.0) and x["e"] == pytest.approx(22.5) and x["oe"] == pytest.approx(50 / 22.5)
+    g = (50 / 22.5 + 1.4 * 4) / 5
+    p = 0.3 * g
+    assert r["stride_meta"]["group_oe"] == pytest.approx(g)
+    z = (50 - 75 * p) / math.sqrt((50 * 1.0 + 50 * 0.25) * p * (1 - p))        # Σ w = 75・Σ w² = 62.5
+    assert x["z"] == pytest.approx(z) == pytest.approx(3.7513, abs=1e-3)
+    assert x["z"] != pytest.approx((50 - 75 * p) / math.sqrt(75 * p * (1 - p)), abs=1e-3)         # Σ w で割った値ではない
+    # 全部の馬の重みを 0.5 にしても、z は重み 1.0 のときと同じ（O も期待も標準偏差も半分になる）。
+    # 40頭・好走 22: z = 1.323（有利）。分散を Σ w×p×(1−p) で数えると 0.936 で「平常」になってしまう
+    for wt in (1.0, 0.5):
+        r = bias.aggregate(hand_sel(group_horses([(40, 22, 0.3, [wt] * 40)] + [(100, 42, 0.3)] * 4)))
+        x = rows_of(r)["先行"]
+        g = (22 / 12 + 5.6) / 5
+        p = 0.3 * g
+        assert x["z"] == pytest.approx((22 - 40 * p) / math.sqrt(40 * p * (1 - p))) == pytest.approx(1.3235, abs=1e-3)
+        assert x["rel_oe"] == pytest.approx((22 / 12) / g) and x["verdict"] == "有利"
+
+
+def test_fewer_than_three_valid_main_indices_fall_back_to_the_raw_oe():
+    """最低母数を満たす主要指数が2個以下なら、相対化しない（group_oe は None・判定は素の O/E・rel_oe と z は None）。
+    3個あれば相対化する（母数不足の行は 母数不足 のまま）。"""
+    two = group_horses([(100, 42, 0.3)] * 2, names=("先行", "瞬発"))          # ほかの3指数はデータなし
+    r = bias.aggregate(hand_sel(two))
+    assert r["stride_meta"]["group_oe"] is None and r["stride_meta"]["n_valid"] == 2 and r["stride_meta"]["relative"] is False
+    rows = rows_of(r)
+    for name in ("先行", "瞬発"):
+        assert rows[name]["verdict"] == "有利" and rows[name]["rel_oe"] is None and rows[name]["z"] is None
+    assert [rows[k]["verdict"] for k in ("追走", "持久", "持続")] == ["データなし"] * 3
+    assert "3 個に満たない" in bias.group_text(r["stride_meta"]) and "素の O/E で判定" in bias.group_text(r["stride_meta"])
+    # データはあるが、3指数は最低母数に届かない（5頭ずつ）→ 有効は2個 → やはり素の O/E
+    r = bias.aggregate(hand_sel(group_horses([(100, 42, 0.3), (5, 5, 0.3), (5, 5, 0.3), (5, 5, 0.3), (100, 42, 0.3)])))
+    rows = rows_of(r)
+    assert r["stride_meta"]["group_oe"] is None and r["stride_meta"]["n_valid"] == 2
+    assert rows["先行"]["verdict"] == "有利" and rows["追走"]["verdict"] == "母数不足" and rows["追走"]["rel_oe"] is None
+    # 有効が3個（先行 2.10・持続 1.40・瞬発 1.40）: 全体倍率はその3個の平均。母数不足の行にも相対 O/E は付くが、判定は 母数不足
+    r = bias.aggregate(hand_sel(group_horses([(100, 63, 0.3), (5, 5, 0.3), (5, 0, 0.3), (100, 42, 0.3), (100, 42, 0.3)])))
+    rows, meta = rows_of(r), r["stride_meta"]
+    g = (2.1 + 1.4 + 1.4) / 3
+    assert meta["group_oe"] == pytest.approx(g) and meta["n_valid"] == 3 and meta["relative"] is True
+    assert rows["先行"]["rel_oe"] == pytest.approx(2.1 / g) and rows["先行"]["verdict"] == "有利"
+    assert rows["持続"]["verdict"] == "平常" and rows["持続"]["rel_oe"] == pytest.approx(1.4 / g)
+    assert not rows["追走"]["ok"] and rows["追走"]["verdict"] == "母数不足" and rows["追走"]["rel_oe"] == pytest.approx((5 / 1.5) / g)
+    assert rows["持久"]["verdict"] == "母数不足" and rows["持久"]["rel_oe"] == pytest.approx(0.0)
+    # 全部の指数の好走が 0（全体倍率 0）: 割れないので相対化しない。素の O/E 0 で「不利」
+    r = bias.aggregate(hand_sel(group_horses([(100, 0, 0.3)] * 5)))
+    assert r["stride_meta"]["group_oe"] == 0.0 and r["stride_meta"]["relative"] is False
+    assert all(x["verdict"] == "不利" and x["rel_oe"] is None and x["z"] is None for x in r["stride"][:5])
+    assert "相対化せず" in bias.group_text(r["stride_meta"])
+
+
+def test_reference_indices_keep_the_raw_oe_verdict_and_groups_are_independent():
+    """参考指数（SAV など）は、主要5指数が相対化されても素の O/E の判定のまま（rel_oe・z は None）。
+    StridePlus と 安井式は別々に相対化する（片方の底上げが、もう片方の全体倍率に入らない）。"""
+    names = N_MAIN["stride"] + ("SAV",)
+    hs = group_horses([(100, 42, 0.3)] * 5 + [(100, 42, 0.3)], names=names)
+    hs += group_horses([(100, 30, 0.3)] * 4 + [(100, 45, 0.3)], names=N_MAIN["yasui"])
+    hs += group_horses([(100, 15, 0.3)], names=("安井_体力",))
+    r = bias.aggregate(hand_sel(hs))
+    s, y = rows_of(r), rows_of(r, "yasui")
+    assert s["SAV"]["oe"] == pytest.approx(1.4) and s["SAV"]["verdict"] == "有利" and s["SAV"]["rel_oe"] is None and s["SAV"]["z"] is None
+    assert not s["SAV"]["main"] and [s[k]["verdict"] for k in N_MAIN["stride"]] == ["平常"] * 5
+    assert r["stride_meta"]["group_oe"] == pytest.approx(1.4)
+    assert r["yasui_meta"]["group_oe"] == pytest.approx((1.0 * 4 + 1.5) / 5) and r["yasui_meta"]["comment"] == "普段どおり"
+    assert y["安井_賢さ"]["rel_oe"] == pytest.approx(1.5 / 1.1) and y["安井_賢さ"]["verdict"] == "有利"
+    assert [y[k]["verdict"] for k in N_MAIN["yasui"][:4]] == ["平常"] * 4
+    assert y["安井_体力"]["oe"] == pytest.approx(0.5) and y["安井_体力"]["verdict"] == "不利" and y["安井_体力"]["rel_oe"] is None
+    assert [x["label"] for x in r["stride"]] == list(N_MAIN["stride"] + N_REF["stride"])
+    assert [x["label"] for x in r["yasui"]] == list(N_MAIN["yasui"] + N_REF["yasui"])
+
+
+def test_z_clips_the_lifted_rate_and_is_zero_without_variance():
+    """底上げした普段の率は 1 で頭打ち（clip）。分散が 0（全部の馬の率が 1 か 0）なら z は 0.0 で、判定は「平常」。
+    普段の率の無い馬（NaN）は z の対象に入れない。"""
+    r = bias.aggregate(hand_sel(group_horses([(100, 100, 0.5)] + [(100, 100, 0.9)] * 4)))
+    rows = rows_of(r)
+    g = (2.0 + (1 / 0.9) * 4) / 5
+    assert r["stride_meta"]["group_oe"] == pytest.approx(g) and 0.9 * g > 1
+    for name in N_MAIN["stride"][1:]:
+        assert rows[name]["z"] == 0.0 and rows[name]["rel_oe"] == pytest.approx((1 / 0.9) / g) and rows[name]["verdict"] == "平常"
+    p = 0.5 * g
+    assert rows["先行"]["z"] == pytest.approx((100 - 100 * p) / math.sqrt(100 * p * (1 - p))) and rows["先行"]["verdict"] == "有利"
+    # _Arrays.zscore: 普段の率が NaN の馬・対象でない馬（valid でない）は数えない
+    hs = group_horses([(10, 6, 0.3)], names=("先行",))
+    hs[0]["b"] = {"top:先行": float("nan")}
+    hs[1]["valid"] = False
+    a = bias._Arrays(hand_sel(hs), 0, 0)
+    z = a.zscore(a.top("先行"), a.bcol("top:先行"), 1.5)
+    assert z == pytest.approx((4 - 8 * 0.45) / math.sqrt(8 * 0.45 * 0.55))
+    assert a.zscore(np.zeros(10, dtype=bool), a.bcol("top:先行"), 1.5) == 0.0
+
+
+def test_pair_sides_are_exclusive_and_ties_belong_to_neither():
+    ra = [1, 2, 3, 3, 4, 1, np.nan, 2, 5, 1]
+    rb = [2, 2, 1, 3, 1, np.nan, 1, 9, 4, 1]
+    both, a, b = bias.pair_masks(ra, rb)
+    assert both.tolist() == [True, True, True, True, True, False, False, True, True, True]
+    assert a.tolist() == [True, False, False, False, False, False, False, True, False, False]      # 1位<2位・2位<9位
+    assert b.tolist() == [False, False, True, False, True, False, False, False, False, False]      # 1位<3位・1位<4位
+    assert not (a & b).any()
+    # 同順位（2-2・3-3・1-1）はどちらにも入らない。片方の順位が無い馬も入らない。相手より上でも4位以下（5 と 4）は入らない
+    rng = np.random.default_rng(3)
+    ra = rng.integers(1, 9, 5000).astype(float)
+    rb = rng.integers(1, 9, 5000).astype(float)
+    ra[rng.random(5000) < 0.1] = np.nan
+    both, a, b = bias.pair_masks(ra, rb)
+    assert not (a & b).any() and not (a | b)[ra == rb].any() and not (a | b)[~both].any()
+    for i in range(5000):
+        want_a = not np.isnan(ra[i]) and not np.isnan(rb[i]) and ra[i] <= 3 and ra[i] < rb[i]
+        want_b = not np.isnan(ra[i]) and not np.isnan(rb[i]) and rb[i] <= 3 and rb[i] < ra[i]
+        assert (bool(a[i]), bool(b[i])) == (want_a, want_b)
+
+
+def test_pair_verdict_ratio_boundaries_and_zero_division():
+    row = lambda oe, ok=True: {"ok": ok, "oe": oe}                     # noqa: E731
+    pv = bias.pair_verdict
+    assert pv("先行", "瞬発", row(1.15), row(1.0)) == (pytest.approx(1.15), "先行寄り")
+    assert pv("先行", "瞬発", row(1.1499), row(1.0)) == (pytest.approx(1.1499), "拮抗")
+    assert pv("先行", "瞬発", row(1.0), row(1.15)) == (pytest.approx(1 / 1.15), "瞬発寄り")
+    assert pv("先行", "瞬発", row(1.0), row(1.1499)) == (pytest.approx(1 / 1.1499), "拮抗")
+    assert pv("先行", "瞬発", row(1.0), row(1.0)) == (pytest.approx(1.0), "拮抗")
+    assert pv("先行", "瞬発", row(2.0), row(0.5)) == (pytest.approx(4.0), "先行寄り")
+    assert pv("先行", "瞬発", row(0.0), row(0.5)) == (pytest.approx(0.0), "瞬発寄り")
+    # 片方でも最低母数に届かなければ 母数不足（比も出さない）
+    assert pv("先行", "瞬発", row(2.0, False), row(0.5)) == (None, "母数不足")
+    assert pv("先行", "瞬発", row(2.0), row(0.5, False)) == (None, "母数不足")
+    assert pv("先行", "瞬発", row(None, False), row(None, False)) == (None, "母数不足")
+    # B優位の O/E が 0: 比は出せない。A優位が正なら A寄り・両方 0 なら 拮抗
+    assert pv("先行", "瞬発", row(0.4), row(0.0)) == (None, "先行寄り")
+    assert pv("先行", "瞬発", row(0.0), row(0.0)) == (None, "拮抗")
+    # 安井式は 安井_ を付けない名前で
+    assert pv("安井_スピード", "安井_スタミナ", row(1.5), row(1.0)) == (pytest.approx(1.5), "スピード寄り")
+    assert pv("安井_スピード", "安井_スタミナ", row(1.0), row(1.5))[1] == "スタミナ寄り"
+    assert bias.pair_verdict_text({"verdict": "先行寄り", "ratio": 1.324}) == "先行寄り（比 1.32）"
+    assert bias.pair_verdict_text({"verdict": "母数不足", "ratio": None}) == "母数不足"
+
+
+def pair_horses(k, hits, ra, rb, b, a="先行", bname="瞬発", side=None):
+    key = bias.pair_key(a, bname) if side != "b" else bias.pair_key(bname, a)
+    return [{"y": 1 if j < hits else 0, "ranks": {a: ra, bname: rb}, "b": {key: b}} for j in range(k)]
+
+
+def test_pair_balance_rows_from_a_hand_made_table():
+    """対立軸の2つの側は重ならない馬の集まりで、普段の率はそれぞれの側の列（b_pair:…）。両方の指数が1〜3位の馬も、
+    順位が上のほうの側にだけ入る（同順位はどちらにも入らない）。"""
+    hs = pair_horses(40, 24, 1, 5, 0.4)                                 # 先行優位: 40頭・好走 24・普段 0.4 → O/E 1.5
+    hs += pair_horses(40, 8, 6, 2, 0.4, side="b")                       # 瞬発優位: 40頭・好走 8 → O/E 0.5
+    hs += pair_horses(30, 30, 2, 2, 0.4)                                # 同順位（両方2位）: どちらにも入らない
+    hs += pair_horses(20, 20, 2, 3, 0.5)                                # 両方1〜3位でも、先行が上 → 先行優位だけ
+    hs += [{"y": 1, "ranks": {"先行": 1}, "b": {}} for _ in range(25)]     # 瞬発の順位が無い馬: 対象外
+    hs += pair_horses(10, 10, 5, 4, 0.4, side="b")                      # 瞬発が上でも4位: どちらにも入らない
+    sel = hand_sel(hs)
+    sel["rid16"] = [f"R{i // 10:04d}" for i in range(len(sel))]
+    r = bias.aggregate(sel)
+    p = r["stride_meta"]["pairs"][0]
+    assert (p["a_name"], p["b_name"], p["label"]) == ("先行", "瞬発", "先行 vs 瞬発")
+    assert (p["a"]["label"], p["a"]["n"], p["a"]["o"], p["a"]["e"]) == ("先行優位", 60, 44.0, pytest.approx(40 * 0.4 + 20 * 0.5))
+    assert (p["b"]["label"], p["b"]["n"], p["b"]["o"], p["b"]["e"]) == ("瞬発優位", 40, 8.0, pytest.approx(16.0))
+    assert p["ratio"] == pytest.approx((44 / 26) / 0.5) and p["verdict"] == "先行寄り"
+    # データレース数 = 両方の順位がある馬が1頭でもいるレース（10頭ずつ 17R。片方だけの25頭は 14〜16R目で、16R目は半分が両方あり）
+    assert p["cover"] == (15, 17)
+    # ほかの組（持久 vs 瞬発・先行 vs 追走）は片方のデータが無い → 0頭・母数不足・データあり 0R
+    for q in r["stride_meta"]["pairs"][1:]:
+        assert (q["a"]["n"], q["b"]["n"], q["verdict"], q["ratio"], q["cover"]) == (0, 0, "母数不足", None, (0, 17))
+    assert [q["label"] for q in r["yasui_meta"]["pairs"]] == ["スピード vs スタミナ", "スタミナ vs 根性", "スピード vs パワー"]
+    # 逆向き・拮抗・0 除算
+    rev = bias.aggregate(hand_sel(pair_horses(40, 8, 1, 5, 0.4) + pair_horses(40, 24, 6, 2, 0.4, side="b")))
+    assert rev["stride_meta"]["pairs"][0]["verdict"] == "瞬発寄り" and rev["stride_meta"]["pairs"][0]["ratio"] == pytest.approx(1 / 3)
+    even = bias.aggregate(hand_sel(pair_horses(40, 18, 1, 5, 0.4) + pair_horses(40, 16, 6, 2, 0.4, side="b")))
+    assert even["stride_meta"]["pairs"][0]["verdict"] == "拮抗" and even["stride_meta"]["pairs"][0]["ratio"] == pytest.approx(18 / 16)
+    zero = bias.aggregate(hand_sel(pair_horses(40, 8, 1, 5, 0.4) + pair_horses(40, 0, 6, 2, 0.4, side="b")))
+    assert (zero["stride_meta"]["pairs"][0]["verdict"], zero["stride_meta"]["pairs"][0]["ratio"]) == ("先行寄り", None)
+    none = bias.aggregate(hand_sel(pair_horses(40, 0, 1, 5, 0.4) + pair_horses(40, 0, 6, 2, 0.4, side="b")))
+    assert (none["stride_meta"]["pairs"][0]["verdict"], none["stride_meta"]["pairs"][0]["ratio"]) == ("拮抗", None)
+    short = bias.aggregate(hand_sel(pair_horses(40, 24, 1, 5, 0.4) + pair_horses(5, 1, 6, 2, 0.4, side="b")))
+    assert (short["stride_meta"]["pairs"][0]["verdict"], short["stride_meta"]["pairs"][0]["ratio"]) == ("母数不足", None)
+    # 安井式の組は、普段の率の列の名前は 安井_ つき・表示は 安井_ なし
+    ys = bias.aggregate(hand_sel(pair_horses(40, 24, 1, 5, 0.4, "安井_スピード", "安井_スタミナ")
+                                 + pair_horses(40, 8, 6, 2, 0.4, "安井_スピード", "安井_スタミナ", side="b")))
+    y0 = ys["yasui_meta"]["pairs"][0]
+    assert (y0["a_name"], y0["b_name"], y0["a"]["label"], y0["b"]["label"]) == ("安井_スピード", "安井_スタミナ", "スピード優位", "スタミナ優位")
+    assert y0["verdict"] == "スピード寄り" and y0["a"]["e"] == pytest.approx(16.0) and y0["ratio"] == pytest.approx(3.0)
+
+
+def test_pair_baselines_come_from_all_history(tmp_path):
+    """対立軸の各側の普段の率は全期間の実績。先行 1〜3位 = 馬番 1・2・3、瞬発 1〜3位 = 馬番 1・4・5 → 先行優位 = 2・3、
+    瞬発優位 = 4・5（馬番 1 は両方 1位の同順位で、どちらにも入らない）。全期間ではどちらの側も 120頭中 60頭が3着内（0.5）。
+    重 の日は 先行優位が2頭とも・良 の日は 瞬発優位が多い → 重 = 先行寄り（瞬発優位の O/E は 0）・良 = 瞬発寄り・全部 = 拮抗。"""
+    days = day_list(60)
+    specs = []
+    for i, dt in enumerate(days):
+        if i < 20:
+            specs.append(dict(date=dt, going="重", placed=(2, 3, 7), sen=(1, 2, 3), shun=(1, 4, 5)))
+        else:
+            specs.append(dict(date=dt, going="良", placed=(4, 5, 2) if i % 2 == 0 else (4, 8, 9), sen=(1, 2, 3), shun=(1, 4, 5)))
+    d = scripted_world(tmp_path, specs).load()
+    base = d.baselines("top3")
+    uma = d.df["uma"].to_numpy()
+    for key, members in (("pair:先行>瞬発", (2, 3)), ("pair:瞬発>先行", (4, 5))):
+        arr = base.b[key]
+        assert d.pair[key].tolist() == np.isin(uma, members).tolist()
+        assert arr[np.isin(uma, members)] == pytest.approx(0.5) and np.isnan(arr[~np.isin(uma, members)]).all()
+    get = lambda goings: bias.analyze(d, bias.Query(place="東京", surface="芝", goings=goings, hit_mode="top3")).result   # noqa: E731
+    heavy = get(("重",))["stride_meta"]["pairs"][0]
+    assert (heavy["a"]["n"], heavy["a"]["o"], heavy["a"]["base_rate"], heavy["a"]["oe"]) == (40, 40.0, pytest.approx(0.5), pytest.approx(2.0))
+    assert (heavy["b"]["n"], heavy["b"]["o"], heavy["b"]["oe"]) == (40, 0.0, pytest.approx(0.0))
+    assert (heavy["ratio"], heavy["verdict"], heavy["cover"]) == (None, "先行寄り", (20, 20))
+    good = get(("良",))["stride_meta"]["pairs"][0]
+    assert (good["a"]["n"], good["a"]["oe"], good["b"]["oe"]) == (80, pytest.approx(0.5), pytest.approx(1.5))
+    assert good["ratio"] == pytest.approx(1 / 3) and good["verdict"] == "瞬発寄り"
+    both = get(("良", "重"))["stride_meta"]["pairs"][0]
+    assert both["ratio"] == pytest.approx(1.0) and both["verdict"] == "拮抗" and both["a"]["n"] == both["b"]["n"] == 120
+    # 素の「1〜3位」の表では、馬番 1（両方 1位）が両方の指数に数えられている（60頭ずつ）。対立軸では 40頭ずつで重ならない
+    r = get(("重",))
+    assert stride_row(r, "先行")["n"] == stride_row(r, "瞬発")["n"] == 60
+    # 主要指数は2つだけなので、相対化はしない（素の O/E で判定）
+    assert r["stride_meta"]["group_oe"] is None and r["stride_meta"]["n_valid"] == 2
+    assert stride_row(r, "先行")["rel_oe"] is None and stride_row(r, "先行")["verdict"] == bias.verdict(stride_row(r, "先行")["oe"])
+    md = bias.to_markdown(bias.analyze(d, bias.Query(place="東京", surface="芝", goings=("重",), hit_mode="top3")))
+    assert "- 主要5指数の全体倍率: —（最低母数を満たす主要指数が 2 個で 3 個に満たないので、相対化せず素の O/E で判定）" in md
+    assert "| 先行 vs 瞬発 | 先行優位 | 40 | 40.0 | 20.00 | 50.0% | 100.0% | 2.00 | 先行寄り | 20/20R |" in md
+    assert "| 先行 vs 瞬発 | 瞬発優位 | 40 | 0.0 | 20.00 | 50.0% | 0.0% | 0.00 |  |  |" in md
+    assert "| 持久 vs 瞬発 | 持久優位 | 0 | 0.0 | 0.00 |  |  |  | 母数不足 | 0/20R |" in md
+
+
+def outside_textarea(text):
+    """画面の HTML から Markdown の textarea の中身を除いたもの（Markdown に同じ文字があっても、画面の確認にならないように）。"""
+    return re.sub(r"<textarea[^>]*>.*?</textarea>", "", text, flags=re.S)
+
+
+def test_page_and_markdown_show_the_group_ratio_relative_oe_and_pair_balance(client, site):
+    w = big_world(site, seed=23, days=14)
+    write_ext_full(w)
+    ready(client)
+    data = bias.STORE.snapshot().data
+    for hit, word in (("bias", "好走数"), ("top3", "3着内")):
+        text = page(client, SEARCH + f"&hit={hit}")
+        body = outside_textarea(text)
+        an = bias.analyze(data, bias.Query(place="東京", surface="芝", goings=bias.GOINGS, hit_mode=hit))
+        r = an.result
+        md = bias.to_markdown(an)
+        assert html.unescape(re.search(r"<textarea[^>]*>(.*?)</textarea>", text, flags=re.S).group(1)) == md
+        tabs = _Tables(body).tables
+        ind_tabs = [tb for tb in tabs if tb[0][0][2] == "指数"]
+        pair_tabs = [tb for tb in tabs if tb[0][0][2] == "対立軸"]
+        assert len(ind_tabs) == 2 and len(pair_tabs) == 2
+        assert body.count("<h2 style=\"margin-top:12px\">対立軸バランス（重複なし：1〜3位かつ相手より上位）</h2>") == 2
+        assert md.count("### 対立軸バランス（重複なし：1〜3位かつ相手より上位）") == 2
+        for key, itab, ptab in zip(("stride", "yasui"), ind_tabs, pair_tabs):
+            meta = r[key + "_meta"]
+            assert meta["relative"] and meta["n_valid"] == 5                    # この世界は主要5指数がそろっている
+            line = f"主要5指数の全体倍率: {bias.fmt(meta['group_oe'], 2)}（{meta['comment']}）"
+            assert line == bias.group_text(meta) and line in body and f"- {line}" in md
+            assert [x for _t, _c, x in itab[0]] == ["指数", "対象頭数", word, "期待値", "普段の率", "今回率", "O/E", "相対O/E", "判定", "データ"]
+            assert len(itab) == 1 + len(r[key])
+            for x, row in zip(r[key], itab[1:]):
+                cells = [c for _t, _c, c in row]
+                name = x["label"] + ("" if x["main"] else "参考")
+                assert cells[0] == name
+                if x["nodata"]:
+                    assert cells[1] == "データなし" and row[1][1] == 8
+                    continue
+                rel = (bias.fmt(x["rel_oe"], 2) + bias.z_text(x["z"])) if x["rel_oe"] is not None else ("—" if x["main"] else "")
+                assert cells[1:9] == [str(x["n"]), bias.fmt(x["o"]), bias.fmt(x["e"], 2), bias.pct(x["base_rate"]),
+                                      bias.pct(x["actual_rate"]), bias.fmt(x["oe"], 2), rel, x["verdict"]]
+                assert x["main"] == (x["rel_oe"] is not None)
+                md_rel = "" if x["rel_oe"] is None else f"{bias.fmt(x['rel_oe'], 2)}（{bias.z_text(x['z'])}）"
+                assert (f"| {x['label']}{'' if x['main'] else '（参考）'} | {x['n']} | {bias.fmt(x['o'])} | {bias.fmt(x['e'], 2)} | "
+                        f"{bias.pct(x['base_rate'])} | {bias.pct(x['actual_rate'])} | {bias.fmt(x['oe'], 2)} | {md_rel} | "
+                        f"{x['verdict']} | {x['cover'][0]}/{x['cover'][1]}R |") in md
+            assert [x for _t, _c, x in ptab[0]] == ["対立軸", "側", "対象頭数", word, "期待値", "普段の率", "今回率", "O/E", "対立判定",
+                                                    "データレース数"]
+            assert len(ptab) == 1 + 2 * len(meta["pairs"])
+            for i, p in enumerate(meta["pairs"]):
+                for j, x in enumerate((p["a"], p["b"])):
+                    cells = [c for _t, _c, c in ptab[1 + 2 * i + j]]
+                    nums = [str(x["n"]), bias.fmt(x["o"]), bias.fmt(x["e"], 2), bias.pct(x["base_rate"]), bias.pct(x["actual_rate"]),
+                            bias.fmt(x["oe"], 2)]
+                    v = bias.pair_verdict_text(p)
+                    cover = f"データあり {p['cover'][0]} R / 全 {p['cover'][1]} R"
+                    assert cells == [p["label"] if j == 0 else "", x["label"]] + nums + ([v, cover] if j == 0 else ["", ""])
+                    assert ("| " + " | ".join([p["label"], x["label"]] + nums
+                                              + ([v, f"{p['cover'][0]}/{p['cover'][1]}R"] if j == 0 else ["", ""])) + " |") in md
+        assert f"| 指数 | 対象頭数 | {word} | 期待値 | 普段の率 | 今回率 | O/E | 相対O/E | 判定 | データ |" in md
+        assert "相対O/E（= O/E ÷ 主要5指数の全体倍率）が 1.15 以上 かつ z が 1.2 以上で 有利、0.85 以下 かつ z が −1.2 以下で 不利" in md
+        # z は相対 O/E と同じセルの中に小さく（z=+1.42 の形）
+        assert re.search(r'<td class="num rel">\d+\.\d\d<span class="zval">z=[+-]\d+\.\d\d</span></td>', body)
+    # ガイド（数値の見方）
+    for line in ("<b>StridePlus・安井式の主要5指数（相対O/E と z）</b>", "<b>相対O/E = O/E ÷ 全体倍率</b>",
+                 "<b>相対O/E が 1.15 以上 かつ z が 1.2 以上 = 有利</b>、<b>0.85 以下 かつ z が −1.2 以下 = 不利</b>、それ以外は平常です",
+                 "最低母数を満たす主要指数が 3 項目に満たないときと、参考指数は、素の O/E で判定します。",
+                 "<b>対立軸バランス</b>: 逆向きの能力の組（先行 vs 瞬発 など）を、「1〜3位 かつ 相手の指数より順位が上」の馬どうしで比べます。",
+                 "<b>A優位の O/E ÷ B優位の O/E</b> が 1.15 以上なら「A寄り」、0.87 以下なら「B寄り」、その間は「拮抗」。"):
+        assert line in body, line
+    # /bias.md も同じ Markdown
+    got = client.get("/bias.md?place=東京&sd=芝&going=良&going=稍&going=重&going=不&hit=top3")
+    assert got.status_code == 200 and got.get_data(as_text=True) == md
+
+
+def test_page_says_when_the_group_cannot_be_made_relative(client, site):
+    """主要指数が2つしか無いデータ（先行・瞬発）では、全体倍率の行に「相対化せず素の O/E で判定」と出し、相対O/E の欄は「—」。"""
+    w = big_world(site)
+    write_ext(w)
+    ready(client)
+    body = outside_textarea(page(client, SEARCH + "&hit=top3"))
+    assert "主要5指数の全体倍率: —（最低母数を満たす主要指数が 2 個で 3 個に満たないので、相対化せず素の O/E で判定）" in body
+    assert "主要5指数の全体倍率: —（最低母数を満たす主要指数が 1 個で 3 個に満たないので、相対化せず素の O/E で判定）" in body
+    tabs = _Tables(body).tables
+    stride = next(tb for tb in tabs if tb[0][0][2] == "指数")
+    row = next(r for r in stride[1:] if r[0][2] == "先行")
+    assert row[7][2] == "—" and 'class="zval"' not in body
+    pair = next(tb for tb in tabs if tb[0][0][2] == "対立軸")
+    assert [r[0][2] for r in pair[1:]] == ["先行 vs 瞬発", "", "持久 vs 瞬発", "", "先行 vs 追走", ""]
+    assert [r[8][2] for r in pair[1:]][2::2] == ["母数不足", "母数不足"]             # データの無い組

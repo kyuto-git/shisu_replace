@@ -164,6 +164,11 @@ def vclass(v: str) -> str:
             "データなし": "v-none"}.get(v, "")
 
 
+def pclass(v: str) -> str:
+    """対立軸バランスの判定の色（◯◯寄り = 強調・母数不足 = 薄く）。"""
+    return "v-lean" if v.endswith("寄り") else vclass(v)
+
+
 def sclass(level: str) -> str:
     """逃げ残りの判定（bias.nige_signal の level）の色。"""
     return {"strong": "v-good v-strong", "signal": "v-good", "short": "v-none"}.get(level, "")
@@ -172,7 +177,9 @@ def sclass(level: str) -> str:
 STYLE = """
 <style>
 .v-good{color:#047857;font-weight:700} .v-bad{color:#b91c1c;font-weight:700} .v-none{color:#94a3b8}
-.v-strong{background:#d1fae5;padding:0 4px}
+.v-strong{background:#d1fae5;padding:0 4px} .v-lean{color:#1d4ed8;font-weight:700}
+.zval{font-size:.82em;color:#64748b;margin-left:4px} .bias-group{margin:2px 0 6px}
+table.pair tr.pair-first td{border-top:2px solid #cbd5e1}
 tr.relaxed td{color:#6b7280;background:#f3f4f6}
 .bias-in{width:5.5em} .bias-sec{margin-top:10px}
 .bias-two{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px}
@@ -197,6 +204,9 @@ EMPTY_BODY = STYLE + """
 BODY = STYLE + """
 {% macro oe_head(first, extra='') %}<thead><tr><th>{{ first }}</th><th class="num">対象頭数</th><th class="num">{{ hit_word }}</th><th class="num">期待値</th><th class="num">普段の率</th><th class="num">今回率</th><th class="num">O/E</th><th>判定</th>{% if extra %}<th>{{ extra }}</th>{% endif %}</tr></thead>{% endmacro %}
 {% macro oe_cells(r) %}<td class="num">{{ r.n }}</td><td class="num">{{ fmt(r.o) }}</td><td class="num">{{ fmt(r.e, 2) }}</td><td class="num muted">{{ pct(r.base_rate) }}</td><td class="num">{{ pct(r.actual_rate) }}</td><td class="num">{{ fmt(r.oe, 2) }}</td><td class="{{ vclass(r.verdict) }}">{{ r.verdict }}</td>{% endmacro %}
+{% macro ind_head(first, extra='') %}<thead><tr><th>{{ first }}</th><th class="num">対象頭数</th><th class="num">{{ hit_word }}</th><th class="num">期待値</th><th class="num">普段の率</th><th class="num">今回率</th><th class="num">O/E</th><th class="num">相対O/E</th><th>判定</th>{% if extra %}<th>{{ extra }}</th>{% endif %}</tr></thead>{% endmacro %}
+{% macro ind_cells(r) %}<td class="num">{{ r.n }}</td><td class="num">{{ fmt(r.o) }}</td><td class="num">{{ fmt(r.e, 2) }}</td><td class="num muted">{{ pct(r.base_rate) }}</td><td class="num">{{ pct(r.actual_rate) }}</td><td class="num">{{ fmt(r.oe, 2) }}</td><td class="num rel">{% if r.rel_oe is not none %}{{ fmt(r.rel_oe, 2) }}{% if r.z is not none %}<span class="zval">{{ z_text(r.z) }}</span>{% endif %}{% elif r.main %}—{% endif %}</td><td class="{{ vclass(r.verdict) }}">{{ r.verdict }}</td>{% endmacro %}
+{% macro pair_cells(r) %}<td>{{ r.label }}</td><td class="num">{{ r.n }}</td><td class="num">{{ fmt(r.o) }}</td><td class="num">{{ fmt(r.e, 2) }}</td><td class="num muted">{{ pct(r.base_rate) }}</td><td class="num">{{ pct(r.actual_rate) }}</td><td class="num">{{ fmt(r.oe, 2) }}</td>{% endmacro %}
 <div class="card"><h1>データ</h1>
 <div class="muted">基本CSV {{ info.bases|join('・') }}：{{ info.rows }} 頭・{{ info.races }} レース（{{ info.dates[0] }}〜{{ info.dates[1] }}。取消・除外・障害を除く。人気の分かる馬 {{ info.get('pop', 0) }} 頭）
 ／クッション値 {{ info.marks.cushion }}R・含水率 {{ info.marks.moist }}R・風速 {{ info.weather.wind }}R・気温 {{ info.weather.temp }}R・降水量 {{ info.weather.precip }}R</div>
@@ -263,6 +273,14 @@ BODY = STYLE + """
 「差しバイアス発生レース」は、集計したレースのうち4角の位置が決まるレース（対象）と、そのうち差しバイアス成立のレースの数です（好走の定義に依りません）。</li>
 <li><b>逃げ残りチェック</b>: 逃げ（脚質が逃げ）と 先行（逃げ除く前）（4角「前」で脚質が逃げでない馬）の O/E を比べます。逃げが有利（{{ oe_high }} 以上）で先行が平常以下なら「逃げ残り馬場傾向（逃げだけ残る）」、先行が不利（{{ oe_low }} 以下）なら強シグナル。
 クラス層別（下級／上級）とペース別（レース印３ の S系・M・H系。無ければ race_marks/ の pace*.csv）の内訳を別々に出すので、「Sペースだから残っただけか、M〜Hペースでも残る本物の逃げ残り馬場か」を見分けられます。普段の率もそれぞれの内訳の条件（芝ダ × クラス層・芝ダ × ペース）の実績です。</li>
+<li><b>StridePlus・安井式の主要5指数（相対O/E と z）</b>: 指数の1〜3位どうしは同じ馬が重なるので、強い馬が順当に走った開催では5項目の O/E がそろって上がります。
+そこで、最低母数を満たす主要指数の O/E の平均を<b>全体倍率</b>とし（{{ group_min }} 項目以上あるとき）、各項目は <b>相対O/E = O/E ÷ 全体倍率</b> で見ます。
+全体倍率が {{ oe_high }} 以上なら「上位勢が好走しやすい開催」、{{ oe_low }} 以下なら「波乱寄り・上位勢が不振」。
+<b>z</b> は、全体倍率で底上げした普段の率から見て、その項目の好走数が偶然のブレ（標準偏差）の何個ぶん離れているか（重みつき）。
+<b>相対O/E が {{ oe_high }} 以上 かつ z が {{ g(z_min) }} 以上 = 有利</b>、<b>{{ oe_low }} 以下 かつ z が −{{ g(z_min) }} 以下 = 不利</b>、それ以外は平常です
+（全体が底上げされただけの項目・件数が少なくて差が偶然の範囲の項目は平常のまま）。最低母数を満たす主要指数が {{ group_min }} 項目に満たないときと、参考指数は、素の O/E で判定します。</li>
+<li><b>対立軸バランス</b>: 逆向きの能力の組（先行 vs 瞬発 など）を、「1〜3位 かつ 相手の指数より順位が上」の馬どうしで比べます。1頭はどちらか片方にしか入らない（同順位はどちらにも入れない）ので、
+両方の指数が上位の馬で両側が同時に上がることがありません。<b>A優位の O/E ÷ B優位の O/E</b> が {{ oe_high }} 以上なら「A寄り」、{{ fmt(1 / oe_high, 2) }} 以下なら「B寄り」、その間は「拮抗」。普段の率は、それぞれの側の馬の全期間の実績です。</li>
 <li><b>最低母数（対象頭数／期待好走数）</b>: サンプルが少ないことによる偶然のブレを防ぐ足切り。高くするほど信頼度が上がり、表示される組は減ります。
 該当レースが少ない（数R程度）と掛け合わせや血統は足切りで少なくなるので、距離帯を「全体」にするか条件を緩めて 15〜30R 以上集めるのが目安です。</li>
 <li><b>掛け合わせ（2軸）の上位・下位の件数</b>: 最低母数を満たした組が多いとき、O/E の上位 N 件・下位 N 件だけを抜き出す表示の上限です（集計そのものには影響しません）。</li>
@@ -341,11 +359,19 @@ document.getElementById('mdcopy').addEventListener('click', function () {
 </div>
 
 {% for title, key in (('2. StridePlus（各指数の順位1〜3位の馬）', 'stride'), ('3. 安井式（各指数の順位1〜3位の馬）', 'yasui')) %}
+{% set meta = r[key ~ '_meta'] %}
 <div class="card"><h1>{{ title }}</h1>
-<table>{{ oe_head('指数', 'データ') }}<tbody>
+<div class="bias-group">{{ group_text(meta) }}
+<span class="muted">主要5指数の判定 = 相対O/E（O/E ÷ 全体倍率）が {{ oe_high }} 以上 かつ z が {{ g(z_min) }} 以上で 有利、{{ oe_low }} 以下 かつ z が −{{ g(z_min) }} 以下で 不利。参考指数は素の O/E</span></div>
+<table class="ind">{{ ind_head('指数', 'データ') }}<tbody>
 {% for x in r[key] %}<tr><td>{{ x.label }}{% if not x.main %}<span class="tag">参考</span>{% endif %}</td>
-{% if x.nodata %}<td colspan="7" class="v-none">データなし</td>{% else %}{{ oe_cells(x) }}{% endif %}
-<td class="muted">データあり {{ x.cover[0] }} R / 全 {{ x.cover[1] }} R</td></tr>{% endfor %}</tbody></table></div>
+{% if x.nodata %}<td colspan="8" class="v-none">データなし</td>{% else %}{{ ind_cells(x) }}{% endif %}
+<td class="muted">データあり {{ x.cover[0] }} R / 全 {{ x.cover[1] }} R</td></tr>{% endfor %}</tbody></table>
+<h2 style="margin-top:12px">{{ pair_title }}</h2>
+<div class="muted">2つの指数の順位が両方ある馬を、「A優位 = A が1〜3位 かつ A の順位が B より上」「B優位 = その逆」に分けます（同順位はどちらにも入れないので、1頭が両側に入ることはありません）。
+対立判定 = A優位の O/E ÷ B優位の O/E が {{ oe_high }} 以上なら A寄り・{{ fmt(1 / oe_high, 2) }} 以下なら B寄り・その間は 拮抗</div>
+<table class="pair"><thead><tr><th>対立軸</th><th>側</th><th class="num">対象頭数</th><th class="num">{{ hit_word }}</th><th class="num">期待値</th><th class="num">普段の率</th><th class="num">今回率</th><th class="num">O/E</th><th>対立判定</th><th>データレース数</th></tr></thead><tbody>
+{% for p in meta.pairs %}{% for x in (p.a, p.b) %}<tr{% if loop.first %} class="pair-first"{% endif %}><td>{{ p.label if loop.first else '' }}</td>{{ pair_cells(x) }}<td class="{{ pclass(p.verdict) if loop.first else '' }}">{{ pair_verdict_text(p) if loop.first else '' }}</td><td class="muted">{% if loop.first %}データあり {{ p.cover[0] }} R / 全 {{ p.cover[1] }} R{% endif %}</td></tr>{% endfor %}{% endfor %}</tbody></table></div>
 {% endfor %}
 
 <div class="card"><h1>4. 騎手（象限・縦軸3値）</h1>
@@ -426,7 +452,9 @@ def make_blueprint(render) -> Blueprint:
                       relax_max=bias.RELAX_MAX_DAYS, oe_high=bias.OE_HIGH, oe_low=bias.OE_LOW, pct=bias.pct,
                       hit_modes=bias.HIT_MODES, hit_labels=bias.HIT_LABELS, hit_descriptions=bias.HIT_DESCRIPTIONS,
                       hit_word=bias.hit_word(an.result["hit_mode"] if an is not None and an.result else q.mode_hit),
-                      base_min=int(bias.BASELINE_MIN_N), sclass=sclass, sashi_text=bias.sashi_text,
+                      base_min=int(bias.BASELINE_MIN_N), sclass=sclass, sashi_text=bias.sashi_text, pclass=pclass,
+                      z_text=bias.z_text, z_min=bias.IND_Z_MIN, group_min=bias.IND_GROUP_MIN, group_text=bias.group_text,
+                      pair_title=bias.PAIR_TITLE, pair_verdict_text=bias.pair_verdict_text,
                       defaults={"day_tol": bias.DAY_TOL, "cushion_tol": bias.CUSHION_TOL, "moist_turf": bias.MOIST_TOL["芝"],
                                 "moist_dirt": bias.MOIST_TOL["ダ"], "temp": bias.TEMP_MARGIN, "wind": bias.WIND_MARGIN,
                                 "calm": bias.CALM_WIND})
