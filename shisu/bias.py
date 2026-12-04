@@ -98,6 +98,11 @@ STRIDE_REF = ("SAV", "ST指数", "仕上り", "展開", "合計値")
 YASUI_MAIN = ("安井_スピード", "安井_スタミナ", "安井_パワー", "安井_根性", "安井_賢さ")
 YASUI_REF = ("安井_ランク", "安井_体力", "安井_やる気")
 INDICATORS = STRIDE_MAIN + STRIDE_REF + YASUI_MAIN + YASUI_REF
+# 対立軸（逆向きの能力の組）。各組 (A, B) を「1〜3位 かつ 相手より上位」の重なりの無い2つの側に分けて比べる（pair_masks）
+STRIDE_PAIRS = (("先行", "瞬発"), ("持久", "瞬発"), ("先行", "追走"))
+YASUI_PAIRS = (("安井_スピード", "安井_スタミナ"), ("安井_スタミナ", "安井_根性"), ("安井_スピード", "安井_パワー"))
+PAIRS = STRIDE_PAIRS + YASUI_PAIRS
+PAIR_TITLE = "対立軸バランス（重複なし：1〜3位かつ相手より上位）"
 RANK_PREFIX = "r_"
 TOP_RANK = 3                   # 「1〜3位（同率含む）」= 順位 ≤ 3
 QUADRANTS = ("技術", "支配", "悠々自適", "脳筋")
@@ -131,6 +136,8 @@ TRIPLE_MAX = 30                # 3軸は、満たした組がこれを超えた�
 TRIPLE_SIDE = 15
 OE_HIGH = 1.15
 OE_LOW = 0.85
+IND_Z_MIN = 1.2                # 主要5指数の「有利／不利」に要る重みつき z 値の絶対値（相対 O/E の閾値は OE_HIGH・OE_LOW）
+IND_GROUP_MIN = 3              # 主要5指数のうち最低母数を満たす指数がこの数以上あれば、その平均（全体倍率）で相対化する
 RULE7_FRONT = 0.70
 RULE7_BACK = 0.30
 WAKU_MIN_HEADS = 12
@@ -168,6 +175,26 @@ BASE_WANTED = frozenset({RID, "レースID(旧)", "レースID(新/馬番無)", 
                          "クラス名", "クラス", "着順", "人気", "単勝人気", "枠番", "枠", "馬番", "騎手", "4角", "4角通過", "通過4",
                          "コース区分", "仮柵", "脚質", "レース印3",          # レース印３ は見出しの NFKC で レース印3
                          "父タイプ名", "母父タイプ名", "トラックコード(JV)"})
+
+
+def short_name(indicator: str) -> str:
+    """対立軸の表・判定の文言に使う指数の名前（安井式は 安井_ を付けない: 安井_スピード → スピード）。"""
+    return indicator[3:] if indicator.startswith("安井_") else indicator
+
+
+def pair_key(a: str, b: str) -> str:
+    """対立軸の「a 優位」の側の普段の好走率の軸の名前（Baselines.b・select の b_ 列）。"""
+    return f"pair:{a}>{b}"
+
+
+def pair_masks(rank_a, rank_b) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """対立軸 (A, B) の重なりの無い2つの側: (両方の順位がある馬, A優位, B優位)。
+    A優位 = A の順位が TOP_RANK 以内 かつ A の順位 < B の順位。B優位はその逆。同順位はどちらにも入れない
+    （rA < rB と rB < rA は同時に成り立たないので、1頭が両側に入ることは無い）。"""
+    ra, rb = np.asarray(rank_a, dtype=float), np.asarray(rank_b, dtype=float)
+    with np.errstate(invalid="ignore"):
+        both = ~np.isnan(ra) & ~np.isnan(rb)
+        return both, both & (ra <= TOP_RANK) & (ra < rb), both & (rb <= TOP_RANK) & (rb < ra)
 
 
 def rank_col(indicator: str) -> str:
@@ -906,8 +933,9 @@ def _chain_rates(levels: list[np.ndarray], y: np.ndarray, pop: np.ndarray, defin
 class Baselines:
     """好走の定義（mode）と母集団（新馬を含めるか）ごとの普段の好走率。Prepared が1回だけ作って持つ。
     b[軸] = 各馬の、その馬の軸の値のセルの普段の好走率（全行ぶん。軸の値が無い馬は NaN）。軸 = pos3（4角位置帯 前/中/後。掛け合わせの
-    脚質も同じ）・waku・quad・vert・sire・bms・top:{指数}（その指数の1〜3位）・nige／nige_tier／nige_pace（逃げ残りチェックの
-    逃げ・先行（逃げ除く前）の、全体・クラス層別・ペース別のセル）。p_all = 同じ芝ダ・頭数帯の全馬の好走率。
+    脚質も同じ）・waku・quad・vert・sire・bms・top:{指数}（その指数の1〜3位）・pair:{A}>{B}（対立軸の「A優位」の側。PAIRS の
+    6組 × 2側）・nige／nige_tier／nige_pace（逃げ残りチェックの逃げ・先行（逃げ除く前）の、全体・クラス層別・ペース別のセル）。
+    p_all = 同じ芝ダ・頭数帯の全馬の好走率。
     cross[組の名前] = (文脈の種類 "s"（芝ダ）/ "ps"（場所 × 芝ダ）, 文脈ごとの好走率, 文脈ごとの頭数)。"""
     mode: str
     include_shinba: bool
@@ -1060,6 +1088,10 @@ class Prepared:
             self.labels[key] = names
         with np.errstate(invalid="ignore"):
             self.top = {ind: df[rank_col(ind)].to_numpy(dtype=float) <= TOP_RANK for ind in INDICATORS}
+        self.pair: dict[str, np.ndarray] = {}        # 対立軸の各側（pair:{A}>{B}）に入る馬
+        for pa, pb in PAIRS:
+            _both, m_a, m_b = pair_masks(df[rank_col(pa)].to_numpy(dtype=float), df[rank_col(pb)].to_numpy(dtype=float))
+            self.pair[pair_key(pa, pb)], self.pair[pair_key(pb, pa)] = m_a, m_b
         self.shinba = df["cls"].astype(object).to_numpy() == "新馬"
         p3 = df["p3"].to_numpy(dtype=float)
         hit_bias = bias_hits(df["fin"].to_numpy(dtype=float), df["pop"].to_numpy(dtype=float), c4, self.horse_race, n)
@@ -1084,7 +1116,7 @@ class Prepared:
           逃げ残りチェック（逃げ／先行（逃げ除く前））: 全体 = 4角位置帯と同じ順。クラス層別 = (芝ダ, クラス層) → 芝ダ（その区分）
             → 芝ダの全馬。ペース別 = (芝ダ, ペース S系/M/H系) → 芝ダ（その区分） → 芝ダの全馬
           枠（内/中/外。12頭立て以上）: (場所, 芝ダ) → 芝ダ（その枠帯） → 芝ダの全馬
-          指数の1〜3位・騎手の象限・縦軸3値: (芝ダ, 頭数帯) → 芝ダ（その区分） → 芝ダの全馬
+          指数の1〜3位・対立軸の各側（pair:{A}>{B}）・騎手の象限・縦軸3値: (芝ダ, 頭数帯) → 芝ダ（その区分） → 芝ダの全馬
           父タイプ名・母父タイプ名: 芝ダ（その系統） → 芝ダの全馬
           掛け合わせ: 文脈（芝ダ。枠×脚質の2軸は 場所 × 芝ダ）× その組。頭数の足りない組は、集計のときに各馬の単一軸の率から
           独立近似 min(1, p_all × Π(p_k / p_all))（p_all = 同じ芝ダ・頭数帯の全馬の好走率）"""
@@ -1109,6 +1141,9 @@ class Prepared:
         for ind in INDICATORS:
             t = (np.where(self.top[ind], 0, -1).astype(np.int64), 1)
             b["top:" + ind] = _chain_rates([_cc(s, hb, t), _cc(s, t), all_s], y, pop, self.top[ind], min_n)
+        for key, side in self.pair.items():
+            t = (np.where(side, 0, -1).astype(np.int64), 1)
+            b[key] = _chain_rates([_cc(s, hb, t), _cc(s, t), all_s], y, pop, side, min_n)
         p_all = _chain_rates([_cc(s, hb)], y, pop, self.c_hb >= 0, 0)
         return Baselines(hit_mode, include_shinba, min_n, b, p_all, self._cross_tables(y, pop))
 
@@ -1656,6 +1691,47 @@ def verdict(oe: float | None) -> str:
     return "平常"
 
 
+def relative_verdict(rel_oe: float | None, z: float | None) -> str:
+    """主要5指数の判定（全体倍率で相対化できたとき）: 相対 O/E が OE_HIGH 以上 かつ z が IND_Z_MIN 以上なら 有利、
+    相対 O/E が OE_LOW 以下 かつ z が −IND_Z_MIN 以下なら 不利、それ以外は 平常。"""
+    if rel_oe is None or z is None:
+        return "平常"
+    if rel_oe >= OE_HIGH - EPS and z >= IND_Z_MIN - EPS:
+        return "有利"
+    if rel_oe <= OE_LOW + EPS and z <= -IND_Z_MIN + EPS:
+        return "不利"
+    return "平常"
+
+
+def pair_verdict(a_name: str, b_name: str, row_a: dict, row_b: dict) -> tuple[float | None, str]:
+    """対立軸 (A, B) の (比 = A優位の O/E ÷ B優位の O/E, 判定)。片方でも最低母数に届かなければ 母数不足。
+    比が OE_HIGH 以上 → 「A寄り」・1/OE_HIGH 以下 → 「B寄り」・その間 → 拮抗。
+    B優位の O/E が 0 のとき（比を出せない）: A優位の O/E が正なら「A寄り」・両方 0 なら 拮抗。名前は short_name。"""
+    if not row_a["ok"] or not row_b["ok"] or row_a["oe"] is None or row_b["oe"] is None:
+        return None, "母数不足"
+    oe_a, oe_b = row_a["oe"], row_b["oe"]
+    lean_a, lean_b = f"{short_name(a_name)}寄り", f"{short_name(b_name)}寄り"
+    if oe_b <= 0:
+        return None, lean_a if oe_a > 0 else "拮抗"
+    ratio = oe_a / oe_b
+    if ratio >= OE_HIGH - EPS:
+        return ratio, lean_a
+    if ratio <= (1.0 / OE_HIGH) + EPS:
+        return ratio, lean_b
+    return ratio, "拮抗"
+
+
+def group_comment(group_oe: float | None) -> str:
+    """主要5指数の全体倍率の読み方（画面・Markdown の1行サマリの括弧の中）。"""
+    if group_oe is None:
+        return ""
+    if group_oe >= OE_HIGH - EPS:
+        return "上位勢が好走しやすい開催"
+    if group_oe <= OE_LOW + EPS:
+        return "波乱寄り・上位勢が不振"
+    return "普段どおり"
+
+
 class _Arrays:
     """集計に使う配列（選んだ馬ごと）。select が足した列（y・valid・b_…）があればそれを使い、無ければ（その列の無い表）
     従来どおり 3着以内・全馬が対象・ランダムの基準 min(3, 頭数)/頭数 で数える。"""
@@ -1737,6 +1813,22 @@ class _Arrays:
 
     def has_rank(self, indicator: str) -> np.ndarray:
         return ~np.isnan(self.sel[rank_col(indicator)].to_numpy(dtype=float))
+
+    def zscore(self, mask: np.ndarray, b: np.ndarray, factor: float) -> float:
+        """重みつきの z 値: 各馬の普段の好走率を全体倍率 factor で底上げした率 p = clip(b × factor, 0, 1) を「この開催の
+        普段」と見て、好走数 O = Σ w×好走 が、期待 Σ w×p から標準偏差 √(Σ w²×p×(1−p)) の何個ぶん離れているか。
+        対象 = mask かつ valid かつ b のある馬。分散が 0 以下なら 0.0。"""
+        m = mask & self.valid & ~np.isnan(b)
+        w = self.w[m]
+        p_adj = np.clip(b[m] * factor, 0.0, 1.0)
+        e_adj = float(np.sum(w * p_adj))
+        var = float(np.sum((w ** 2) * p_adj * (1.0 - p_adj)))
+        o = float(self.wy[m].sum())
+        return (o - e_adj) / math.sqrt(var) if var > 0 else 0.0
+
+    def pair(self, ind_a: str, ind_b: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """対立軸 (A, B) の (両方の順位がある馬, A優位, B優位)。"""
+        return pair_masks(self.sel[rank_col(ind_a)].to_numpy(dtype=float), self.sel[rank_col(ind_b)].to_numpy(dtype=float))
 
     def cross_b(self, label: str, parts: list[tuple[str, np.ndarray, str]]) -> np.ndarray:
         """掛け合わせの組の、各馬の普段の好走率: 全期間の (文脈, その組) の頭数が BASELINE_MIN_N 以上ならその率、足りなければ
@@ -1866,7 +1958,11 @@ def aggregate(sel: pd.DataFrame, min_n: float = MIN_N, min_e: float = MIN_E, top
     """選んだ馬（select の結果）の O/E。indicators = データのある指数（None なら列に値のあるもの）。
     base = 普段の好走率（Prepared.baselines。掛け合わせの組の率に使う。無ければ掛け合わせは単一軸からの独立近似）。
     各行: n（対象頭数）・o（重みつきの好走数）・e（重みつきの期待値 Σ w×b）・e_raw（Σ b。最低母数の判定用）・oe・
-    base_rate（普段の率 Σ w×b / Σ w）・actual_rate（今回率 Σ w×好走 / Σ w）・ok・verdict。"""
+    base_rate（普段の率 Σ w×b / Σ w）・actual_rate（今回率 Σ w×好走 / Σ w）・ok・verdict。
+    stride・yasui の各行には rel_oe（相対 O/E = oe ÷ 全体倍率）・z（重みつき z 値）も（主要5指数で相対化できたときだけ値。
+    ほかは None）。stride_meta・yasui_meta = {group_oe（主要5指数の全体倍率。最低母数を満たす主要指数の O/E の単純平均。
+    IND_GROUP_MIN 個に満たなければ None）, n_valid（その個数）, relative（相対化したか）, comment, pairs（対立軸バランス）}。
+    主要5指数の verdict は、相対化できたら相対 O/E と z（relative_verdict）、できなければ素の O/E。参考指数はいつも素の O/E。"""
     a = _Arrays(sel, min_n, min_e, base)
     have = set(INDICATORS if indicators is None else indicators)
     out: dict = {"n_horses": int(len(sel)), "n_races": a.n_races, "n_days": int(sel["date"].nunique()), "min_n": min_n,
@@ -1894,9 +1990,46 @@ def aggregate(sel: pd.DataFrame, min_n: float = MIN_N, min_e: float = MIN_E, top
             r = a.row(name, a.top(name), a.bcol("top:" + name))
             r.update(main=main, nodata=False, cover=cover)
             rows.append(r)
+        for r in rows:
+            r.update(rel_oe=None, z=None)
         return rows
-    out["stride"] = ind_rows(STRIDE_MAIN, True) + ind_rows(STRIDE_REF, False)
-    out["yasui"] = ind_rows(YASUI_MAIN, True) + ind_rows(YASUI_REF, False)
+
+    def relativize(rows: list[dict]) -> dict:
+        """主要5指数の行に rel_oe・z を足し、判定を相対 O/E ＋ z に替える。戻り値 = グループの情報。"""
+        valid = [r for r in rows if r["ok"] and r["oe"] is not None]
+        group = math.fsum(r["oe"] for r in valid) / len(valid) if len(valid) >= IND_GROUP_MIN else None
+        relative = group is not None and group > 0          # 全体倍率が 0（全部の指数が好走 0）のときは相対化できない
+        if relative:
+            for r in rows:
+                if r["nodata"] or r["oe"] is None:
+                    continue
+                r["rel_oe"] = r["oe"] / group
+                r["z"] = a.zscore(a.top(r["label"]), a.bcol("top:" + r["label"]), group)
+                if r["ok"]:
+                    r["verdict"] = relative_verdict(r["rel_oe"], r["z"])
+        return {"group_oe": group, "n_valid": len(valid), "relative": bool(relative), "comment": group_comment(group)}
+
+    def pair_rows(pairs: Iterable[tuple[str, str]]) -> list[dict]:
+        """対立軸バランス: 各組の「A優位」「B優位」の O/E と、その比の判定。"""
+        got = []
+        for pa, pb in pairs:
+            if pa in have and pb in have:
+                both, m_a, m_b = a.pair(pa, pb)
+            else:                   # データの無い指数の組は、順位の列を読まずに 0 頭（ind_rows と同じ扱い）
+                both, m_a, m_b = (np.zeros(len(a.w), dtype=bool),) * 3
+            sa, sb = short_name(pa), short_name(pb)
+            row_a = a.row(f"{sa}優位", m_a, a.bcol(pair_key(pa, pb)))
+            row_b = a.row(f"{sb}優位", m_b, a.bcol(pair_key(pb, pa)))
+            ratio, v = pair_verdict(pa, pb, row_a, row_b)
+            got.append({"a_name": pa, "b_name": pb, "label": f"{sa} vs {sb}", "a": row_a, "b": row_b,
+                        "cover": (a.races_of(both), a.n_races), "ratio": ratio, "verdict": v})
+        return got
+    for key, main, ref, pairs in (("stride", STRIDE_MAIN, STRIDE_REF, STRIDE_PAIRS), ("yasui", YASUI_MAIN, YASUI_REF, YASUI_PAIRS)):
+        main_rows = ind_rows(main, True)
+        meta = relativize(main_rows)
+        meta["pairs"] = pair_rows(pairs)
+        out[key] = main_rows + ind_rows(ref, False)
+        out[key + "_meta"] = meta
     out["jockey"] = {"quad": _groups(a, a.quad, "quad", only_ok=False, order=QUADRANTS),
                      "vert": _groups(a, a.vert, "vert", only_ok=False),
                      "cover": (a.races_of(a.quad != ""), a.n_races), "note": matrix_note}
@@ -2008,6 +2141,79 @@ def _oe_cells(r: dict) -> list[str]:
             r["verdict"]]
 
 
+def ind_head(hit_mode: str) -> list[str]:
+    """StridePlus・安井式の表の列（O/E の右隣に 相対O/E）。"""
+    h = oe_head(hit_mode)
+    return h[:-1] + ["相対O/E"] + h[-1:]
+
+
+def z_text(z) -> str:
+    """z 値の表示（z=+1.42。None は ""）。小数2桁に丸めて 0 になる値は、負の側の丸め誤差（−1e-15 など）でも z=+0.00
+    （「z=-0.00」は出さない。判定は丸める前の z で決めるので変わらない）。"""
+    if z is None:
+        return ""
+    try:
+        f = float(z)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(f):
+        return ""
+    return f"z={round(f, 2) + 0.0:+.2f}"
+
+
+def rel_text(r: dict) -> str:
+    """相対 O/E のセル（Markdown）: 1.21（z=+1.42）。相対化していない行（参考指数・全体倍率なし）は ""。"""
+    if r.get("rel_oe") is None:
+        return ""
+    z = z_text(r.get("z"))
+    return fmt(r["rel_oe"], 2) + (f"（{z}）" if z else "")
+
+
+def _ind_cells(r: dict) -> list[str]:
+    c = _oe_cells(r)
+    return c[:-1] + [rel_text(r)] + c[-1:]
+
+
+def group_text(meta: dict) -> str:
+    """「主要5指数の全体倍率: 1.38（上位勢が好走しやすい開催）」。全体倍率が無いとき（最低母数を満たす主要指数が
+    IND_GROUP_MIN 個に満たない）は、その旨。"""
+    if meta.get("group_oe") is None:
+        return (f"主要5指数の全体倍率: —（最低母数を満たす主要指数が {meta.get('n_valid', 0)} 個で {IND_GROUP_MIN} 個に満たないので、"
+                "相対化せず素の O/E で判定）")
+    text = f"主要5指数の全体倍率: {fmt(meta['group_oe'], 2)}（{meta.get('comment') or group_comment(meta['group_oe'])}）"
+    return text if meta.get("relative", True) else text + "（全体倍率が 0 なので相対化せず素の O/E で判定）"
+
+
+def pair_head(hit_mode: str) -> list[str]:
+    """対立軸バランスの表の列。"""
+    return ["対立軸", "側"] + oe_head(hit_mode)[:-1] + ["対立判定", "データレース数"]
+
+
+def pair_low_text() -> str:
+    """対立判定の「B寄り」の境目の書き方: 0.87（1÷1.15）。境目は 1/OE_HIGH = 0.8696… で、小数2桁に丸めた 0.87 そのものではない
+    （比 0.87 は 拮抗）ので、説明の文には式も添える。"""
+    return f"{fmt(1.0 / OE_HIGH, 2)}（1÷{OE_HIGH}）"
+
+
+def pair_verdict_text(p: dict) -> str:
+    """対立判定のセル: 先行寄り（比 1.32）。比を出せないときは判定だけ。"""
+    return p["verdict"] + ("" if p.get("ratio") is None else f"（比 {fmt(p['ratio'], 2)}）")
+
+
+def pair_markdown(pairs: list[dict], hit_mode: str) -> list[str]:
+    """対立軸バランスの節（Markdown）。判定とデータレース数は各組の1行目に。"""
+    L = ["", f"### {PAIR_TITLE}"]
+    rows = []
+    for p in pairs:
+        cover = f"{p['cover'][0]}/{p['cover'][1]}R"
+        for i, x in enumerate((p["a"], p["b"])):
+            rows.append([p["label"], x["label"]] + _oe_cells(x)[:-1] + ([pair_verdict_text(p), cover] if i == 0 else ["", ""]))
+    L += _md_table(pair_head(hit_mode), rows)
+    L.append(f"（各組の2つの指数の順位が両方ある馬が対象。A優位 = A が1〜3位 かつ A の順位 < B の順位（同順位はどちらにも入れない）。"
+             f"比 = A優位の O/E ÷ B優位の O/E。{OE_HIGH} 以上 = A寄り・{pair_low_text()} 以下 = B寄り・その間 = 拮抗）")
+    return L
+
+
 OE_HEAD = oe_head("bias")
 MD_MAX_DAYS = 30               # Markdown に並べる採用日の数の上限（超えたぶんは日数とレース数だけ）
 
@@ -2057,6 +2263,9 @@ def to_markdown(an: Analysis) -> str:
     L.append(f"- O/E = Σ(重み×好走) ÷ Σ(重み×普段の好走率)。普段の好走率 = 過去全期間の同じ条件（同じ芝ダ・頭数帯、枠・4角は同じ場所）"
              f"の実績。1.00 = 普段どおり・{OE_HIGH} 以上 = 有利・{OE_LOW} 以下 = 不利。"
              f"最低母数: 対象頭数 {fmt_g(q.min_n)}・期待好走数 {fmt_g(q.min_e)}（満たさない行は 母数不足）")
+    L.append(f"- StridePlus・安井式の主要5指数は、相対O/E（= O/E ÷ 主要5指数の全体倍率）が {OE_HIGH} 以上 かつ z が "
+             f"{fmt_g(IND_Z_MIN)} 以上で 有利、{OE_LOW} 以下 かつ z が −{fmt_g(IND_Z_MIN)} 以下で 不利（全体倍率 = 最低母数を満たす"
+             f"主要指数の O/E の平均。{IND_GROUP_MIN} 個に満たなければ素の O/E で判定）。参考指数は素の O/E で判定")
     for n in res.notes:
         L.append(f"- 注意: {n}")
     picked = [d for d in res.days if d.checked]
@@ -2103,12 +2312,17 @@ def to_markdown(an: Analysis) -> str:
         if not rows:
             L.append("データなし")
             continue
-        L += _md_table(["指数"] + head + ["データ"],
-                       [[x["label"] + ("" if x["main"] else "（参考）")] + _oe_cells(x) + [f"{x['cover'][0]}/{x['cover'][1]}R"]
+        meta = r.get(key + "_meta") or {}
+        if meta:
+            L.append(f"- {group_text(meta)}")
+        L += _md_table(["指数"] + ind_head(hm) + ["データ"],
+                       [[x["label"] + ("" if x["main"] else "（参考）")] + _ind_cells(x) + [f"{x['cover'][0]}/{x['cover'][1]}R"]
                         for x in rows])
         none = [x["label"] for x in r[key] if x["nodata"]]
         if none:
             L.append("データなし: " + "・".join(none))
+        if meta.get("pairs"):
+            L += pair_markdown(meta["pairs"], hm)
 
     L += ["", "## 騎手（象限・縦軸3値）"]
     j = r["jockey"]
@@ -2149,4 +2363,7 @@ __all__ = ["VERSION", "CACHE_FILE", "CACHE_META", "INDICATORS", "STRIDE_MAIN", "
            "parse_weather_value", "parse_weather_text", "split_color", "weather_kind_of", "load_jockey_matrix", "verdict",
            "similarity", "wind_limits", "rank_col", "all_columns", "fmt", "fmt_g", "pct", "HIT_MODES", "HIT_LABELS",
            "HIT_DESCRIPTIONS", "BASELINE_MIN_N", "HEAD_BANDS", "Baselines", "bias_hits", "head_band_codes",
-           "oe_head", "hit_word", "CROSS2", "CROSS3", "cross_context", "quad_values"]
+           "oe_head", "hit_word", "CROSS2", "CROSS3", "cross_context", "quad_values", "STRIDE_PAIRS", "YASUI_PAIRS", "PAIRS",
+           "PAIR_TITLE", "IND_Z_MIN", "IND_GROUP_MIN", "short_name", "pair_key", "pair_masks", "pair_verdict",
+           "relative_verdict", "group_comment", "group_text", "ind_head", "pair_head", "pair_verdict_text", "pair_markdown",
+           "rel_text", "z_text", "pair_low_text"]
