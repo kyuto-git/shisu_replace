@@ -839,7 +839,8 @@ def test_barrel_rate_and_the_wedge_order_ignore_text_that_sqlite_does_not_read_a
 
 
 def test_barrel_rate_reuses_the_covering_index_query_and_the_parameter_limit_counts_it(xdb, tmp_path, monkeypatch):
-    """バレル率は、馬ごとの平均の集計に1列足して数える（問い合わせは2本のまま）。その集計は集計用の索引だけで（行の本体を読まない）。
+    """バレル率は、馬ごとの平均の集計に1列足して数える（問い合わせは2本のまま）。その集計は集計用の索引だけで（行の本体を読まない。
+    パターンで絞ったときは family が索引に無いので行の本体も読む: 列を足す前と同じ計画）。
     SQL に渡す値の上限の確かめには、バレル閾値の1つが入る。"""
     db, rid, uma, _empty, _low, _stored = _barrel_db(xdb, tmp_path / "plan")
     am, _c = _client(monkeypatch, db)
@@ -879,7 +880,7 @@ def test_barrel_rate_reuses_the_covering_index_query_and_the_parameter_limit_cou
                     assert f"USING COVERING INDEX idx_{XJOIN}_wedge" in plan, plan
                 else:
                     assert f"USING INDEX idx_{XJOIN}_wedge" in plan, plan
-        # 値の数 = レース 1 ＋ 指数 ＋ パターン ＋ 表に出す指数 ＋ バレル閾値 1。ちょうどなら SQL の経路、1つ足りなければ全行を読む経路
+        # 値の数 = レース 1 ＋ 指数 ＋ パターン ＋ そのレースの全部の指数（指数で絞る前。表に出す指数より多めに数える）＋ バレル閾値 1。ちょうどなら SQL の経路、1つ足りなければ全行を読む経路
         p = {"table": TABLE, "inds": ["SAV"], "fams": ["normal"], "uma": "", "odds_mode": "normal"}
         n = 1 + 1 + 1 + len(bases) + 1
         monkeypatch.setattr(am, "XJOIN_SQL_MAX_PARAMS", n)
@@ -997,13 +998,23 @@ def test_barrel_rate_on_the_wedge_page(xdb, tmp_path, monkeypatch):
     sel = both(ind="SAV", family="normal", barrel_th="0.70")
     href = html.unescape(re.search(r'<a href="([^"]+)" style="margin-left:10px">指数・パターンの選択を外す</a>', sel).group(1))
     assert "barrel_th=0.70" in href and "ind=" not in href and "family=" not in href
-    r = c.get(href)
-    assert r.status_code == 200 and "<th>バレル率 (≧0.70)</th>" in r.get_data(as_text=True)
-    assert "指数・パターンの選択を外す" not in r.get_data(as_text=True)
-    # CSV の中身は閾値に依らない
-    r1 = c.get("/entries/wedge.csv", query_string={"table": TABLE, "rid": rid, "barrel_th": "0.60"})
-    r2 = c.get("/entries/wedge.csv", query_string={"table": TABLE, "rid": rid})
-    assert r1.status_code == r2.status_code == 200 and r1.data == r2.data
+    opened = []
+    for flag in (True, False):                                                     # リンク先も2つの経路で同じページ
+        monkeypatch.setattr(am, "XJOIN_SQL", flag)
+        r = c.get(href)
+        assert r.status_code == 200 and "<th>バレル率 (≧0.70)</th>" in r.get_data(as_text=True)
+        assert "指数・パターンの選択を外す" not in r.get_data(as_text=True)
+        opened.append(r.data)
+    assert opened[0] == opened[1]
+    # CSV の中身は閾値に依らない（2つの経路とも同じ CSV）
+    csvs = []
+    for flag in (True, False):
+        monkeypatch.setattr(am, "XJOIN_SQL", flag)
+        r1 = c.get("/entries/wedge.csv", query_string={"table": TABLE, "rid": rid, "barrel_th": "0.60"})
+        r2 = c.get("/entries/wedge.csv", query_string={"table": TABLE, "rid": rid})
+        assert r1.status_code == r2.status_code == 200 and r1.data == r2.data
+        csvs.append(r1.data)
+    assert csvs[0] == csvs[1] and csvs[0].count(b"\n") > 1
 
 
 # ---------------------------------------------------------------- 照合の低ディスク化（2026-12-04〜）

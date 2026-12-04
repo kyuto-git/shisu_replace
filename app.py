@@ -1586,7 +1586,8 @@ def _wedge_order(sort: str, desc: bool) -> str:
 def wedge_matrix_sql(con, st: dict, where: str, params: list, race: list[dict], bases: list[str],
                      barrel_th: float = DEFAULT_BARREL_THRESHOLD) -> tuple[list[dict], int]:
     """wedge_matrix と同じ要約を、絞り込んだ全行（WEDGE の低い行も）から GROUP BY で作る。戻り値: (要約, 絞り込んだ行数)。
-    バレル率の行数は、馬ごとの平均の集計（集計用の索引だけを読む）に1列足して同時に数える（問い合わせは増やさない）。"""
+    バレル率の行数は、馬ごとの平均の集計に1列足して同時に数える（問い合わせは増やさない。索引の使い方も前の集計と同じ:
+    集計用の索引だけを読む。パターン（family）で絞ったときは family が索引に無いので行の本体も読む）。"""
     adj, wed = _numexpr("adjusted_WEDGE"), _numexpr("WEDGE")
     src = _indexed(st, "_wedge")
     cells: dict[tuple, tuple] = {}
@@ -1728,7 +1729,8 @@ def _wedge_sql_ok(con, p: dict, race: list[dict]) -> dict | None:
     if not race or not race[0].get("レースID(新/馬番無)") or unified_status(con) != "ok":
         return None
     st = xjoin_state(con, p["table"])
-    # 値の数 = レース 1 ＋ 指数 ＋ パターン ＋ 表に出す指数 ＋ バレル閾値 1
+    # 値の数 = レース 1 ＋ 指数 ＋ パターン ＋ そのレースの全部の指数（指数で絞る前。表に出す指数より多めに数える）＋ バレル閾値 1。
+    # オッズ帯・馬番の値は数えていない（上限 900 は SQLite の上限より十分小さい）
     if not st["fast"] or 1 + len(p["inds"]) + len(p["fams"]) + len(order_bases(match_bases(race[0].keys()))) + 1 > XJOIN_SQL_MAX_PARAMS:
         return None
     return st
