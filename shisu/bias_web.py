@@ -280,7 +280,7 @@ BODY = STYLE + """
 <b>相対O/E が {{ oe_high }} 以上 かつ z が {{ g(z_min) }} 以上 = 有利</b>、<b>{{ oe_low }} 以下 かつ z が −{{ g(z_min) }} 以下 = 不利</b>、それ以外は平常です
 （全体が底上げされただけの項目・件数が少なくて差が偶然の範囲の項目は平常のまま）。最低母数を満たす主要指数が {{ group_min }} 項目に満たないときと、参考指数は、素の O/E で判定します。</li>
 <li><b>対立軸バランス</b>: 逆向きの能力の組（先行 vs 瞬発 など）を、「1〜3位 かつ 相手の指数より順位が上」の馬どうしで比べます。1頭はどちらか片方にしか入らない（同順位はどちらにも入れない）ので、
-両方の指数が上位の馬で両側が同時に上がることがありません。<b>A優位の O/E ÷ B優位の O/E</b> が {{ oe_high }} 以上なら「A寄り」、{{ fmt(1 / oe_high, 2) }} 以下なら「B寄り」、その間は「拮抗」。普段の率は、それぞれの側の馬の全期間の実績です。</li>
+両方の指数が上位の馬で両側が同時に上がることがありません。<b>A優位の O/E ÷ B優位の O/E</b> が {{ oe_high }} 以上なら「A寄り」、{{ pair_low }} 以下なら「B寄り」、その間は「拮抗」。普段の率は、それぞれの側の馬の全期間の実績です。</li>
 <li><b>最低母数（対象頭数／期待好走数）</b>: サンプルが少ないことによる偶然のブレを防ぐ足切り。高くするほど信頼度が上がり、表示される組は減ります。
 該当レースが少ない（数R程度）と掛け合わせや血統は足切りで少なくなるので、距離帯を「全体」にするか条件を緩めて 15〜30R 以上集めるのが目安です。</li>
 <li><b>掛け合わせ（2軸）の上位・下位の件数</b>: 最低母数を満たした組が多いとき、O/E の上位 N 件・下位 N 件だけを抜き出す表示の上限です（集計そのものには影響しません）。</li>
@@ -369,7 +369,7 @@ document.getElementById('mdcopy').addEventListener('click', function () {
 <td class="muted">データあり {{ x.cover[0] }} R / 全 {{ x.cover[1] }} R</td></tr>{% endfor %}</tbody></table>
 <h2 style="margin-top:12px">{{ pair_title }}</h2>
 <div class="muted">2つの指数の順位が両方ある馬を、「A優位 = A が1〜3位 かつ A の順位が B より上」「B優位 = その逆」に分けます（同順位はどちらにも入れないので、1頭が両側に入ることはありません）。
-対立判定 = A優位の O/E ÷ B優位の O/E が {{ oe_high }} 以上なら A寄り・{{ fmt(1 / oe_high, 2) }} 以下なら B寄り・その間は 拮抗</div>
+対立判定 = A優位の O/E ÷ B優位の O/E が {{ oe_high }} 以上なら A寄り・{{ pair_low }} 以下なら B寄り・その間は 拮抗</div>
 <table class="pair"><thead><tr><th>対立軸</th><th>側</th><th class="num">対象頭数</th><th class="num">{{ hit_word }}</th><th class="num">期待値</th><th class="num">普段の率</th><th class="num">今回率</th><th class="num">O/E</th><th>対立判定</th><th>データレース数</th></tr></thead><tbody>
 {% for p in meta.pairs %}{% for x in (p.a, p.b) %}<tr{% if loop.first %} class="pair-first"{% endif %}><td>{{ p.label if loop.first else '' }}</td>{{ pair_cells(x) }}<td class="{{ pclass(p.verdict) if loop.first else '' }}">{{ pair_verdict_text(p) if loop.first else '' }}</td><td class="muted">{% if loop.first %}データあり {{ p.cover[0] }} R / 全 {{ p.cover[1] }} R{% endif %}</td></tr>{% endfor %}{% endfor %}</tbody></table></div>
 {% endfor %}
@@ -453,7 +453,7 @@ def make_blueprint(render) -> Blueprint:
                       hit_modes=bias.HIT_MODES, hit_labels=bias.HIT_LABELS, hit_descriptions=bias.HIT_DESCRIPTIONS,
                       hit_word=bias.hit_word(an.result["hit_mode"] if an is not None and an.result else q.mode_hit),
                       base_min=int(bias.BASELINE_MIN_N), sclass=sclass, sashi_text=bias.sashi_text, pclass=pclass,
-                      z_text=bias.z_text, z_min=bias.IND_Z_MIN, group_min=bias.IND_GROUP_MIN, group_text=bias.group_text,
+                      z_text=bias.z_text, z_min=bias.IND_Z_MIN, group_min=bias.IND_GROUP_MIN, group_text=bias.group_text, pair_low=bias.pair_low_text(),
                       pair_title=bias.PAIR_TITLE, pair_verdict_text=bias.pair_verdict_text,
                       defaults={"day_tol": bias.DAY_TOL, "cushion_tol": bias.CUSHION_TOL, "moist_turf": bias.MOIST_TOL["芝"],
                                 "moist_dirt": bias.MOIST_TOL["ダ"], "temp": bias.TEMP_MARGIN, "wind": bias.WIND_MARGIN,

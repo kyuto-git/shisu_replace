@@ -2013,8 +2013,9 @@ def aggregate(sel: pd.DataFrame, min_n: float = MIN_N, min_e: float = MIN_E, top
         """対立軸バランス: 各組の「A優位」「B優位」の O/E と、その比の判定。"""
         got = []
         for pa, pb in pairs:
-            both, m_a, m_b = a.pair(pa, pb)
-            if pa not in have or pb not in have:
+            if pa in have and pb in have:
+                both, m_a, m_b = a.pair(pa, pb)
+            else:                   # データの無い指数の組は、順位の列を読まずに 0 頭（ind_rows と同じ扱い）
                 both, m_a, m_b = (np.zeros(len(a.w), dtype=bool),) * 3
             sa, sb = short_name(pa), short_name(pb)
             row_a = a.row(f"{sa}優位", m_a, a.bcol(pair_key(pa, pb)))
@@ -2147,14 +2148,17 @@ def ind_head(hit_mode: str) -> list[str]:
 
 
 def z_text(z) -> str:
-    """z 値の表示（z=+1.42。None は ""）。"""
+    """z 値の表示（z=+1.42。None は ""）。小数2桁に丸めて 0 になる値は、負の側の丸め誤差（−1e-15 など）でも z=+0.00
+    （「z=-0.00」は出さない。判定は丸める前の z で決めるので変わらない）。"""
     if z is None:
         return ""
     try:
         f = float(z)
     except (TypeError, ValueError):
         return ""
-    return f"z={f:+.2f}" if math.isfinite(f) else ""
+    if not math.isfinite(f):
+        return ""
+    return f"z={round(f, 2) + 0.0:+.2f}"
 
 
 def rel_text(r: dict) -> str:
@@ -2185,6 +2189,12 @@ def pair_head(hit_mode: str) -> list[str]:
     return ["対立軸", "側"] + oe_head(hit_mode)[:-1] + ["対立判定", "データレース数"]
 
 
+def pair_low_text() -> str:
+    """対立判定の「B寄り」の境目の書き方: 0.87（1÷1.15）。境目は 1/OE_HIGH = 0.8696… で、小数2桁に丸めた 0.87 そのものではない
+    （比 0.87 は 拮抗）ので、説明の文には式も添える。"""
+    return f"{fmt(1.0 / OE_HIGH, 2)}（1÷{OE_HIGH}）"
+
+
 def pair_verdict_text(p: dict) -> str:
     """対立判定のセル: 先行寄り（比 1.32）。比を出せないときは判定だけ。"""
     return p["verdict"] + ("" if p.get("ratio") is None else f"（比 {fmt(p['ratio'], 2)}）")
@@ -2199,8 +2209,8 @@ def pair_markdown(pairs: list[dict], hit_mode: str) -> list[str]:
         for i, x in enumerate((p["a"], p["b"])):
             rows.append([p["label"], x["label"]] + _oe_cells(x)[:-1] + ([pair_verdict_text(p), cover] if i == 0 else ["", ""]))
     L += _md_table(pair_head(hit_mode), rows)
-    L.append(f"（各組の2頭の順位が両方ある馬が対象。A優位 = A が1〜3位 かつ A の順位 < B の順位（同順位はどちらにも入れない）。"
-             f"比 = A優位の O/E ÷ B優位の O/E。{OE_HIGH} 以上 = A寄り・{fmt(1.0 / OE_HIGH, 2)} 以下 = B寄り・その間 = 拮抗）")
+    L.append(f"（各組の2つの指数の順位が両方ある馬が対象。A優位 = A が1〜3位 かつ A の順位 < B の順位（同順位はどちらにも入れない）。"
+             f"比 = A優位の O/E ÷ B優位の O/E。{OE_HIGH} 以上 = A寄り・{pair_low_text()} 以下 = B寄り・その間 = 拮抗）")
     return L
 
 
@@ -2356,4 +2366,4 @@ __all__ = ["VERSION", "CACHE_FILE", "CACHE_META", "INDICATORS", "STRIDE_MAIN", "
            "oe_head", "hit_word", "CROSS2", "CROSS3", "cross_context", "quad_values", "STRIDE_PAIRS", "YASUI_PAIRS", "PAIRS",
            "PAIR_TITLE", "IND_Z_MIN", "IND_GROUP_MIN", "short_name", "pair_key", "pair_masks", "pair_verdict",
            "relative_verdict", "group_comment", "group_text", "ind_head", "pair_head", "pair_verdict_text", "pair_markdown",
-           "rel_text", "z_text"]
+           "rel_text", "z_text", "pair_low_text"]
