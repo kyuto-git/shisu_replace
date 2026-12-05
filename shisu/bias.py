@@ -72,7 +72,9 @@ from .past_perf_indices import JRA_PLACES, PLACE_OF_CODE, base_csv_paths
 
 Logger = Callable[[str], None]
 
-VERSION = 3                    # 2026-12-03: 着順（fin）・人気（pop）の列を足した（2）／2026-12-04: 脚質（style）・ペース（pace）の列（3）
+# 2026-12-03: 着順（fin）・人気（pop）の列を足した（2）／2026-12-04: 脚質（style）・ペース（pace）の列（3）／
+# 2026-12-05: ダートの短距離を 1400m までに変えた（4。距離帯 band の列がキャッシュに入っているので、前の版の表は作り直す）
+VERSION = 4
 CACHE_FILE = "__bias_cache__.csv.gz"
 CACHE_META = "__bias_cache__.json"
 CHECK_INTERVAL = 60.0          # 元のファイルの確認（フォルダの走査）をこの秒数より頻繁にはしない
@@ -86,7 +88,10 @@ GOING_LABELS = {"良": "良", "稍": "稍重", "重": "重", "不": "不良"}
 _GOING_MAP = {"良": "良", "稍": "稍", "稍重": "稍", "重": "重", "不": "不", "不良": "不"}
 FENCES = ("A", "B", "C", "D")
 BANDS = ("短距離", "マイル", "中距離", "長距離")
-BAND_EDGES = {"芝": (1400, 1800, 2400), "ダ": (1300, 1600, 2000)}     # shisu.baselines.dist_band と同じ区切り
+# 距離帯の上限（その距離まで）。芝は shisu.baselines.dist_band と同じ区切り。ダートは /bias だけ短距離を 1400m までにしている
+# （短距離 〜1400・マイル 1401〜1600・中距離 1601〜2000・長距離 2001〜）。3着内基準値の shisu.baselines.dist_band（ダ短距離は
+# 1300m まで）とは意図して違う区切りなので、そろえない（baselines の側も変えない）
+BAND_EDGES = {"芝": (1400, 1800, 2400), "ダ": (1400, 1600, 2000)}
 CLASS_KINDS = ("新馬", "未勝利", "1勝", "2勝", "3勝", "オープン", "重賞", "G1")
 TIERS = ("下級", "上級")
 TIER_OF = {"未勝利": "下級", "1勝": "下級", "2勝": "上級", "3勝": "上級", "オープン": "上級", "重賞": "上級", "G1": "上級"}
@@ -259,7 +264,8 @@ def class_tier(kind: str) -> str:
 
 
 def dist_band(surface, dist) -> str:
-    """距離帯（短距離 / マイル / 中距離 / 長距離）。芝 〜1400/〜1800/〜2400/2401〜、ダ 〜1300/〜1600/〜2000/2001〜。"""
+    """距離帯（短距離 / マイル / 中距離 / 長距離）。芝 〜1400/〜1800/〜2400/2401〜、ダ 〜1400/〜1600/〜2000/2001〜
+    （ダートの短距離は 1400m まで。shisu.baselines.dist_band の 1300m とは意図して違う）。"""
     edges = BAND_EDGES.get(surface)
     try:
         d = float(dist)

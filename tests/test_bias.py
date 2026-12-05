@@ -5,6 +5,7 @@
 キャッシュ、画面。"""
 import gzip
 import html
+import io
 import itertools
 import json
 import math
@@ -270,7 +271,7 @@ N_TIER = {"新馬": "", "未勝利": "下級", "1勝クラス": "下級", "500�
 N_K = {6: 3, 7: 3, 8: 3, 9: 3, 10: 3, 11: 4, 12: 4, 13: 4, 14: 4, 15: 5, 16: 5, 17: 5, 18: 6}     # 前・後の頭数（頭数別の1/3）
 N_STYLE = {"逃げ": "逃げ", "逃": "逃げ", "先行": "先行", "先": "先行", "中団": "中団", "中": "中団", "後方": "後方", "後": "後方"}
 N_PACE = {"SSS": "S系", "SS": "S系", "S": "S系", "M": "M", "H": "H系", "HH": "H系", "HHH": "H系"}
-N_EDGES = {"芝": [(1400, "短距離"), (1800, "マイル"), (2400, "中距離")], "ダ": [(1300, "短距離"), (1600, "マイル"), (2000, "中距離")]}
+N_EDGES = {"芝": [(1400, "短距離"), (1800, "マイル"), (2400, "中距離")], "ダ": [(1400, "短距離"), (1600, "マイル"), (2000, "中距離")]}
 N_WIND = {"05": "向風", "0E": "向風", "03": "追風", "00": "追風", "08": "横風等"}
 
 
@@ -743,10 +744,23 @@ def test_small_helpers_agree_with_the_existing_rules():
         tok = baselines.class_token(cls)
         assert bias.class_kind(cls) == {"OP": "オープン"}.get(tok, tok), cls
     assert [bias.class_tier(k) for k in bias.CLASS_KINDS] == ["", "下級", "下級", "上級", "上級", "上級", "上級", "上級"]
-    for sd in ("芝", "ダ", "障", ""):
-        for d in (0, 1000, 1300, 1301, 1400, 1401, 1600, 1601, 1800, 1801, 2000, 2001, 2400, 2401, 3600, "x", None):
+    dists = (0, 1000, 1300, 1301, 1400, 1401, 1500, 1600, 1601, 1800, 1801, 2000, 2001, 2400, 2401, 3600, "x", None)
+    for sd in ("芝", "障", ""):                              # 芝は 3着内基準値（baselines.dist_band）と同じ区切り
+        for d in dists:
             want = baselines.dist_band(sd, d)
             assert bias.dist_band(sd, d) == (want[1:] if want else ""), (sd, d)
+    # ダートは /bias だけ短距離を 1400m まで（baselines.dist_band は 1300m までのまま = 意図して違う）
+    assert bias.BAND_EDGES == {"芝": (1400, 1800, 2400), "ダ": (1400, 1600, 2000)}
+    assert [bias.dist_band("ダ", d) for d in dists] == ["", "短距離", "短距離", "短距離", "短距離", "マイル", "マイル", "マイル", "中距離",
+                                                         "中距離", "中距離", "中距離", "長距離", "長距離", "長距離", "長距離", "", ""]
+    assert bias.dist_band("ダ", 1400) == "短距離" and bias.dist_band("ダ", 1500) == "マイル" and bias.dist_band("ダ", 1600) == "マイル"
+    assert bias.dist_band("ダ", "1400") == "短距離" and bias.dist_band("ダ", 1400.0) == "短距離" and bias.dist_band("ダ", 1400.5) == "マイル"
+    assert [baselines.dist_band("ダ", d) for d in (1300, 1301, 1400, 1401, 1600, 1601)] == \
+        ["ダ短距離", "ダマイル", "ダマイル", "ダマイル", "ダマイル", "ダ中距離"]              # 基準値の側は変えていない
+    for d in dists:                                          # 1301〜1400 のほかは、ダートも基準値の区切りと同じ
+        want = baselines.dist_band("ダ", d)
+        same = bias.dist_band("ダ", d) == (want[1:] if want else "")
+        assert same == (not (isinstance(d, int) and 1300 < d <= 1400)), d
     assert [bias.front_limit(n) for n in range(4, 21)] == [None, None, 3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 6, None, None]
     assert bias.front_limit("x") is None and bias.front_limit(None) is None and bias.front_limit(12.5) is None
     assert [bias.precip_bin(v) for v in (0, 1.0, 1.01, 1.5, 5.5, 5.6, 10.0, 10.5, 20.0, 20.5, 30.0, 30.5, 99)] == \
@@ -843,10 +857,12 @@ def test_day_cushion_moisture_fence_and_missing_values(tmp_path):
 def test_scope_place_surface_going_band_tier_and_shinba(tmp_path):
     specs = [dict(dist=1400, cls="未勝利"), dict(dist=1401, cls="1勝クラス", going="稍重"), dict(dist=1800, cls="2勝クラス", going="重"),
              dict(dist=1801, cls="Ｇ１", going="不良"), dict(dist=2401, cls="新馬"), dict(dist=2400, cls="オープン", going="稍"),
-             dict(place="京都", dist=1600), dict(surface="ダ", dist=1300), dict(surface="ダ", dist=1301, cls="3勝クラス"),
-             dict(surface="障", dist=3000, cls="障害オープン", track="52"), dict(dist=1600, cls="なぞ")]
+             dict(place="京都", dist=1600), dict(surface="ダ", dist=1400), dict(surface="ダ", dist=1401, cls="3勝クラス"),
+             dict(surface="障", dist=3000, cls="障害オープン", track="52"), dict(dist=1600, cls="なぞ"),
+             dict(surface="ダ", dist=1300, day=2, R=1), dict(surface="ダ", dist=1500, day=2, R=2), dict(surface="ダ", dist=1600, day=2, R=3),
+             dict(surface="ダ", dist=1601, day=2, R=4), dict(surface="ダ", dist=2000, day=2, R=5), dict(surface="ダ", dist=2001, day=2, R=6)]
     d = day_of(tmp_path, specs).load()
-    assert len(d.races) == 10 and "障" not in set(d.df["surface"])                       # 障害は入れない
+    assert len(d.races) == 16 and "障" not in set(d.df["surface"])                       # 障害は入れない
     days = lambda **kw: [int(x[-2:]) for x in matched_days(d, bias.Query(**{**Q, **kw}))]   # noqa: E731
     assert days() == [1, 11] and days(goings=("良", "稍", "重", "不")) == [1, 2, 3, 4, 6, 11]      # 新馬は既定で除外
     every = dict(goings=("良", "稍", "重", "不"))
@@ -855,9 +871,14 @@ def test_scope_place_surface_going_band_tier_and_shinba(tmp_path):
     assert days(**every, band="中距離") == [4, 6] and days(**every, band="長距離", shinba=True) == [5]
     assert days(**every, tier="下級") == [1, 2] and days(**every, tier="上級") == [3, 4, 6]
     assert days(**every, tier="下級", shinba=True) == [1, 2]                              # 新馬は 下級・上級 のどちらにも入れない
-    assert days(place="京都") == [7] and days(surface="ダ") == [8, 9] and days(surface="ダ", band="マイル") == [9]
-    assert d.races.sort_values("date")["cls"].tolist() == ["未勝利", "1勝", "2勝", "G1", "新馬", "オープン", "1勝", "1勝", "3勝", ""]
-    assert d.races.sort_values("date")["going"].tolist() == ["良", "稍", "重", "不", "良", "稍", "良", "良", "良", "良"]
+    assert days(place="京都") == [7] and days(surface="ダ") == [8, 9, 12, 13, 14, 15, 16, 17]
+    # ダートの距離帯（表を通して）: 短距離は 1400m まで（1300・1400）・マイル 1401〜1600（1401・1500・1600）・中距離 1601〜2000・長距離 2001〜
+    assert days(surface="ダ", band="短距離") == [8, 12] and days(surface="ダ", band="マイル") == [9, 13, 14]
+    assert days(surface="ダ", band="中距離") == [15, 16] and days(surface="ダ", band="長距離") == [17]
+    dirt = d.races[d.races["surface"] == "ダ"].sort_values("date")
+    assert dirt["band"].tolist() == ["短距離", "マイル", "短距離", "マイル", "マイル", "中距離", "中距離", "長距離"]
+    assert d.races.sort_values("date")["cls"].tolist()[:10] == ["未勝利", "1勝", "2勝", "G1", "新馬", "オープン", "1勝", "1勝", "3勝", ""]
+    assert d.races.sort_values("date")["going"].tolist() == ["良", "稍", "重", "不", "良", "稍"] + ["良"] * 10
     assert not bias.Query(place="東京", surface="芝").ready and not bias.Query(place="大井", surface="芝", goings=("良",)).ready
     assert bias.Query(**Q).ready
 
@@ -1912,8 +1933,43 @@ def test_closing_bias_races_are_counted_on_the_page_and_markdown(tmp_path):
         bias.analyze(d, bias.Query(**Q, min_n=0, min_e=0), picked=["20260305", "20260306"]))
 
 
+def test_a_version_3_cache_with_the_old_dirt_bands_is_discarded_and_rebuilt(tmp_path):
+    """版 3 のキャッシュ（ダートの短距離が 1300m まで = 1400m が「マイル」の表）は読み捨てて、今の区切りで作り直す。"""
+    specs = [dict(surface="ダ", dist=d) for d in (1200, 1300, 1400, 1500, 1600, 1700)] + [dict(dist=1400), dict(dist=1600)]
+    w = day_of(tmp_path, specs)
+    d1 = w.load()
+    want = ["短距離", "短距離", "短距離", "マイル", "マイル", "中距離", "短距離", "マイル"]
+    assert d1.origin == "built" and d1.races.sort_values("date")["band"].tolist() == want
+    cache, meta_path = tmp_path / "master_csv" / bias.CACHE_FILE, tmp_path / "master_csv" / bias.CACHE_META
+    assert w.load().origin == "cache"
+    # 前の版が書いたキャッシュに作り替える: 版 3・ダート 1301〜1400m の band が「マイル」（印は今の元ファイルのまま）
+    frame = pd.read_csv(io.BytesIO(gzip.decompress(cache.read_bytes())), dtype=str, keep_default_na=False, encoding="utf-8")
+    stale = (frame["surface"] == "ダ") & (frame["dist"].astype(float) == 1400)
+    assert stale.sum() > 0 and set(frame.loc[stale, "band"]) == {"短距離"}
+    frame.loc[stale, "band"] = "マイル"
+    cache.write_bytes(gzip.compress(frame.to_csv(index=False).encode("utf-8"), mtime=0))
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    for version, origin in ((bias.VERSION, "cache"), (3, "built")):
+        meta["version"] = version
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        got = w.load()
+        assert got.origin == origin, version
+        bands = got.races.sort_values("date")["band"].tolist()
+        if version == 3:                                      # 版 3 は使わない → 元から作り直して、1400m は「短距離」
+            assert bands == want and len(got.df) == len(d1.df)
+        else:                                                 # 版が今と同じなら中身を信じて読む（＝ 版を上げないと古い帯のまま残る）
+            assert bands == ["短距離", "短距離", "マイル", "マイル", "マイル", "中距離", "短距離", "マイル"]
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["version"] == bias.VERSION == 4
+    again = w.load()
+    assert again.origin == "cache" and again.races.sort_values("date")["band"].tolist() == want
+    q = bias.Query(place="東京", surface="ダ", goings=("良",))
+    assert [int(x[-2:]) for x in matched_days(again, bias.Query(place="東京", surface="ダ", goings=("良",), band="短距離"))] == [1, 2, 3]
+    assert [int(x[-2:]) for x in matched_days(again, bias.Query(place="東京", surface="ダ", goings=("良",), band="マイル"))] == [4, 5]
+    assert len(matched_days(again, q)) == 6
+
+
 def test_bias_hits_through_the_table_and_cache_version(tmp_path):
-    """基本CSVの 着順・人気 から fin・pop を作り、Prepared がレースごとに好走を決める。キャッシュの版は 3（前の版は作り直す）。"""
+    """基本CSVの 着順・人気 から fin・pop を作り、Prepared がレースごとに好走を決める。キャッシュの版は 4（前の版は作り直す）。"""
     hs = [horse(1, 1, c4=1, pop="１"), horse(2, 2, c4=2, pop=2), horse(3, 3, c4=7, pop=3), horse(4, 4, c4=3, pop=4),
           horse(5, "止", c4=5, pop=5), horse(6, 6, c4=6, pop=""), horse(7, "3(降)", c4=4, pop="abc"), horse(8, "消", pop=8),
           horse(9, 5, c4=8, pop=0)]
@@ -1928,12 +1984,14 @@ def test_bias_hits_through_the_table_and_cache_version(tmp_path):
     # 1〜2着に「後」の馬がいない → 差しバイアス不成立 → 除外
     assert d.y["bias"].tolist()[:5] == [1, 1, 0, 1, 0] and d.info["pop"] == 5
     meta = json.loads((tmp_path / "master_csv" / bias.CACHE_META).read_text(encoding="utf-8"))
-    assert bias.VERSION == 3 and meta["version"] == 3
+    assert bias.VERSION == 4 and meta["version"] == 4
     assert w.load().origin == "cache"
-    for old in (1, 2):                                        # 前の版（脚質・ペースの無い表）のキャッシュは使わない
+    meta_path = tmp_path / "master_csv" / bias.CACHE_META
+    for old in (1, 2, 3):                                     # 前の版（脚質・ペースの無い表／ダートの短距離が 1300m までの表）は使わない
         meta["version"] = old
-        (tmp_path / "master_csv" / bias.CACHE_META).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         assert w.load().origin == "built"
+        assert json.loads(meta_path.read_text(encoding="utf-8"))["version"] == 4 and w.load().origin == "cache"   # 今の版で書き直す
     # 人気の列が無い基本CSV: 注意を出し、バイアス好走の対象は0頭
     head, rows = base_rows(w.races)
     i = head.index("人気")
@@ -2758,7 +2816,7 @@ def test_new_constants_follow_the_request():
     assert (bias.STRIDE_MAIN, bias.YASUI_MAIN) == (N_MAIN["stride"], N_MAIN["yasui"])
     assert (bias.STRIDE_REF, bias.YASUI_REF) == (N_REF["stride"], N_REF["yasui"])
     assert bias.IND_Z_MIN == 1.2 and bias.IND_GROUP_MIN == 3 and (bias.OE_HIGH, bias.OE_LOW) == (1.15, 0.85)
-    assert bias.VERSION == 3                                           # キャッシュの形は変えていない
+    assert bias.VERSION == 4                                           # 2026-12-05: ダートの短距離を 1400m までにした（3 → 4）
     assert bias.PAIR_TITLE == "対立軸バランス（重複なし：1〜3位かつ相手より上位）"
     assert [bias.short_name(x) for x in ("先行", "安井_スピード", "安井_根性")] == ["先行", "スピード", "根性"]
     assert bias.pair_key("先行", "瞬発") == "pair:先行>瞬発"
